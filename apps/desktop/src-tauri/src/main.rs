@@ -1,0 +1,285 @@
+//! Poolb Mail desktop shell: Tauri v2 composition root.
+
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+mod autostart;
+mod commands;
+mod error;
+mod pipe_ipc;
+mod protocols;
+mod smoke;
+mod state;
+mod sync;
+mod tray;
+mod updater;
+mod windows;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use poolb_core::SettingsStore;
+use tauri::{Emitter, Manager, RunEvent, WindowEvent};
+
+use crate::state::{AppState, UI_EVENT_NAME, VaultMode, default_data_dir, spawn_event_forwarder};
+
+#[derive(Debug, Default)]
+struct CliArgs {
+    smoke_test: bool,
+    background: bool,
+    fixture_db: Option<PathBuf>,
+    report_json: Option<PathBuf>,
+}
+
+fn parse_args() -> CliArgs {
+    let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    let mut out = CliArgs {
+        background: autostart::has_background_flag(&raw_args),
+        ..CliArgs::default()
+    };
+    let mut args = raw_args.into_iter();
+    while let Some(arg) = args.next() {
+        match arg.to_string_lossy().as_ref() {
+            "--smoke-test" => out.smoke_test = true,
+            "--background" | "--minimized" => out.background = true,
+            "--fixture-db" => out.fixture_db = args.next().map(PathBuf::from),
+            "--report-json" => out.report_json = args.next().map(PathBuf::from),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The release build uses the GUI subsystem; reattach to the parent console for CLI output.
+#[cfg(windows)]
+fn attach_parent_console() {
+    use ::windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+    // SAFETY: plain Win32 call with no pointer arguments; failure (no parent console) is fine.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+#[cfg(not(windows))]
+fn attach_parent_console() {}
+
+fn main() {
+    #[allow(deprecated)]
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let args = parse_args();
+    if args.smoke_test {
+        attach_parent_console();
+        let Some(dir) = args.fixture_db else {
+            eprintln!("--smoke-test requires --fixture-db <dir> (a throwaway directory)");
+            std::process::exit(2);
+        };
+        std::process::exit(smoke::run(dir, args.report_json));
+    }
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn,poolb=info")),
+        )
+        .try_init();
+
+    if !args.background && pipe_ipc::focus_running_instance() {
+        return;
+    }
+    run_app(args.background);
+}
+
+fn run_app(start_in_background: bool) {
+    let data_dir = std::env::var_os("POOLB_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    let state = match tauri::async_runtime::block_on(async {
+        AppState::build(data_dir, VaultMode::Windows)
+    }) {
+        Ok(s) => s,
+        Err(e) => {
+            tracing::error!("failed to start Poolb Mail: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    let builder = tauri::Builder::default().manage(Arc::clone(&state));
+    let builder = protocols::register(builder, Arc::clone(&state));
+
+    let app = builder
+        .invoke_handler(tauri::generate_handler![
+            commands::app_bootstrap,
+            commands::get_settings,
+            commands::save_settings,
+            commands::list_provider_presets,
+            commands::add_account,
+            commands::update_account,
+            commands::remove_account,
+            commands::test_account_connection,
+            commands::start_oauth,
+            commands::sync_account,
+            commands::save_workspace,
+            commands::delete_workspace,
+            commands::list_folders,
+            commands::create_folder,
+            commands::update_folder,
+            commands::delete_folder,
+            commands::list_labels,
+            commands::save_label,
+            commands::delete_label,
+            commands::save_search_folder,
+            commands::delete_search_folder,
+            commands::list_threads,
+            commands::get_thread_detail,
+            commands::search_mail,
+            commands::mail_batch_action,
+            commands::undo_action,
+            commands::command_palette_search,
+            commands::list_drafts,
+            commands::save_draft,
+            commands::delete_draft,
+            commands::send_message,
+            commands::cancel_outbox,
+            commands::list_signatures,
+            commands::save_signature,
+            commands::delete_signature,
+            commands::list_templates,
+            commands::save_template,
+            commands::delete_template,
+            commands::list_rules,
+            commands::save_rule,
+            commands::delete_rule,
+            commands::author_rule_with_ai,
+            commands::run_rules_now,
+            commands::list_rule_undo_log,
+            commands::undo_rule_execution,
+            commands::list_ai_providers,
+            commands::list_custom_ai_presets,
+            commands::save_ai_api_key,
+            commands::remove_ai_api_key,
+            commands::test_ai_provider,
+            commands::list_ai_sessions,
+            commands::ai_chat_send,
+            commands::delete_ai_session,
+            commands::resolve_ai_approval,
+            commands::ai_suggest_replies,
+            commands::ai_expand_reply,
+            commands::ai_rewrite_text,
+            commands::ai_summarize_thread,
+            commands::translate_message,
+            commands::list_language_packs,
+            commands::download_language_pack,
+            commands::remove_language_pack,
+            commands::get_writing_style_profile,
+            commands::rebuild_ai_memory,
+            commands::forget_ai_memory_recipient,
+            commands::clear_ai_memory,
+            commands::run_classifier_now,
+            commands::list_calendars,
+            commands::toggle_calendar_visibility,
+            commands::list_calendar_events,
+            commands::save_calendar_event,
+            commands::delete_calendar_event,
+            commands::rsvp_calendar_event,
+            commands::list_contacts,
+            commands::save_contact,
+            commands::delete_contact,
+            commands::export_contacts_vcard,
+            commands::import_contacts_vcard,
+            commands::list_notes,
+            commands::save_note,
+            commands::delete_note,
+            commands::list_bookmarks,
+            commands::add_bookmark_from_url,
+            commands::save_bookmark,
+            commands::delete_bookmark,
+            commands::get_mcp_status,
+            commands::rotate_mcp_token,
+            commands::list_mcp_client_installers,
+            commands::install_mcp_client,
+            commands::uninstall_mcp_client,
+            commands::list_mcp_audit_log,
+            commands::get_storage_stats,
+            commands::clear_account_cache,
+            commands::vacuum_database,
+            commands::create_backup,
+            commands::restore_backup,
+            commands::start_device_pairing,
+            commands::remove_paired_device,
+            commands::get_diagnostics_report,
+            commands::send_test_notification,
+            commands::open_settings_window,
+            commands::toggle_notch_hud,
+            commands::show_tray_popup,
+            commands::set_window_vibrancy,
+            commands::quit_app,
+            commands::updater_check,
+            commands::updater_download_install,
+            commands::updater_get_status,
+            commands::system_set_launch_at_login,
+            commands::system_get_launch_at_login,
+        ])
+        .setup(move |app| {
+            let handle = app.handle().clone();
+            if start_in_background {
+                windows::hide_main(&handle);
+            }
+
+            let emit_handle = handle.clone();
+            spawn_event_forwarder(Arc::clone(&state.bus), move |events| {
+                for event in events {
+                    let _ = emit_handle.emit(UI_EVENT_NAME, event);
+                }
+            });
+
+            let boot_state = Arc::clone(&state);
+            let boot_handle = handle.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = boot_state.start_services().await {
+                    tracing::error!("service start failed: {e}");
+                }
+                if let Ok(settings) = boot_state.db.load_settings().await {
+                    windows::apply_appearance(&boot_handle, &settings);
+                }
+            });
+
+            pipe_ipc::spawn(Arc::clone(&state), Some(handle.clone()));
+            if let Err(e) = tray::build(&handle) {
+                tracing::warn!("system tray unavailable: {e}");
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != windows::MAIN {
+                return;
+            }
+            if let WindowEvent::CloseRequested { api, .. } = event
+                && let Some(state) = window.app_handle().try_state::<Arc<AppState>>()
+            {
+                let to_tray = tauri::async_runtime::block_on(state.db.load_settings())
+                    .map(|s| s.menu_bar.show_in_tray && s.menu_bar.minimize_to_tray_on_close)
+                    .unwrap_or(false);
+                if to_tray {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
+        .build(tauri::generate_context!());
+
+    let app = match app {
+        Ok(app) => app,
+        Err(e) => {
+            tracing::error!("failed to build Tauri application: {e}");
+            std::process::exit(1);
+        }
+    };
+
+    app.run(|handle, event| {
+        if let RunEvent::Exit = event
+            && let Some(state) = handle.try_state::<Arc<AppState>>()
+        {
+            tauri::async_runtime::block_on(state.shutdown());
+        }
+    });
+}

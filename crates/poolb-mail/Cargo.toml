@@ -1,0 +1,63 @@
+[package]
+name = "poolb-mail"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Mail protocols, sync engine, zero-copy MIME parser, HTML sanitizer, rules engine, calendar/contacts, and LAN sync for Poolb Mail"
+
+[dependencies]
+poolb-core.workspace = true
+
+# Async runtime
+tokio.workspace = true
+tokio-util.workspace = true
+futures-util.workspace = true
+async-trait.workspace = true
+
+# TLS & Crypto (strictly rustls + ring, zero aws-lc-rs)
+rustls.workspace = true
+ring.workspace = true
+rustls-platform-verifier.workspace = true
+tokio-rustls.workspace = true
+chacha20poly1305.workspace = true
+subtle.workspace = true
+zeroize.workspace = true
+secrecy.workspace = true
+blake3.workspace = true
+rand.workspace = true
+base64.workspace = true
+hex.workspace = true
+regex.workspace = true
+
+# Matching, concurrency & caches
+moka.workspace = true
+dashmap.workspace = true
+arc-swap.workspace = true
+memchr.workspace = true
+aho-corasick.workspace = true
+
+# Mail protocols & HTTP
+async-imap.workspace = true
+lettre.workspace = true
+mail-parser.workspace = true
+mail-builder.workspace = true
+calcard.workspace = true
+reqwest.workspace = true
+governor.workspace = true
+backoff.workspace = true
+
+# HTML safety
+ammonia.workspace = true
+html2text.workspace = true
+url.workspace = true
+
+# Loopback HTTP server for OAuth2 PKCE
+axum.workspace = true
+
+# Serialization & Core types
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+bytes.workspace = true

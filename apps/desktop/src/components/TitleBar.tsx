@@ -1,0 +1,386 @@
+import React, { useState } from "react";
+import {
+  Bell,
+  Bookmark,
+  Calendar,
+  CheckCircle2,
+  HelpCircle,
+  Inbox,
+  Minus,
+  PanelLeft,
+  RefreshCw,
+  Settings,
+  Square,
+  StickyNote,
+  Users,
+  X,
+} from "lucide-react";
+import { useAppStore } from "../stores/useAppStore";
+import { cn } from "../lib/cn";
+import { formatRelativeTime, formatSyncAgo } from "../lib/format";
+import { isTauriRuntime } from "../lib/transport";
+import { PoolbLockup } from "./BrandMark";
+
+export const TitleBar: React.FC = () => {
+  const settings = useAppStore((s) => s.settings);
+  const workspaces = useAppStore((s) => s.workspaces);
+  const accounts = useAppStore((s) => s.accounts);
+  const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
+  const activeView = useAppStore((s) => s.activeView);
+  const syncStatus = useAppStore((s) => s.syncStatus);
+  const lastSyncAt = useAppStore((s) => s.lastSyncAt);
+  const alerts = useAppStore((s) => s.alerts);
+  const alertsOpen = useAppStore((s) => s.modals.alertsOpen);
+  const helpOpen = useAppStore((s) => s.modals.helpOpen);
+
+  const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
+  const setActiveView = useAppStore((s) => s.setActiveView);
+  const toggleSidebar = useAppStore((s) => s.toggleSidebar);
+  const syncNow = useAppStore((s) => s.syncNow);
+  const openSettings = useAppStore((s) => s.openSettings);
+  const setAlertsOpen = useAppStore((s) => s.setAlertsOpen);
+  const setHelpOpen = useAppStore((s) => s.setHelpOpen);
+  const markAlertsRead = useAppStore((s) => s.markAlertsRead);
+  const clearAlerts = useAppStore((s) => s.clearAlerts);
+  const setOnboardingOpen = useAppStore((s) => s.setOnboardingOpen);
+
+  const [pausedAlerts, setPausedAlerts] = useState(false);
+
+  const unseenAlerts = alerts.filter((a) => !a.read).length;
+  const totalUnread = accounts.reduce((acc, a) => acc + a.unreadCount, 0);
+  const showRail = settings.appearance.showAccountBar;
+
+  const handleWindowAction = async (action: "minimize" | "maximize" | "close") => {
+    if (!isTauriRuntime()) return;
+    try {
+      const { getCurrentWindow } = await import("@tauri-apps/api/window");
+      const win = getCurrentWindow();
+      if (action === "minimize") await win.minimize();
+      else if (action === "maximize") await win.toggleMaximize();
+      else await win.close();
+    } catch {
+      /* ignore outside Tauri */
+    }
+  };
+
+  return (
+    <header
+      className="titlebar-drag relative flex h-[38px] w-full shrink-0 items-center justify-between px-2.5 select-none"
+      style={{ backgroundColor: "var(--surface-frame)" }}
+    >
+      {/* Left zone: Brand Lockup + Sidebar toggle + Sync status chip + migrated rail icons if hidden */}
+      <div className="titlebar-no-drag flex items-center gap-1.5 min-w-0">
+        <button
+          type="button"
+          onClick={() => {
+            setActiveView("mail");
+            setActiveWorkspace(null);
+          }}
+          title="poolb — Back to All Accounts"
+          className="press-scale inline-flex h-[28px] items-center rounded-[7px] px-1.5 text-[var(--text-primary)] hover:bg-[var(--fill-hover)] transition-colors"
+        >
+          <PoolbLockup layout="horizontal" markSize={16} />
+        </button>
+
+        <div
+          className="mx-0.5 h-[14px] w-[1px] shrink-0"
+          style={{ backgroundColor: "var(--border-separator)" }}
+          aria-hidden="true"
+        />
+
+        <button
+          type="button"
+          onClick={toggleSidebar}
+          title="Toggle Sidebar"
+          className="inline-flex h-[28px] w-[30px] items-center justify-center rounded-[7px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors"
+        >
+          <PanelLeft size={15} strokeWidth={1.75} />
+        </button>
+
+        {!showRail && (
+          <div className="flex items-center gap-0.5 mr-1">
+            {(
+              [
+                { id: "mail", icon: Inbox, label: "Inbox" },
+                { id: "calendar", icon: Calendar, label: "Calendar" },
+                { id: "contacts", icon: Users, label: "Contacts" },
+                { id: "notes", icon: StickyNote, label: "Notes" },
+                { id: "bookmarks", icon: Bookmark, label: "Bookmarks" },
+              ] as const
+            ).map((item) => (
+              <button
+                key={item.id}
+                type="button"
+                onClick={() => setActiveView(item.id)}
+                title={item.label}
+                className={cn(
+                  "inline-flex h-[26px] w-[28px] items-center justify-center rounded-[6px] transition-colors",
+                  activeView === item.id
+                    ? "bg-[var(--fill-selected)] text-[var(--text-primary)]"
+                    : "text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
+                )}
+              >
+                <item.icon size={14} strokeWidth={1.75} />
+              </button>
+            ))}
+            <button
+              type="button"
+              onClick={() => openSettings()}
+              title="Settings (Ctrl+,)"
+              className="inline-flex h-[26px] w-[28px] items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors"
+            >
+              <Settings size={14} strokeWidth={1.75} />
+            </button>
+          </div>
+        )}
+
+        <button
+          type="button"
+          onClick={() => void syncNow()}
+          title="Sync all accounts (Ctrl+Shift+N)"
+          className="inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors"
+        >
+          {syncStatus === "syncing" ? (
+            <RefreshCw size={12} className="animate-spin text-[var(--accent)]" />
+          ) : (
+            <CheckCircle2 size={12} className="text-[var(--text-secondary)] opacity-75" />
+          )}
+          <span className="truncate">
+            {syncStatus === "syncing" ? "Syncing…" : formatSyncAgo(lastSyncAt)}
+          </span>
+        </button>
+      </div>
+
+      {/* Center zone: Workspace Tabs */}
+      <div className="titlebar-no-drag flex items-center gap-1 rounded-full px-1 py-0.5">
+        <button
+          type="button"
+          onClick={() => setActiveWorkspace(null)}
+          className={cn(
+            "inline-flex h-[26px] items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-all duration-200",
+            activeWorkspaceId === null
+              ? "bg-[var(--fill-selected)] text-[var(--text-primary)]"
+              : "text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
+          )}
+        >
+          <span>All Accounts</span>
+          {settings.workspaces.allAccountsShowUnread && totalUnread > 0 && (
+            <span className="rounded-full bg-[var(--fill-pill)] px-1.5 py-0.2 text-[10.5px] font-semibold tabular-nums text-[var(--text-secondary)]">
+              {totalUnread}
+            </span>
+          )}
+        </button>
+
+        {workspaces.map((ws) => {
+          const unread = accounts
+            .filter((a) => ws.accountIds.includes(a.id))
+            .reduce((sum, a) => sum + a.unreadCount, 0);
+          const active = activeWorkspaceId === ws.id;
+          return (
+            <button
+              key={ws.id}
+              type="button"
+              onClick={() => setActiveWorkspace(ws.id)}
+              className={cn(
+                "inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-all duration-200",
+                active
+                  ? "bg-[var(--fill-selected)] text-[var(--text-primary)]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              <span className="text-[12px] leading-none">{ws.icon}</span>
+              <span>{ws.name}</span>
+              {ws.showUnreadCount && unread > 0 && (
+                <span className="rounded-full bg-[var(--fill-pill)] px-1.5 text-[10.5px] font-semibold tabular-nums text-[var(--text-secondary)]">
+                  {unread}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+
+      {/* Right zone: Alerts Bell, Help (?), Native Window Controls */}
+      <div className="titlebar-no-drag flex items-center gap-1">
+        {/* Alerts Bell */}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !alertsOpen;
+              setAlertsOpen(next);
+              setHelpOpen(false);
+              if (next) markAlertsRead();
+            }}
+            title="Notifications & Alerts"
+            className={cn(
+              "relative inline-flex h-[28px] w-[28px] items-center justify-center rounded-[7px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors",
+              alertsOpen && "bg-[var(--fill-selected)] text-[var(--text-primary)]"
+            )}
+          >
+            <Bell size={14} strokeWidth={1.75} />
+            {unseenAlerts > 0 && (
+              <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--palette-red)]" />
+            )}
+          </button>
+
+          {alertsOpen && (
+            <div
+              className="animate-modal-in absolute right-0 top-[34px] z-50 w-[320px] rounded-[14px] p-3"
+              style={{
+                backgroundColor: "var(--surface-popover)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              <div className="flex items-center justify-between pb-2 border-b border-[var(--border-separator)]">
+                <span className="text-[13px] font-semibold">Alerts</span>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setPausedAlerts((v) => !v)}
+                    className="rounded-full bg-[var(--fill-pill)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  >
+                    {pausedAlerts ? "Resume" : "Pause 1h"}
+                  </button>
+                  {alerts.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={clearAlerts}
+                      className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+              {alerts.length === 0 ? (
+                <div className="py-8 text-center text-[12px] text-[var(--text-secondary)]">
+                  No recent alerts. You're all caught up.
+                </div>
+              ) : (
+                <div className="mt-2 max-h-[260px] space-y-1.5 overflow-y-auto">
+                  {alerts.map((a) => (
+                    <div
+                      key={a.id}
+                      className="rounded-[9px] p-2 hover:bg-[var(--fill-hover)] transition-colors"
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-[12.5px] font-medium truncate">{a.title}</span>
+                        <span className="text-[10.5px] text-[var(--text-tertiary)] shrink-0">
+                          {formatRelativeTime(a.createdAt)}
+                        </span>
+                      </div>
+                      <p className="mt-0.5 text-[11.5px] text-[var(--text-secondary)] line-clamp-2">
+                        {a.body}
+                      </p>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* Help Button */}
+        <div className="relative">
+          <button
+            type="button"
+            onClick={() => {
+              setHelpOpen(!helpOpen);
+              setAlertsOpen(false);
+            }}
+            title="Help & Shortcuts"
+            className={cn(
+              "inline-flex h-[28px] w-[28px] items-center justify-center rounded-[7px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors",
+              helpOpen && "bg-[var(--fill-selected)] text-[var(--text-primary)]"
+            )}
+          >
+            <HelpCircle size={14} strokeWidth={1.75} />
+          </button>
+
+          {helpOpen && (
+            <div
+              className="animate-modal-in absolute right-0 top-[34px] z-50 w-[300px] rounded-[14px] p-4"
+              style={{
+                backgroundColor: "var(--surface-popover)",
+                boxShadow: "var(--shadow-popover)",
+              }}
+            >
+              <p className="font-editorial text-[17px] leading-snug text-[var(--text-primary)]">
+                Fast, calm, local-first mail built on Rust.
+              </p>
+              <div className="mt-3 space-y-1.5 text-[12px] text-[var(--text-secondary)] border-t border-[var(--border-separator)] pt-2.5">
+                <div className="flex justify-between">
+                  <span>Command Palette</span>
+                  <kbd className="rounded-[5px] bg-[var(--fill-pill)] px-1.5 py-0.5 text-[10.5px] font-semibold">Ctrl+K</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span>Compose Message</span>
+                  <kbd className="rounded-[5px] bg-[var(--fill-pill)] px-1.5 py-0.5 text-[10.5px] font-semibold">Ctrl+N</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span>Toggle Ask AI</span>
+                  <kbd className="rounded-[5px] bg-[var(--fill-pill)] px-1.5 py-0.5 text-[10.5px] font-semibold">Ctrl+J</kbd>
+                </div>
+                <div className="flex justify-between">
+                  <span>Settings</span>
+                  <kbd className="rounded-[5px] bg-[var(--fill-pill)] px-1.5 py-0.5 text-[10.5px] font-semibold">Ctrl+,</kbd>
+                </div>
+              </div>
+              <div className="mt-3 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHelpOpen(false);
+                    setOnboardingOpen(true);
+                  }}
+                  className="flex-1 rounded-full bg-[var(--fill-pill)] py-1.5 text-[12px] font-medium hover:bg-[var(--fill-pill-hover)] transition-colors"
+                >
+                  Welcome Tour
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setHelpOpen(false);
+                    openSettings("shortcuts");
+                  }}
+                  className="flex-1 rounded-full bg-[var(--fill-pill)] py-1.5 text-[12px] font-medium hover:bg-[var(--fill-pill-hover)] transition-colors"
+                >
+                  All Shortcuts
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Native Windows Caption Controls */}
+        <div className="ml-1 flex items-center">
+          <button
+            type="button"
+            onClick={() => void handleWindowAction("minimize")}
+            aria-label="Minimize"
+            className="inline-flex h-[32px] w-[38px] items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors"
+          >
+            <Minus size={13} />
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleWindowAction("maximize")}
+            aria-label="Maximize"
+            className="inline-flex h-[32px] w-[38px] items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors"
+          >
+            <Square size={11} />
+          </button>
+          <button
+            type="button"
+            onClick={() => void handleWindowAction("close")}
+            aria-label="Close"
+            className="inline-flex h-[32px] w-[38px] items-center justify-center rounded-[6px] text-[var(--text-secondary)] hover:bg-[#E81123] hover:text-white transition-colors"
+          >
+            <X size={14} />
+          </button>
+        </div>
+      </div>
+    </header>
+  );
+};

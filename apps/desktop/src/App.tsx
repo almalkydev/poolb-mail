@@ -1,0 +1,530 @@
+import React, { useEffect, useRef, useState } from "react";
+import { Mail } from "lucide-react";
+import { useAppStore } from "./stores/useAppStore";
+import { cn } from "./lib/cn";
+import { eventToCombo, isEditableTarget, resolveBindings } from "./lib/shortcuts";
+import { TitleBar } from "./components/TitleBar";
+import { ActivityRail } from "./components/ActivityRail";
+import { MailboxSidebar } from "./components/MailboxSidebar";
+import { MessageList } from "./components/MessageList";
+import { MinimalHome } from "./components/MinimalHome";
+import { ReaderPane } from "./components/ReaderPane";
+import { AiChatView } from "./components/AiChatView";
+import { AccountSheet } from "./components/AccountSheet";
+import { ComposeModal } from "./components/ComposeModal";
+import { SearchPalette } from "./components/SearchPalette";
+import { OnboardingTour } from "./components/OnboardingTour";
+import { NotchHud, TrayPopup, UndoToastStack } from "./components/AuxWindows";
+import { SparkleIcon } from "./components/BrandMark";
+import { StartupSplash } from "./components/StartupSplash";
+import { UpdateBanner } from "./components/UpdateBanner";
+import { BookmarksPage, CalendarPage, ContactsPage, NotesPage } from "./views";
+import { SettingsWindow } from "./settings/SettingsWindow";
+
+function getWindowRoute(): "main" | "notch" | "tray" | "settings" {
+  if (typeof window === "undefined") return "main";
+  const w = new URLSearchParams(window.location.search).get("window");
+  if (w === "notch" || w === "tray" || w === "settings") return w;
+  return "main";
+}
+
+export const App: React.FC = () => {
+  const windowRoute = getWindowRoute();
+
+  const initialized = useAppStore((s) => s.initialized);
+  const bootstrap = useAppStore((s) => s.bootstrap);
+  const settings = useAppStore((s) => s.settings);
+  const accounts = useAppStore((s) => s.accounts);
+  const workspaces = useAppStore((s) => s.workspaces);
+  const activeView = useAppStore((s) => s.activeView);
+  const activeMailboxRole = useAppStore((s) => s.activeMailboxRole);
+  const activeThreadId = useAppStore((s) => s.activeThreadId);
+  const selectedThreadIds = useAppStore((s) => s.selectedThreadIds);
+  const rightPaneMode = useAppStore((s) => s.rightPaneMode);
+  const sidebarCollapsed = useAppStore((s) => s.sidebarCollapsed);
+  const modals = useAppStore((s) => s.modals);
+
+  const openThread = useAppStore((s) => s.openThread);
+  const setRightPaneMode = useAppStore((s) => s.setRightPaneMode);
+  const closeSettings = useAppStore((s) => s.closeSettings);
+  const updateSettings = useAppStore((s) => s.updateSettings);
+
+  const [sidebarWidth, setSidebarWidth] = useState(240);
+  const [listWidth, setListWidth] = useState(340);
+  const [draggingHandle, setDraggingHandle] = useState<"sidebar" | "list" | null>(null);
+  const [splashPhase, setSplashPhase] = useState<"entering" | "exiting" | "done">(() =>
+    windowRoute === "main" ? "entering" : "done"
+  );
+  const [splashKey, setSplashKey] = useState(0);
+  const chordRef = useRef<{ key: string; at: number } | null>(null);
+  const autoCheckScheduledRef = useRef(false);
+
+  useEffect(() => {
+    if (windowRoute !== "main") return;
+    const onReplay = () => {
+      closeSettings();
+      setSplashKey((k) => k + 1);
+      setSplashPhase("entering");
+    };
+    window.addEventListener("poolb:replay-splash", onReplay);
+    return () => window.removeEventListener("poolb:replay-splash", onReplay);
+  }, [windowRoute, closeSettings]);
+
+  useEffect(() => {
+    void bootstrap();
+  }, [bootstrap]);
+
+  // Silent non-blocking GitHub Releases update check ~4s after cold start
+  useEffect(() => {
+    if (windowRoute !== "main" || !initialized || autoCheckScheduledRef.current) return;
+    if (!settings.updates.checkAutomatically) return;
+    autoCheckScheduledRef.current = true;
+
+    const timer = window.setTimeout(() => {
+      const state = useAppStore.getState();
+      if (!state.settings.updates.checkAutomatically) return;
+      void state
+        .checkForUpdates({
+          channel: state.settings.updates.channel,
+          includePrerelease: state.settings.updates.channel === "beta",
+          silent: true,
+        })
+        .then((res) => {
+          if (
+            res.status === "update_available" &&
+            state.settings.updates.downloadAndInstallAutomatically &&
+            res.downloadUrl &&
+            res.assetName
+          ) {
+            void useAppStore.getState().downloadAndInstallUpdate(true);
+          }
+        });
+    }, 4000);
+
+    return () => window.clearTimeout(timer);
+  }, [windowRoute, initialized, settings.updates.checkAutomatically]);
+
+  useEffect(() => {
+    if (initialized) {
+      setSidebarWidth(settings.appearance.sidebarWidth || 240);
+      setListWidth(settings.appearance.listWidth || 340);
+    }
+  }, [initialized, settings.appearance.sidebarWidth, settings.appearance.listWidth]);
+
+  // Global KeyboardShortcutManager supporting all 4 presets + reserved shortcuts
+  useEffect(() => {
+    if (windowRoute !== "main") return;
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      const state = useAppStore.getState();
+      const combo = eventToCombo(e);
+      const editable = isEditableTarget(e.target);
+
+      // Reserved always-available shortcuts
+      if (combo === "Ctrl+,") {
+        e.preventDefault();
+        state.openSettings();
+        return;
+      }
+      if (combo === "Ctrl+K" || (!editable && combo === "/")) {
+        const bindings = resolveBindings(state.settings.shortcuts.preset, state.settings.shortcuts.customBindings);
+        if (combo === "Ctrl+K" || bindings.search_palette === "/") {
+          e.preventDefault();
+          state.setSearchPaletteOpen(!state.modals.searchPaletteOpen);
+          return;
+        }
+      }
+      if (combo === "Escape") {
+        if (state.modals.searchPaletteOpen) state.setSearchPaletteOpen(false);
+        else if (state.modals.settingsOpen) state.closeSettings();
+        else if (state.modals.addAccountOpen) state.closeAddAccount();
+        else if (state.modals.composeOpen) state.closeCompose();
+        else if (state.modals.onboardingOpen) state.setOnboardingOpen(false);
+        else if (state.modals.alertsOpen) state.setAlertsOpen(false);
+        else if (state.modals.helpOpen) state.setHelpOpen(false);
+        else if (state.selectedThreadIds.length > 1) state.clearSelection();
+        else if (state.settings.appearance.layout !== "panels" && state.activeThreadId) {
+          void state.openThread(null);
+        }
+        return;
+      }
+
+      // Zoom controls (Ctrl+=/-/0 & Ctrl+Shift+=/-/0)
+      if ((e.ctrlKey || e.metaKey) && (e.key === "=" || e.key === "+" || e.key === "-" || e.key === "0")) {
+        e.preventDefault();
+        const isEmail = e.shiftKey || e.altKey;
+        void state.updateSettings((s) => {
+          if (isEmail) {
+            const cur = s.appearance.emailScale;
+            const next = e.key === "0" ? 1 : e.key === "-" ? Math.max(0.8, cur - 0.1) : Math.min(2.0, cur + 0.1);
+            return { ...s, appearance: { ...s.appearance, emailScale: Number(next.toFixed(2)) } };
+          }
+          const cur = s.appearance.zoom;
+          const next = e.key === "0" ? 1 : e.key === "-" ? Math.max(0.8, cur - 0.1) : Math.min(1.6, cur + 0.1);
+          return { ...s, appearance: { ...s.appearance, zoom: Number(next.toFixed(2)) } };
+        });
+        return;
+      }
+
+      // Account switch Ctrl+1..9
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && /^[1-9]$/.test(e.key)) {
+        const idx = Number(e.key) - 1;
+        if (state.accounts[idx]) {
+          e.preventDefault();
+          state.setActiveAccount(state.accounts[idx].id);
+          return;
+        }
+      }
+
+      // Workspace switch Alt+0..9
+      if (e.altKey && !e.ctrlKey && /^[0-9]$/.test(e.key)) {
+        e.preventDefault();
+        if (e.key === "0") state.setActiveWorkspace(null);
+        else {
+          const ws = state.workspaces[Number(e.key) - 1];
+          if (ws) state.setActiveWorkspace(ws.id);
+        }
+        return;
+      }
+
+      if (editable) return;
+
+      // Undo Ctrl+Z
+      if (combo === "Ctrl+Z") {
+        e.preventDefault();
+        void state.triggerUndo();
+        return;
+      }
+
+      // Any open modal blocks single-key mail shortcuts
+      if (
+        state.modals.composeOpen ||
+        state.modals.addAccountOpen ||
+        state.modals.settingsOpen ||
+        state.modals.searchPaletteOpen
+      ) {
+        return;
+      }
+
+      const bindings = resolveBindings(
+        state.settings.shortcuts.preset,
+        state.settings.shortcuts.customBindings
+      );
+
+      // 2-key chord support (G I, G T, G D)
+      const now = Date.now();
+      if (chordRef.current && now - chordRef.current.at < 900) {
+        const seq = `${chordRef.current.key} ${e.key.toUpperCase()}`;
+        chordRef.current = null;
+        if (seq === bindings.go_to_inbox) {
+          e.preventDefault();
+          state.selectMailbox("inbox");
+          return;
+        }
+        if (seq === bindings.go_to_sent) {
+          e.preventDefault();
+          state.selectMailbox("sent");
+          return;
+        }
+        if (seq === bindings.go_to_drafts) {
+          e.preventDefault();
+          state.selectMailbox("drafts");
+          return;
+        }
+      }
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toUpperCase() === "G") {
+        chordRef.current = { key: "G", at: now };
+        return;
+      }
+
+      const matches = (target: string) => target.toUpperCase() === combo.toUpperCase() || target === e.key;
+
+      if (matches(bindings.new_message)) {
+        e.preventDefault();
+        state.openCompose();
+      } else if (matches(bindings.toggle_ask_ai)) {
+        e.preventDefault();
+        state.setActiveView("mail");
+        state.setRightPaneMode(state.rightPaneMode === "ai" ? "reader" : "ai");
+      } else if (matches(bindings.refresh_sync) || e.key === "F5") {
+        e.preventDefault();
+        void state.syncNow();
+      } else if (state.activeView === "mail") {
+        if (matches(bindings.next_message) || e.key === "ArrowDown") {
+          e.preventDefault();
+          state.selectNextThread(1);
+        } else if (matches(bindings.previous_message) || e.key === "ArrowUp") {
+          e.preventDefault();
+          state.selectNextThread(-1);
+        } else if (matches(bindings.archive)) {
+          e.preventDefault();
+          void state.runBatchAction("archive");
+        } else if (matches(bindings.delete)) {
+          e.preventDefault();
+          void state.runBatchAction("trash");
+        } else if (matches(bindings.toggle_read) && state.activeThread) {
+          e.preventDefault();
+          void state.runBatchAction(state.activeThread.isRead ? "mark_unread" : "mark_read");
+        } else if (matches(bindings.toggle_star) && state.activeThread) {
+          e.preventDefault();
+          void state.runBatchAction(state.activeThread.isStarred ? "unstar" : "star");
+        } else if (matches(bindings.snooze)) {
+          e.preventDefault();
+          void state.runBatchAction("snooze");
+        } else if (matches(bindings.mark_junk)) {
+          e.preventDefault();
+          void state.runBatchAction("mark_junk");
+        } else if (matches(bindings.reply) && state.activeThread && state.messages.length > 0) {
+          e.preventDefault();
+          const last = state.messages[state.messages.length - 1];
+          state.openCompose({
+            accountId: state.activeThread.accountId,
+            to: [last.from],
+            subject: `Re: ${state.activeThread.subject}`,
+            replyToMessageId: last.id,
+            replyMode: "reply",
+          });
+        }
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [windowRoute, accounts, workspaces]);
+
+  // Drag resize handlers for Sidebar & MessageList
+  const startResize = (which: "sidebar" | "list", startX: number) => {
+    setDraggingHandle(which);
+    const initial = which === "sidebar" ? sidebarWidth : listWidth;
+    const onMove = (ev: MouseEvent) => {
+      const delta = ev.clientX - startX;
+      if (which === "sidebar") {
+        setSidebarWidth(Math.max(200, Math.min(360, initial + delta)));
+      } else {
+        setListWidth(Math.max(260, Math.min(600, initial + delta)));
+      }
+    };
+    const onUp = () => {
+      setDraggingHandle(null);
+      window.removeEventListener("mousemove", onMove);
+      window.removeEventListener("mouseup", onUp);
+    };
+    window.addEventListener("mousemove", onMove);
+    window.addEventListener("mouseup", onUp);
+  };
+
+  // Auxiliary Window Routes
+  if (windowRoute === "notch") return <NotchHud />;
+  if (windowRoute === "tray") return <TrayPopup />;
+  if (windowRoute === "settings") {
+    return (
+      <div className="h-screen w-screen overflow-hidden">
+        <SettingsWindow standalone />
+      </div>
+    );
+  }
+
+  const layout = settings.appearance.layout;
+  const showMultiSelect = selectedThreadIds.length > 1;
+  const showReaderInPanels = rightPaneMode === "reader" && (activeThreadId !== null || showMultiSelect);
+  const revealActive = splashPhase !== "entering";
+  const paneAnimClass = revealActive ? "animate-pane-in" : undefined;
+  const paneDelay = (ms: number): React.CSSProperties | undefined =>
+    revealActive ? { animationDelay: `${ms}ms` } : undefined;
+
+  return (
+    <div
+      className="flex h-screen w-screen flex-col overflow-hidden"
+      style={{
+        backgroundColor: "var(--surface-frame)",
+        zoom: settings.appearance.zoom,
+      }}
+    >
+      <div className={cn("relative z-20 w-full shrink-0", paneAnimClass)} style={paneDelay(0)}>
+        <TitleBar />
+      </div>
+
+      <div className="flex min-h-0 flex-1 overflow-hidden pr-[6px] pb-[6px]">
+        <div className={cn("flex shrink-0", paneAnimClass)} style={paneDelay(50)}>
+          <ActivityRail />
+        </div>
+
+        {/* Main View Router */}
+        {activeView === "calendar" ? (
+          <div key="calendar" className="animate-view-in flex min-w-0 flex-1 overflow-hidden rounded-[10px]">
+            <CalendarPage />
+          </div>
+        ) : activeView === "contacts" ? (
+          <div key="contacts" className="animate-view-in flex min-w-0 flex-1 overflow-hidden rounded-[10px]">
+            <ContactsPage />
+          </div>
+        ) : activeView === "notes" ? (
+          <div key="notes" className="animate-view-in flex min-w-0 flex-1 overflow-hidden rounded-[10px]">
+            <NotesPage />
+          </div>
+        ) : activeView === "bookmarks" ? (
+          <div key="bookmarks" className="animate-view-in flex min-w-0 flex-1 overflow-hidden rounded-[10px]">
+            <BookmarksPage />
+          </div>
+        ) : (
+          /* Mail Workspace supporting all 4 Layout Modes */
+          <main key="mail" className="animate-view-in flex min-w-0 flex-1 overflow-hidden">
+            {!sidebarCollapsed && (
+              <>
+                <div className={cn("flex h-full shrink-0", paneAnimClass)} style={paneDelay(100)}>
+                  <MailboxSidebar width={sidebarWidth} />
+                </div>
+                <div
+                  className="resize-handle"
+                  data-dragging={draggingHandle === "sidebar"}
+                  onMouseDown={(e) => startResize("sidebar", e.clientX)}
+                  onDoubleClick={() => {
+                    setSidebarWidth(240);
+                    void updateSettings((s) => ({
+                      ...s,
+                      appearance: { ...s.appearance, sidebarWidth: 240 },
+                    }));
+                  }}
+                />
+              </>
+            )}
+
+            <div key={layout} className="animate-layout-in flex min-w-0 flex-1 overflow-hidden">
+              {layout === "panels" && (
+                <>
+                  <div className={cn("flex h-full shrink-0", paneAnimClass)} style={paneDelay(150)}>
+                    <MessageList width={listWidth} />
+                  </div>
+                  <div
+                    className="resize-handle"
+                    data-dragging={draggingHandle === "list"}
+                    onMouseDown={(e) => startResize("list", e.clientX)}
+                    onDoubleClick={() => {
+                      setListWidth(340);
+                      void updateSettings((s) => ({
+                        ...s,
+                        appearance: { ...s.appearance, listWidth: 340 },
+                      }));
+                    }}
+                  />
+                  <div className={cn("flex min-w-0 flex-1 overflow-hidden", paneAnimClass)} style={paneDelay(200)}>
+                    {showReaderInPanels ? <ReaderPane /> : <AiChatView />}
+                  </div>
+                </>
+              )}
+
+              {layout === "wide" && (
+                <div className="flex min-w-0 flex-1 gap-1.5 overflow-hidden">
+                  {activeThreadId || showMultiSelect ? (
+                    <ReaderPane onBack={() => void openThread(null)} />
+                  ) : (
+                    <MessageList wideMode />
+                  )}
+                  {settings.ai.enabled && settings.appearance.wideShowAskAi && (
+                    <div className="w-[380px] shrink-0 flex overflow-hidden">
+                      <AiChatView compact />
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {layout === "spark" && (
+                <div className="flex min-w-0 flex-1 flex-col gap-1.5 overflow-hidden">
+                  <div className="flex items-center justify-center py-0.5">
+                    <div className="inline-flex rounded-full bg-[var(--fill-pill)] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setRightPaneMode("reader")}
+                        className={cn(
+                          "press-scale inline-flex h-[26px] items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold transition-colors",
+                          rightPaneMode !== "ai"
+                            ? "bg-[var(--fill-selected)] text-[var(--text-primary)]"
+                            : "text-[var(--text-secondary)]"
+                        )}
+                      >
+                        <Mail size={12.5} /> Mail
+                      </button>
+                      {settings.ai.enabled && (
+                        <button
+                          type="button"
+                          onClick={() => setRightPaneMode("ai")}
+                          className={cn(
+                            "press-scale inline-flex h-[26px] items-center gap-1.5 rounded-full px-3.5 text-[12px] font-semibold transition-colors",
+                            rightPaneMode === "ai"
+                              ? "bg-[var(--fill-selected)] text-[var(--text-primary)]"
+                              : "text-[var(--text-secondary)]"
+                          )}
+                        >
+                          <SparkleIcon size={12} /> Ask AI
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                  {rightPaneMode === "ai" ? (
+                    <AiChatView />
+                  ) : activeThreadId || showMultiSelect ? (
+                    <ReaderPane onBack={() => void openThread(null)} />
+                  ) : (
+                    <MessageList wideMode />
+                  )}
+                </div>
+              )}
+
+              {layout === "minimal" && (
+                <div className="flex min-w-0 flex-1 overflow-hidden">
+                  {rightPaneMode === "ai" ? (
+                    <AiChatView />
+                  ) : activeThreadId || showMultiSelect ? (
+                    <ReaderPane onBack={() => void openThread(null)} />
+                  ) : activeMailboxRole === "inbox" ? (
+                    <MinimalHome />
+                  ) : (
+                    <MessageList wideMode />
+                  )}
+                </div>
+              )}
+            </div>
+          </main>
+        )}
+      </div>
+
+      {/* Modals & Floating Overlays */}
+      <UpdateBanner />
+      <AccountSheet />
+      <ComposeModal />
+      <SearchPalette />
+      <OnboardingTour />
+      <UndoToastStack />
+
+      {modals.settingsOpen && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center p-6"
+          style={{ backgroundColor: "var(--scrim-modal)" }}
+          onClick={closeSettings}
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="animate-modal-in h-[min(680px,88vh)] w-[min(900px,92vw)] overflow-hidden rounded-[16px]"
+            style={{ boxShadow: "var(--shadow-modal)" }}
+          >
+            <SettingsWindow
+              onClose={closeSettings}
+              initialSection={modals.settingsInitialSection}
+            />
+          </div>
+        </div>
+      )}
+
+      {splashPhase !== "done" && (
+        <StartupSplash
+          key={splashKey}
+          initialized={initialized}
+          onRevealStart={() => setSplashPhase("exiting")}
+          onComplete={() => setSplashPhase("done")}
+        />
+      )}
+    </div>
+  );
+};
+
+export default App;

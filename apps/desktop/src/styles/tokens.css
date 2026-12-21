@@ -1,0 +1,924 @@
+@import "tailwindcss";
+
+/* ==========================================================================
+   Poolb Mail — Visual Design System & Motion Tokens
+   Exact 5 calibrated flat surfaces, 10 accents, 13 Apple-system squircle
+   colors, 10 label colors, and 120fps GPU-composited spring physics.
+   ========================================================================== */
+
+@property --ai-angle {
+  syntax: "<angle>";
+  initial-value: 0deg;
+  inherits: false;
+}
+
+:root,
+[data-theme="dark"] {
+  color-scheme: dark;
+
+  /* 5 Calibrated Flat Surfaces */
+  --surface-frame: #0a0a0a;
+  --surface-sidebar: #111111;
+  --surface-list: #1a1a1a;
+  --surface-reader: #1a1a1a;
+  --surface-assistant: #161616;
+
+  /* Chrome & Secondary Windows */
+  --surface-tooltip: #242424;
+  --surface-popover: #2a2a2a;
+  --surface-palette: #222224;
+  --surface-sheet: #1e1e1e;
+  --surface-elevated: #222222;
+  --surface-input: #232325;
+  --surface-settings-bg: #1c1c1e;
+  --surface-settings-sidebar: #262628;
+  --surface-settings-card: rgba(255, 255, 255, 0.055);
+  --surface-settings-card-solid: #262629;
+
+  /* Borders & Interactive Fills */
+  --border-separator: rgba(255, 255, 255, 0.078);
+  --border-edge: rgba(255, 255, 255, 0.078);
+  --border-strong: rgba(255, 255, 255, 0.14);
+  --fill-hover: rgba(255, 255, 255, 0.06);
+  --fill-selected: rgba(255, 255, 255, 0.13);
+  --fill-pill: rgba(255, 255, 255, 0.07);
+  --fill-pill-hover: rgba(255, 255, 255, 0.12);
+  --scrim-modal: rgba(0, 0, 0, 0.55);
+  --scrim-light: rgba(0, 0, 0, 0.38);
+
+  /* Text Hierarchy */
+  --text-primary: #ffffff;
+  --text-secondary: rgba(255, 255, 255, 0.549);
+  --text-tertiary: rgba(255, 255, 255, 0.251);
+  --text-error: #ff9e94;
+
+  /* Brand Identity Tokens (Poolb Brand Identity System) */
+  --brand-electric-blue: #3e62ff;
+  --brand-obsidian: #0b0b0c;
+  --brand-alabaster: #f6f6f4;
+
+  /* Primary CTA & Accent */
+  --accent: #3e62ff;
+  --accent-rgb: 62, 98, 255;
+  --accent-settings: #3e62ff;
+  --compose-bg: #ffffff;
+  --compose-ink: #0b0b0c;
+  --unread-tint-alpha: 0.11;
+
+  /* Semantic & Apple-System Settings Palette (13 colors) */
+  --palette-blue: #0a84ff;
+  --palette-purple: #bf5af2;
+  --palette-pink: #ff375f;
+  --palette-green: #30d158;
+  --palette-red: #ff453a;
+  --palette-orange: #ff9f0a;
+  --palette-yellow: #ffd60a;
+  --palette-indigo: #5e5ce6;
+  --palette-teal: #40cbe0;
+  --palette-mint: #66d4cf;
+  --palette-cyan: #64d2ff;
+  --palette-brown: #ac8e68;
+  --palette-gray: #8e8e93;
+  --destructive-fill: #e53e3e;
+  --destructive-hover: #f03e3e;
+
+  /* 10 User Label Colors (7 default + 3 extra) */
+  --label-coral: #e8564a;
+  --label-orange: #ed731a;
+  --label-amber: #d69900;
+  --label-green: #339e4d;
+  --label-teal: #0d999e;
+  --label-blue: #2973eb;
+  --label-indigo: #5b5ce6;
+  --label-violet: #8c52db;
+  --label-rose: #e33d6b;
+  --label-slate: #7c8594;
+
+  /* Typography */
+  --font-sans: "Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system, BlinkMacSystemFont, sans-serif;
+  --font-display: "Inter Display", "Inter", "Segoe UI Variable Display", "Segoe UI", sans-serif;
+  --font-serif: Georgia, "Times New Roman", serif;
+  --font-mono: "Cascadia Mono", Consolas, "Courier New", monospace;
+  --font-active: var(--font-sans);
+
+  /* Scales */
+  --app-zoom: 1;
+  --text-scale: 1;
+  --email-scale: 1;
+
+  /* Motion — Exact Critically-Damped Spring f(t) = 1 - (1 + 2pi*t)e^(-2pi*t) */
+  --ease-spring-smooth: linear(
+    0, 0.036, 0.123, 0.238, 0.362, 0.483, 0.594, 0.692,
+    0.774, 0.841, 0.894, 0.934, 0.963, 0.982, 0.993, 1
+  );
+  --spring-ease: var(--ease-spring-smooth);
+  --ease-intro: cubic-bezier(0.16, 1, 0.3, 1);
+  --ease-quad-out: cubic-bezier(0.25, 0.46, 0.45, 0.94);
+  --ease-back-out: cubic-bezier(0.34, 1.28, 0.64, 1);
+  --ease-back-soft: cubic-bezier(0.34, 1.22, 0.64, 1);
+
+  /* Shadows (reserved strictly for floating popovers, modals, palettes, multi-select deck) */
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.48), 0 0 0 1px rgba(255, 255, 255, 0.08);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.62), 0 0 0 1px rgba(255, 255, 255, 0.1);
+}
+
+[data-theme="light"] {
+  color-scheme: light;
+
+  --surface-frame: #f4f4f4;
+  --surface-sidebar: #fbfbfb;
+  --surface-list: #ffffff;
+  --surface-reader: #ffffff;
+  --surface-assistant: #fbfbfb;
+
+  --surface-tooltip: #ffffff;
+  --surface-popover: #ffffff;
+  --surface-palette: #f9f9fb;
+  --surface-sheet: #ffffff;
+  --surface-elevated: #f2f2f5;
+  --surface-input: #f0f0f3;
+  --surface-settings-bg: #f2f2f7;
+  --surface-settings-sidebar: #e8e8ed;
+  --surface-settings-card: #ffffff;
+  --surface-settings-card-solid: #ffffff;
+
+  --border-separator: rgba(0, 0, 0, 0.102);
+  --border-edge: rgba(0, 0, 0, 0.078);
+  --border-strong: rgba(0, 0, 0, 0.16);
+  --fill-hover: rgba(0, 0, 0, 0.045);
+  --fill-selected: rgba(0, 0, 0, 0.08);
+  --fill-pill: rgba(0, 0, 0, 0.06);
+  --fill-pill-hover: rgba(0, 0, 0, 0.1);
+  --scrim-modal: rgba(0, 0, 0, 0.35);
+  --scrim-light: rgba(0, 0, 0, 0.25);
+
+  --text-primary: rgba(0, 0, 0, 0.851);
+  --text-secondary: rgba(0, 0, 0, 0.502);
+  --text-tertiary: rgba(0, 0, 0, 0.259);
+  --text-error: #d70015;
+
+  --compose-bg: #1a1a1a;
+  --compose-ink: #ffffff;
+  --unread-tint-alpha: 0.07;
+
+  --palette-red: #ff3b30;
+
+  --shadow-popover: 0 12px 32px rgba(0, 0, 0, 0.14), 0 0 0 1px rgba(0, 0, 0, 0.08);
+  --shadow-modal: 0 24px 64px rgba(0, 0, 0, 0.22), 0 0 0 1px rgba(0, 0, 0, 0.09);
+}
+
+/* 10 AppAccent Presets */
+[data-accent="multicolour"] {
+  --accent: #3e62ff;
+  --accent-rgb: 62, 98, 255;
+  --accent-settings: #3e62ff;
+}
+[data-accent="blue"] {
+  --accent: #3e62ff;
+  --accent-rgb: 62, 98, 255;
+  --accent-settings: #3e62ff;
+  --compose-bg: #3e62ff;
+  --compose-ink: #ffffff;
+}
+[data-accent="purple"] {
+  --accent: #a64fa8;
+  --accent-rgb: 166, 79, 168;
+  --accent-settings: #a64fa8;
+  --compose-bg: #a64fa8;
+  --compose-ink: #ffffff;
+}
+[data-accent="pink"] {
+  --accent: #f74f9e;
+  --accent-rgb: 247, 79, 158;
+  --accent-settings: #f74f9e;
+  --compose-bg: #f74f9e;
+  --compose-ink: #ffffff;
+}
+[data-accent="red"] {
+  --accent: #ff5257;
+  --accent-rgb: 255, 82, 87;
+  --accent-settings: #ff5257;
+  --compose-bg: #ff5257;
+  --compose-ink: #ffffff;
+}
+[data-accent="orange"] {
+  --accent: #f7821c;
+  --accent-rgb: 247, 130, 28;
+  --accent-settings: #f7821c;
+  --compose-bg: #f7821c;
+  --compose-ink: #0a0a0a;
+}
+[data-accent="yellow"] {
+  --accent: #ffc700;
+  --accent-rgb: 255, 199, 0;
+  --accent-settings: #ffc700;
+  --compose-bg: #ffc700;
+  --compose-ink: #0a0a0a;
+}
+[data-accent="green"] {
+  --accent: #61ba45;
+  --accent-rgb: 97, 186, 69;
+  --accent-settings: #61ba45;
+  --compose-bg: #61ba45;
+  --compose-ink: #ffffff;
+}
+[data-accent="graphite"] {
+  --accent: #8c8c8c;
+  --accent-rgb: 140, 140, 140;
+  --accent-settings: #8c8c8c;
+  --compose-bg: #8c8c8c;
+  --compose-ink: #ffffff;
+}
+
+/* 8 AppFontChoice Presets */
+[data-font="system"] { --font-active: var(--font-sans); }
+[data-font="rounded"] { --font-active: "Segoe UI Variable", "Nunito", "Arial Rounded MT Bold", var(--font-sans); }
+[data-font="serif"] { --font-active: Georgia, "Times New Roman", serif; }
+[data-font="monospaced"] { --font-active: var(--font-mono); }
+[data-font="avenir_next"] { --font-active: "Avenir Next", "Inter", var(--font-sans); }
+[data-font="helvetica_neue"] { --font-active: "Helvetica Neue", Helvetica, Arial, var(--font-sans); }
+[data-font="gill_sans"] { --font-active: "Gill Sans", "Gill Sans MT", Calibri, var(--font-sans); }
+[data-font="georgia"] { --font-active: Georgia, serif; }
+
+/* Base Reset */
+html,
+body,
+#root {
+  height: 100%;
+  width: 100%;
+  margin: 0;
+  padding: 0;
+  overflow: hidden;
+  font-family: var(--font-active);
+  background-color: var(--surface-frame);
+  color: var(--text-primary);
+  font-size: calc(14px * var(--text-scale));
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Frameless Window Drag Regions */
+.titlebar-drag {
+  -webkit-app-region: drag;
+  user-select: none;
+}
+
+.titlebar-no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Performance containment on list rows & panes */
+.poolb-pane {
+  contain: layout style;
+}
+
+.poolb-row {
+  contain: layout style paint;
+}
+
+/* Crisp thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.25);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 128, 0.45);
+}
+
+/* Primary Active Tab Gradient Pill (Brand Electric Blue #3E62FF) */
+.inbox-tab-primary-active {
+  background: linear-gradient(180deg, #4f72ff 0%, #3e62ff 100%);
+  color: #ffffff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.24);
+}
+
+/* Apple-System Settings Squircle Specular Header */
+.settings-squircle-sm {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0) 100%);
+}
+
+.settings-squircle-md {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.16) 0%, rgba(255, 255, 255, 0) 100%);
+}
+
+.settings-squircle-hero {
+  width: 64px;
+  height: 64px;
+  border-radius: 15px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  position: relative;
+  background-image: linear-gradient(180deg, rgba(255, 255, 255, 0.22) 0%, rgba(0, 0, 0, 0.12) 100%);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.45),
+    inset 0 -1px 0 rgba(255, 255, 255, 0.06),
+    0 8px 20px rgba(0, 0, 0, 0.28);
+}
+
+/* ==========================================================================
+   Keyframe Animations & Motion Primitives (spec-ui Section 3)
+   ========================================================================== */
+
+/* AI Border 2.4s rotating conic gradient sweep */
+@keyframes ai-border-sweep {
+  from {
+    --ai-angle: 360deg;
+  }
+  to {
+    --ai-angle: 0deg;
+  }
+}
+
+.ai-border-active {
+  position: relative;
+  border-radius: 16px;
+  background:
+    linear-gradient(var(--surface-elevated), var(--surface-elevated)) padding-box,
+    conic-gradient(
+      from var(--ai-angle),
+      #0a84ff,
+      #bf5af2,
+      #ff375f,
+      #ff9f0a,
+      #40cbe0,
+      #0a84ff
+    ) border-box;
+  border: 1.5px solid transparent;
+  animation: ai-border-sweep 2.4s linear infinite;
+}
+
+/* AI Ring 1.2s spinner */
+@keyframes ai-ring-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ai-ring-spin {
+  animation: ai-ring-spin 1.2s linear infinite;
+}
+
+/* ShimmerLines 1.4s staggered highlight sweep */
+@keyframes poolb-shimmer {
+  0% {
+    background-position: -200% 0;
+  }
+  100% {
+    background-position: 200% 0;
+  }
+}
+
+.shimmer-line {
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0.05) 25%,
+    rgba(255, 255, 255, 0.14) 50%,
+    rgba(255, 255, 255, 0.05) 75%
+  );
+  background-size: 200% 100%;
+  animation: poolb-shimmer 1.4s ease-in-out infinite;
+}
+
+[data-theme="light"] .shimmer-line {
+  background: linear-gradient(
+    90deg,
+    rgba(0, 0, 0, 0.05) 25%,
+    rgba(0, 0, 0, 0.12) 50%,
+    rgba(0, 0, 0, 0.05) 75%
+  );
+  background-size: 200% 100%;
+}
+
+/* Validation Shake (390ms 6-step damped oscillation) */
+@keyframes poolb-shake {
+  0% { transform: translateX(0); }
+  16.6% { transform: translateX(-10px); }
+  33.3% { transform: translateX(8px); }
+  50% { transform: translateX(-6px); }
+  66.6% { transform: translateX(4px); }
+  83.3% { transform: translateX(-2px); }
+  100% { transform: translateX(0); }
+}
+
+.animate-shake {
+  animation: poolb-shake 390ms var(--ease-quad-out);
+}
+
+/* RevealHost (1100ms blur-slide onboarding hero) */
+@keyframes poolb-reveal {
+  from {
+    opacity: 0;
+    transform: translateY(20px);
+    filter: blur(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+    filter: blur(0);
+  }
+}
+
+.animate-reveal {
+  animation: poolb-reveal 1100ms var(--ease-intro) both;
+}
+
+/* InboxReveal (750ms radial iris reveal) */
+@keyframes poolb-inbox-reveal {
+  from {
+    clip-path: circle(0% at 50% 50%);
+    opacity: 0.2;
+  }
+  to {
+    clip-path: circle(150% at 50% 50%);
+    opacity: 1;
+  }
+}
+
+.animate-inbox-reveal {
+  animation: poolb-inbox-reveal 750ms cubic-bezier(0.3, 0, 0.2, 1) both;
+}
+
+/* Toast Slide-Up (400ms Smooth Spring) */
+@keyframes poolb-toast-in {
+  from {
+    opacity: 0;
+    transform: translateY(80px) scale(0.96);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-toast-in {
+  animation: poolb-toast-in 400ms var(--ease-spring-smooth) both;
+}
+
+/* Modal / Palette Pop-In */
+@keyframes poolb-modal-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-modal-in {
+  animation: poolb-modal-in 240ms var(--ease-intro) both;
+}
+
+/* Branded Startup Splash (GPU-composited only) */
+@keyframes poolb-logo-bg-in {
+  from {
+    opacity: 0;
+    transform: scale(0.88);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes poolb-logo-draw {
+  from {
+    stroke-dashoffset: 1;
+    opacity: 0.25;
+  }
+  20% {
+    opacity: 1;
+  }
+  to {
+    stroke-dashoffset: 0;
+    opacity: 1;
+  }
+}
+
+@keyframes poolb-logo-dot-pop {
+  0% {
+    opacity: 0;
+    transform: scale(0);
+  }
+  70% {
+    opacity: 1;
+    transform: scale(1.16);
+  }
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+@keyframes poolb-splash-aura-pulse {
+  0%, 100% {
+    opacity: 0.65;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+@keyframes poolb-splash-rise {
+  from {
+    opacity: 0;
+    transform: translateY(10px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes poolb-splash-exit {
+  from {
+    opacity: 1;
+    transform: scale(1);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.04);
+  }
+}
+
+/* 3-Piece Poolb P/B Monogram Interactive Startup Entrance */
+@keyframes poolb-pb-p-in {
+  from {
+    opacity: 0;
+    transform: translate(-10px, 6px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translate(0, 0) scale(1);
+  }
+}
+
+@keyframes poolb-pb-b-in {
+  from {
+    opacity: 0;
+    transform: translate(10px, 4px) scale(0.92);
+  }
+  to {
+    opacity: 1;
+    transform: translate(0, 0) scale(1);
+  }
+}
+
+@keyframes poolb-pb-flap-in {
+  0% {
+    opacity: 0;
+    transform: translateY(-16px) scale(0.95);
+  }
+  70% {
+    opacity: 1;
+    transform: translateY(1.5px) scale(1.01);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes poolb-letter-in {
+  from {
+    opacity: 0;
+    transform: translateY(12px) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes poolb-ripple-ring {
+  from {
+    opacity: 0.72;
+    transform: scale(0.96);
+  }
+  to {
+    opacity: 0;
+    transform: scale(1.75);
+  }
+}
+
+.poolb-logo-bg {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: poolb-logo-bg-in 380ms var(--ease-intro) backwards;
+}
+
+.poolb-pb-p {
+  transform-box: fill-box;
+  transform-origin: left center;
+  animation: poolb-pb-p-in 480ms var(--ease-spring-smooth) 70ms backwards;
+}
+
+.poolb-pb-b {
+  transform-box: fill-box;
+  transform-origin: right center;
+  animation: poolb-pb-b-in 520ms var(--ease-spring-smooth) 120ms backwards;
+}
+
+.poolb-pb-flap {
+  transform-box: fill-box;
+  transform-origin: top center;
+  animation: poolb-pb-flap-in 480ms var(--ease-back-out) 210ms backwards;
+}
+
+.poolb-letter-in {
+  animation: poolb-letter-in 420ms var(--ease-spring-smooth) backwards;
+}
+
+.poolb-ripple-ring {
+  will-change: transform, opacity;
+  animation: poolb-ripple-ring 620ms var(--ease-intro) forwards;
+}
+
+.startup-splash-aura {
+  will-change: transform, opacity;
+  animation: poolb-splash-aura-pulse 2.2s ease-in-out infinite;
+}
+
+.startup-splash-emblem {
+  will-change: transform, opacity;
+  animation: poolb-splash-rise 460ms var(--spring-ease) backwards;
+}
+
+.startup-splash-wordmark {
+  will-change: transform, opacity;
+  animation: poolb-splash-rise 420ms var(--spring-ease) 160ms backwards;
+}
+
+.startup-splash-status {
+  animation: poolb-splash-rise 380ms var(--ease-intro) 240ms backwards;
+}
+
+.startup-splash-track {
+  animation: poolb-splash-rise 360ms var(--ease-intro) 300ms backwards;
+}
+
+.startup-splash-hint {
+  animation: poolb-splash-rise 400ms var(--ease-intro) 520ms backwards;
+}
+
+.startup-splash-exiting {
+  will-change: transform, opacity;
+  animation: poolb-splash-exit 340ms var(--ease-intro) forwards;
+}
+
+/* Choreographed Workspace Pane Reveal (120fps GPU-composited, backwards-only so no transform trap) */
+@keyframes poolb-pane-in {
+  from {
+    opacity: 0;
+    transform: translateY(10px) scale(0.992);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-pane-in {
+  animation: poolb-pane-in 440ms var(--spring-ease) backwards;
+}
+
+/* Primary View Cross-Fade (Mail / Calendar / Contacts / Notes / Bookmarks) */
+@keyframes poolb-view-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px) scale(0.995);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-view-in {
+  animation: poolb-view-in 260ms var(--spring-ease) backwards;
+}
+
+/* Settings Section Transition */
+@keyframes poolb-settings-panel {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-settings-panel {
+  animation: poolb-settings-panel 220ms var(--ease-intro) backwards;
+}
+
+/* Layout Mode Switch Transition (Panels / Wide / Spark / Minimal) */
+@keyframes poolb-layout-in {
+  from {
+    opacity: 0;
+    transform: scale(0.994);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-layout-in {
+  animation: poolb-layout-in 240ms var(--spring-ease) backwards;
+}
+
+/* Popovers, Dropdowns, Menus, Floating Banners */
+@keyframes poolb-popover-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px) scale(0.97);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.animate-popover-in {
+  transform-origin: top right;
+  animation: poolb-popover-in 200ms var(--ease-intro) backwards;
+}
+
+/* Ambient Sync Indicator Pulse (GPU opacity/transform only) */
+@keyframes poolb-sync-pulse {
+  0%, 100% {
+    opacity: 0.45;
+    transform: scale(0.94);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.06);
+  }
+}
+
+.animate-sync-pulse {
+  animation: poolb-sync-pulse 1.6s ease-in-out infinite;
+}
+
+/* Tactile Micro-Interaction Helper */
+.press-scale {
+  transition: transform 140ms var(--spring-ease), opacity 140ms var(--ease-quad-out);
+}
+
+.press-scale:active:not(:disabled) {
+  transform: scale(0.97);
+}
+
+/* Activity Rail Left Pill Spring Indicator */
+.rail-pill {
+  position: absolute;
+  left: 0;
+  top: 50%;
+  width: 4px;
+  border-radius: 0 4px 4px 0;
+  background-color: var(--text-primary);
+  transform: translateY(-50%);
+  height: 0;
+  opacity: 0;
+  transition:
+    height 150ms var(--ease-quad-out),
+    opacity 150ms var(--ease-quad-out);
+}
+
+.rail-item:hover .rail-pill {
+  height: 14px;
+  opacity: 0.7;
+}
+
+.rail-item[data-active="true"] .rail-pill {
+  height: 30px;
+  opacity: 1;
+  transition:
+    height 300ms var(--ease-back-out),
+    opacity 180ms var(--ease-quad-out);
+}
+
+/* Sidebar Chevron 180ms QuadOut */
+.chevron-rotate {
+  transition: transform 180ms var(--ease-quad-out);
+}
+
+.chevron-rotate[data-open="true"] {
+  transform: rotate(90deg);
+}
+
+/* Column Resize Handle */
+.resize-handle {
+  width: 6px;
+  cursor: col-resize;
+  position: relative;
+  flex-shrink: 0;
+  z-index: 10;
+}
+
+.resize-handle::after {
+  content: "";
+  position: absolute;
+  top: 8px;
+  bottom: 8px;
+  left: 2px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--text-primary);
+  opacity: 0;
+  transition: opacity 120ms var(--ease-quad-out);
+}
+
+.resize-handle:hover::after {
+  opacity: 0.2;
+}
+
+.resize-handle[data-dragging="true"]::after {
+  opacity: 0.35;
+}
+
+/* Editorial Serif Utility */
+.font-editorial {
+  font-family: var(--font-serif);
+}
+
+.font-display {
+  font-family: var(--font-display);
+}
+
+/* Reduced Motion Accessibility Guarantee */
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-delay: 0ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+
+  .animate-reveal,
+  .animate-pane-in,
+  .animate-view-in,
+  .animate-settings-panel,
+  .animate-layout-in,
+  .animate-popover-in,
+  .startup-splash-emblem,
+  .startup-splash-wordmark,
+  .startup-splash-status,
+  .startup-splash-track,
+  .startup-splash-hint,
+  .startup-splash-aura,
+  .poolb-pb-p,
+  .poolb-pb-b,
+  .poolb-pb-flap,
+  .poolb-letter-in {
+    filter: none !important;
+    transform: none !important;
+    opacity: 1 !important;
+  }
+
+  .startup-splash-exiting {
+    animation: none !important;
+    opacity: 0 !important;
+    transform: none !important;
+    transition: opacity 90ms linear !important;
+  }
+
+  .press-scale:active:not(:disabled) {
+    transform: none !important;
+  }
+}

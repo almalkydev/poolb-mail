@@ -1,0 +1,27 @@
+[package]
+name = "poolb-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Command-line interface and MCP stdio bridge for Poolb Mail"
+
+[[bin]]
+name = "poolb"
+path = "src/main.rs"
+
+[dependencies]
+poolb-core.workspace = true
+poolb-db.workspace = true
+poolb-ai.workspace = true
+poolb-mcp.workspace = true
+
+clap.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+rustls.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+chrono.workspace = true

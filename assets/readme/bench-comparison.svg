@@ -1,0 +1,149 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 520" width="1200" height="520" fill="none">
+  <defs>
+    <linearGradient id="poolbBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3E62FF"/>
+      <stop offset="100%" stop-color="#6FA8FF"/>
+    </linearGradient>
+    <linearGradient id="bgGlow" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#11131C"/>
+      <stop offset="50%" stop-color="#0B0B0C"/>
+      <stop offset="100%" stop-color="#0D1120"/>
+    </linearGradient>
+  </defs>
+
+  <!-- Outer Card -->
+  <rect width="1200" height="520" rx="20" fill="url(#bgGlow)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="518.5" rx="19.25" stroke="rgba(255,255,255,0.09)" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <g transform="translate(44, 38)">
+    <!-- Small P/B Monogram -->
+    <g transform="translate(0, 2) scale(0.24)">
+      <path d="M 14.5 6 H 86.8 C 91.6 6 95.6 7.4 98.4 9.8 L 58.6 43.0 C 57.1 44.3 54.9 44.3 53.4 43.0 L 14.5 6 Z" fill="#FFFFFF"/>
+      <path d="M 6 12.6 L 38.6 40.4 C 39.6 41.3 40.1 42.6 40.1 44.1 C 40.1 51.9 34.1 57.6 25.4 57.6 H 19.6 V 86 H 11.4 C 8.4 86 6 83.6 6 80.6 V 12.6 Z" fill="#FFFFFF"/>
+      <path d="M 28.4 86 V 66.2 C 37.9 65.5 45.4 57.4 46.5 46.5 L 53.3 52.3 C 54.9 53.7 57.1 53.7 58.7 52.3 L 101.4 16.0 C 104.2 19.2 105.8 23.6 105.8 28.8 C 105.8 36.9 101.6 43.3 94.8 46.8 C 102.0 50.2 106.8 57.0 106.8 65.8 C 106.8 77.2 98.8 86 85.4 86 H 28.4 Z" fill="#FFFFFF"/>
+    </g>
+    <text x="38" y="21" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="20" font-weight="700" letter-spacing="-0.4">poolb vs Bloop.email</text>
+    <text x="260" y="21" fill="#8E93A6" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="14" font-weight="500">Measured on Windows 11 x64 (i7-9700K, 16 GB RAM) · lower is better</text>
+
+    <!-- Legend -->
+    <g transform="translate(866, 4)">
+      <rect x="0" y="3" width="12" height="12" rx="3.5" fill="url(#poolbBar)"/>
+      <text x="19" y="13.5" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="600">poolb (Rust)</text>
+      <rect x="122" y="3" width="12" height="12" rx="3.5" fill="#323540"/>
+      <text x="141" y="13.5" fill="#9BA0B2" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="13" font-weight="500">Bloop.email (.NET 8)</text>
+    </g>
+  </g>
+
+  <line x1="44" y1="84" x2="1156" y2="84" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+
+  <!-- Row 1: Host Working Set RAM -->
+  <g transform="translate(44, 108)">
+    <text x="0" y="20" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="600">Host Process RAM</text>
+    <text x="0" y="39" fill="#7F8598" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">Working set at idle</text>
+
+    <g transform="translate(240, 4)">
+      <rect x="0" y="0" width="740" height="16" rx="8" fill="rgba(255,255,255,0.04)"/>
+      <rect x="0" y="0" width="22" height="16" rx="8" fill="url(#poolbBar)"/>
+      <text x="32" y="12.5" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="700">16.8 MB</text>
+
+      <rect x="0" y="24" width="740" height="16" rx="8" fill="rgba(255,255,255,0.04)"/>
+      <rect x="0" y="24" width="740" height="16" rx="8" fill="#323540"/>
+      <text x="668" y="36.5" fill="#C7CBD9" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12" font-weight="600">636.6 MB</text>
+    </g>
+
+    <g transform="translate(1010, 10)">
+      <rect width="102" height="28" rx="14" fill="rgba(62,98,255,0.16)" stroke="rgba(62,98,255,0.45)" stroke-width="1"/>
+      <text x="51" y="18.5" text-anchor="middle" fill="#8FB0FF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="700">37.9x less</text>
+    </g>
+  </g>
+
+  <!-- Row 2: Private Memory -->
+  <g transform="translate(44, 184)">
+    <text x="0" y="20" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="600">Host Private Memory</text>
+    <text x="0" y="39" fill="#7F8598" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">Core process excluding WebView2</text>
+
+    <g transform="translate(240, 4)">
+      <rect x="0" y="0" width="740" height="16" rx="8" fill="rgba(255,255,255,0.04)"/>
+      <rect x="0" y="0" width="18" height="16" rx="8" fill="url(#poolbBar)"/>
+      <text x="28" y="12.5" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="700">5.5 MB</text>
+
+      <rect x="0" y="24" width="740" height="16" rx="8" fill="rgba(255,255,255,0.04)"/>
+      <rect x="0" y="24" width="740" height="16" rx="8" fill="#323540"/>
+      <text x="668" y="36.5" fill="#C7CBD9" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12" font-weight="600">222.4 MB</text>
+    </g>
+
+    <g transform="translate(1010, 10)">
+      <rect width="102" height="28" rx="14" fill="rgba(62,98,255,0.16)" stroke="rgba(62,98,255,0.45)" stroke-width="1"/>
+      <text x="51" y="18.5" text-anchor="middle" fill="#8FB0FF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="700">40.3x less</text>
+    </g>
+  </g>
+
+  <!-- Row 3: Install Footprint -->
+  <g transform="translate(44, 260)">
+    <text x="0" y="20" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="600">On-Disk Footprint</text>
+    <text x="0" y="39" fill="#7F8598" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">6.9 MB setup · 2 files vs 627 files</text>
+
+    <g transform="translate(240, 4)">
+      <rect x="0" y="0" width="740" height="16" rx="8" fill="rgba(255,255,255,0.04)"/>
+      <rect x="0" y="0" width="81" height="16" rx="8" fill="url(#poolbBar)"/>
+      <text x="91" y="12.5" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="700">22.9 MB</text>
+
+      <rect x="0" y="24" width="740" height="16" rx="8" fill="rgba(255,255,255,0.04)"/>
+      <rect x="0" y="24" width="740" height="16" rx="8" fill="#323540"/>
+      <text x="668" y="36.5" fill="#C7CBD9" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12" font-weight="600">209.5 MB</text>
+    </g>
+
+    <g transform="translate(1010, 10)">
+      <rect width="102" height="28" rx="14" fill="rgba(62,98,255,0.16)" stroke="rgba(62,98,255,0.45)" stroke-width="1"/>
+      <text x="51" y="18.5" text-anchor="middle" fill="#8FB0FF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="700">9.1x smaller</text>
+    </g>
+  </g>
+
+  <!-- Row 4: Cold Core Boot -->
+  <g transform="translate(44, 336)">
+    <text x="0" y="20" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="600">Cold Start to Ready</text>
+    <text x="0" y="39" fill="#7F8598" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">Core init + cached inbox query</text>
+
+    <g transform="translate(240, 4)">
+      <rect x="0" y="0" width="740" height="16" rx="8" fill="rgba(255,255,255,0.04)"/>
+      <rect x="0" y="0" width="108" height="16" rx="8" fill="url(#poolbBar)"/>
+      <text x="118" y="12.5" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="700">247 ms</text>
+
+      <rect x="0" y="24" width="740" height="16" rx="8" fill="rgba(255,255,255,0.04)"/>
+      <rect x="0" y="24" width="740" height="16" rx="8" fill="#323540"/>
+      <text x="665" y="36.5" fill="#C7CBD9" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12" font-weight="600">~1,700 ms</text>
+    </g>
+
+    <g transform="translate(1010, 10)">
+      <rect width="102" height="28" rx="14" fill="rgba(62,98,255,0.16)" stroke="rgba(62,98,255,0.45)" stroke-width="1"/>
+      <text x="51" y="18.5" text-anchor="middle" fill="#8FB0FF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="700">~6.9x faster</text>
+    </g>
+  </g>
+
+  <!-- Row 5: 50k Mailbox Search -->
+  <g transform="translate(44, 412)">
+    <text x="0" y="20" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15" font-weight="600">50,000-Email Search</text>
+    <text x="0" y="39" fill="#7F8598" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">SQLite FTS5 BM25 vs flat JSON/.eml</text>
+
+    <g transform="translate(240, 4)">
+      <rect x="0" y="0" width="740" height="16" rx="8" fill="rgba(255,255,255,0.04)"/>
+      <rect x="0" y="0" width="16" height="16" rx="8" fill="url(#poolbBar)"/>
+      <text x="26" y="12.5" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="700">1.94 ms  (0.59 ms folder page)</text>
+
+      <rect x="0" y="24" width="740" height="16" rx="8" fill="rgba(255,255,255,0.04)"/>
+      <rect x="0" y="24" width="740" height="16" rx="8" fill="#323540"/>
+      <text x="676" y="36.5" fill="#C7CBD9" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12" font-weight="600">~100 ms</text>
+    </g>
+
+    <g transform="translate(1010, 10)">
+      <rect width="102" height="28" rx="14" fill="rgba(62,98,255,0.16)" stroke="rgba(62,98,255,0.45)" stroke-width="1"/>
+      <text x="51" y="18.5" text-anchor="middle" fill="#8FB0FF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5" font-weight="700">~50x faster</text>
+    </g>
+  </g>
+
+  <!-- Footer footnote -->
+  <text x="44" y="492" fill="#63697A" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5">
+    poolb numbers come from `poolb-desktop --smoke-test` and `cargo test -p poolb-db -- bench_50k_mailbox`. Bloop.email v1.0.21 was measured on the same machine.
+  </text>
+</svg>

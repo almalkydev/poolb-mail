@@ -1,0 +1,89 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 430" width="1200" height="430" fill="none">
+  <defs>
+    <linearGradient id="archBg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0E1017"/>
+      <stop offset="100%" stop-color="#0B0B0C"/>
+    </linearGradient>
+    <linearGradient id="accentStroke" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#3E62FF"/>
+      <stop offset="100%" stop-color="#6FA8FF"/>
+    </linearGradient>
+  </defs>
+
+  <rect width="1200" height="430" rx="20" fill="url(#archBg)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="428.5" rx="19.25" stroke="rgba(255,255,255,0.09)" stroke-width="1.5"/>
+
+  <!-- Header -->
+  <text x="44" y="46" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="19" font-weight="700" letter-spacing="-0.3">Workspace Architecture</text>
+  <text x="276" y="46" fill="#82889B" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="13.5">Thin WebView2 UI · 6 compiled Rust crates · zero Node/Electron runtime</text>
+  <line x1="44" y1="68" x2="1156" y2="68" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+
+  <!-- Top Layer: Desktop UI & CLI -->
+  <g transform="translate(44, 92)">
+    <rect width="796" height="84" rx="14" fill="#141722" stroke="url(#accentStroke)" stroke-width="1.4"/>
+    <text x="24" y="32" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15.5" font-weight="700">apps/desktop  (Tauri v2 + React 19 + Tailwind v4)</text>
+    <text x="24" y="55" fill="#9AA1B5" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Virtualized inbox, 4 layouts, 40 settings panels, Notch HUD, Tray, sandboxed HTML iframe, Win32 autostart &amp; GitHub updater</text>
+    <rect x="646" y="16" width="130" height="24" rx="12" fill="rgba(62,98,255,0.18)"/>
+    <text x="711" y="32" text-anchor="middle" fill="#8FB0FF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5" font-weight="600">ts-rs typed IPC</text>
+  </g>
+
+  <g transform="translate(864, 92)">
+    <rect width="292" height="84" rx="14" fill="#14151B" stroke="rgba(255,255,255,0.13)" stroke-width="1.2"/>
+    <text x="22" y="32" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="15.5" font-weight="700">poolb-cli  (poolb.exe)</text>
+    <text x="22" y="55" fill="#9AA1B5" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">23 CLI commands · --mcp stdio bridge</text>
+    <text x="22" y="72" fill="#6F7689" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">User-SID Named Pipe IPC + offline --db</text>
+  </g>
+
+  <!-- Connectors Down -->
+  <g stroke="rgba(111,168,255,0.45)" stroke-width="1.5">
+    <line x1="176" y1="176" x2="176" y2="210"/>
+    <line x1="454" y1="176" x2="454" y2="210"/>
+    <line x1="732" y1="176" x2="732" y2="210"/>
+    <line x1="1010" y1="176" x2="1010" y2="210"/>
+  </g>
+  <text x="190" y="198" fill="#7D88A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">poolb-cid://</text>
+  <text x="468" y="198" fill="#7D88A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">poolb-proxy:// (SSRF-pinned)</text>
+  <text x="746" y="198" fill="#7D88A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">streaming events</text>
+  <text x="1024" y="198" fill="#7D88A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11">127.0.0.1:47800</text>
+
+  <!-- Middle Layer: 4 Engine Crates -->
+  <g transform="translate(44, 210)">
+    <rect width="264" height="106" rx="13" fill="#13141A" stroke="rgba(255,255,255,0.11)" stroke-width="1.2"/>
+    <text x="18" y="28" fill="#6FA8FF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="14" font-weight="700">poolb-db</text>
+    <text x="18" y="50" fill="#D5D9E6" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">1-Writer + 4-Reader SQLite WAL</text>
+    <text x="18" y="70" fill="#8C93A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5">256 MiB mmap · FTS5 BM25</text>
+    <text x="18" y="88" fill="#8C93A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5">BLAKE3 + LZ4 CAS · Argon2id backup</text>
+  </g>
+
+  <g transform="translate(324, 210)">
+    <rect width="264" height="106" rx="13" fill="#13141A" stroke="rgba(255,255,255,0.11)" stroke-width="1.2"/>
+    <text x="18" y="28" fill="#6FA8FF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="14" font-weight="700">poolb-mail</text>
+    <text x="18" y="50" fill="#D5D9E6" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">8 Providers · OAuth2 PKCE + IDLE</text>
+    <text x="18" y="70" fill="#8C93A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5">IMAP · SMTP · Graph · JMAP · .ics</text>
+    <text x="18" y="88" fill="#8C93A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5">ammonia HTML5 · 55-domain shield</text>
+  </g>
+
+  <g transform="translate(604, 210)">
+    <rect width="264" height="106" rx="13" fill="#13141A" stroke="rgba(255,255,255,0.11)" stroke-width="1.2"/>
+    <text x="18" y="28" fill="#6FA8FF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="14" font-weight="700">poolb-ai</text>
+    <text x="18" y="50" fill="#D5D9E6" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">11 AI Modes + 6 Local CLI Agents</text>
+    <text x="18" y="70" fill="#8C93A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5">Local TF-IDF Reply Memory · Triage</text>
+    <text x="18" y="88" fill="#8C93A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5">32-pattern OTP shield · Approval cards</text>
+  </g>
+
+  <g transform="translate(884, 210)">
+    <rect width="272" height="106" rx="13" fill="#13141A" stroke="rgba(255,255,255,0.11)" stroke-width="1.2"/>
+    <text x="18" y="28" fill="#6FA8FF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="14" font-weight="700">poolb-mcp</text>
+    <text x="18" y="50" fill="#D5D9E6" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12">MCP 2025-06-18 (23+ Tools)</text>
+    <text x="18" y="70" fill="#8C93A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5">Opt-in · Loopback-only · Bearer auth</text>
+    <text x="18" y="88" fill="#8C93A8" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5">Audit log · 6 client config installers</text>
+  </g>
+
+  <!-- Bottom Foundation: poolb-core -->
+  <g transform="translate(44, 336)">
+    <rect width="1112" height="62" rx="13" fill="#111524" stroke="rgba(62,98,255,0.35)" stroke-width="1.2"/>
+    <text x="22" y="27" fill="#FFFFFF" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="14.5" font-weight="700">poolb-core</text>
+    <text x="122" y="27" fill="#A2ACC4" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="12.5">Domain Models · Hexagonal Store Traits · Win32 Credential Manager SecretVault · rustls/ring Crypto · SSRF IP Guard · PII Log Redactor</text>
+    <text x="22" y="48" fill="#6D7790" font-family="Inter, 'Segoe UI', system-ui, sans-serif" font-size="11.5">Zero hardcoded client secrets · zero telemetry · single audited TLS stack (rustls + ring + rustls-platform-verifier)</text>
+  </g>
+</svg>

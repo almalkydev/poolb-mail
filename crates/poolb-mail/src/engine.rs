@@ -1,0 +1,660 @@
+//! High-level [`MailEngine`] facade wiring all `poolb-mail` subsystems (providers, OAuth2 PKCE,
+//! IMAP, MS Graph, JMAP, SMTP/Outbox, 4-lane SyncScheduler, Snooze, Follow-Ups, TransferRunner,
+//! MIME parser, HTML sanitizer, SSRF ImageProxy & BookmarkFetcher, RulesEngine, Calendar,
+//! Contacts, and LAN Device Sync) against `poolb-core` hexagonal traits.
+
+use std::sync::Arc;
+
+use arc_swap::ArcSwap;
+use async_trait::async_trait;
+use chrono::NaiveDate;
+use poolb_core::ipc::{
+    AddAccountRequest, OAuthStartRequest, SendMessageRequest, TestAccountConnectionResponse,
+};
+use poolb_core::{
+    AccountId, AccountStore, AccountSyncState, AppEvent, AppSettings, AuthMode, CalendarEvent,
+    CalendarStore, Contact, ContactStore, EmailAddress, EventBus, MailAccount, MailProvider,
+    MailStore, OutboxEntry, OutboxId, PoolbError, PoolbResult, ProviderPreset, RuleUndoEntry,
+    RulesStore, SecretScope, SecretVault, SettingsStore, SnoozedMessage, SyncStatus, TimestampMs,
+    new_id, now_ms,
+};
+use secrecy::SecretString;
+use tokio_util::sync::CancellationToken;
+
+use crate::calendar::CalendarSyncClient;
+use crate::contacts::{ContactsEngine, UpcomingBirthday};
+use crate::graph::{GraphMailClient, GraphSendMailPayload};
+use crate::imap::{ImapAuth, ImapClient};
+use crate::jmap::JmapIdentityClient;
+use crate::lan_sync::PoolbLanSync;
+use crate::mime::{MimeParser, ParseContext, ParsedEmail};
+use crate::oauth::{OAuthFlowConfig, OAuthLoopbackServer, OAuthTokenManager};
+use crate::providers::{DetectedProviderConfig, ProviderRegistry};
+use crate::proxy::{BookmarkFetcher, BookmarkMetadata, ImageProxy, ProxiedImage};
+use crate::rules::{RuleExecutionOutcome, RulesEngine};
+use crate::sanitize::{HtmlSanitizer, SanitizeOptions, SanitizedEmailHtml};
+use crate::smtp::{MailDispatcher, OutboxWorker, OutgoingAttachment, SendOutcome, SmtpAuth, SmtpSender};
+use crate::sync::{FollowUpWorker, SnoozeWorker, SyncScheduler, TransferRunner};
+use crate::tls::ensure_ring_crypto_provider;
+
+/// Bundle of `poolb-core` persistence ports required by [`MailEngine`].
+#[derive(Clone)]
+pub struct MailStores {
+    pub mail: Arc<dyn MailStore>,
+    pub accounts: Arc<dyn AccountStore>,
+    pub calendar: Arc<dyn CalendarStore>,
+    pub contacts: Arc<dyn ContactStore>,
+    pub rules: Arc<dyn RulesStore>,
+    pub settings: Arc<dyn SettingsStore>,
+}
+
+impl MailStores {
+    /// Convenience constructor when a single storage engine (such as `PoolbDb`)
+    /// implements all 6 `poolb-core` store traits.
+    #[must_use]
+    pub fn from_unified<S>(store: Arc<S>) -> Self
+    where
+        S: MailStore
+            + AccountStore
+            + CalendarStore
+            + ContactStore
+            + RulesStore
+            + SettingsStore
+            + 'static,
+    {
+        Self {
+            mail: store.clone(),
+            accounts: store.clone(),
+            calendar: store.clone(),
+            contacts: store.clone(),
+            rules: store.clone(),
+            settings: store,
+        }
+    }
+}
+
+/// Default production [`MailDispatcher`] routing sends through either Microsoft Graph
+/// `/me/sendMail` (for `use_graph` accounts) or pooled `SmtpSender`.
+struct DefaultMailDispatcher {
+    smtp: SmtpSender,
+    graph: Arc<GraphMailClient>,
+    vault: Arc<dyn SecretVault>,
+    oauth: OAuthTokenManager,
+}
+
+#[async_trait]
+impl MailDispatcher for DefaultMailDispatcher {
+    async fn dispatch(
+        &self,
+        account: &MailAccount,
+        entry: &OutboxEntry,
+        attachments: &[OutgoingAttachment],
+    ) -> SendOutcome {
+        if account.use_graph {
+            let token = match self.oauth.get_valid_access_token(&account.id).await {
+                Ok(t) => t,
+                Err(e) => {
+                    return SendOutcome::NotSent {
+                        error: e.to_string(),
+                        retryable: false,
+                    };
+                }
+            };
+            let payload = GraphSendMailPayload {
+                to: entry.to.clone(),
+                cc: entry.cc.clone(),
+                bcc: entry.bcc.clone(),
+                subject: entry.subject.clone(),
+                html_body: entry.html_body.clone(),
+                plain_body: entry.plain_body.clone(),
+                save_to_sent_items: true,
+            };
+            return match self.graph.send_mail(&token, &payload).await {
+                Ok(()) => SendOutcome::Sent {
+                    rfc_message_id: format!("<graph-{}@poolb.local>", entry.id),
+                },
+                Err(e) => SendOutcome::NotSent {
+                    retryable: e.is_retryable(),
+                    error: e.to_string(),
+                },
+            };
+        }
+
+        let auth = match account.auth_mode {
+            AuthMode::OAuth2Pkce => match self.oauth.get_valid_access_token(&account.id).await {
+                Ok(access_token) => SmtpAuth::XOAuth2 {
+                    email: account.email.clone(),
+                    access_token,
+                },
+                Err(e) => {
+                    return SendOutcome::NotSent {
+                        error: e.to_string(),
+                        retryable: false,
+                    };
+                }
+            },
+            _ => match self
+                .vault
+                .get_secret(&SecretScope::MailPassword, &account.id)
+                .await
+            {
+                Ok(Some(password)) => SmtpAuth::Password {
+                    username: account.username.clone(),
+                    password,
+                },
+                Ok(None) => {
+                    return SendOutcome::NotSent {
+                        error: "missing mail account password in SecretVault".to_string(),
+                        retryable: false,
+                    };
+                }
+                Err(e) => {
+                    return SendOutcome::NotSent {
+                        error: e.to_string(),
+                        retryable: false,
+                    };
+                }
+            },
+        };
+
+        let from = EmailAddress::new(
+            account.email.clone(),
+            (!account.display_name.is_empty()).then(|| account.display_name.clone()),
+        );
+        self.smtp
+            .send_via_smtp(
+                &account.smtp_host,
+                account.smtp_port,
+                account.smtp_tls,
+                &auth,
+                &from,
+                entry,
+                attachments,
+            )
+            .await
+    }
+}
+
+/// Top-level facade for all mail, sync, MIME, sanitization, proxy, rules, calendar,
+/// contacts, and LAN pairing capabilities in `poolb-mail`.
+pub struct MailEngine {
+    pub stores: MailStores,
+    pub vault: Arc<dyn SecretVault>,
+    pub events: Arc<dyn EventBus>,
+    pub settings: Arc<ArcSwap<AppSettings>>,
+    pub providers: ProviderRegistry,
+    pub oauth: OAuthTokenManager,
+    pub graph: Arc<GraphMailClient>,
+    pub jmap: JmapIdentityClient,
+    pub smtp: SmtpSender,
+    pub outbox: Arc<OutboxWorker>,
+    pub scheduler: Arc<SyncScheduler>,
+    pub snoozer: Arc<SnoozeWorker>,
+    pub follow_ups: Arc<FollowUpWorker>,
+    pub transfers: Arc<TransferRunner>,
+    pub mime: MimeParser,
+    pub sanitizer: HtmlSanitizer,
+    pub image_proxy: ImageProxy,
+    pub bookmark_fetcher: BookmarkFetcher,
+    pub rules: RulesEngine,
+    pub calendar: CalendarSyncClient,
+    pub contacts: ContactsEngine,
+    pub lan_sync: PoolbLanSync,
+    cancel: CancellationToken,
+}
+
+impl MailEngine {
+    /// Constructs a [`MailEngine`] wired to `stores`, `vault`, and `events`,
+    /// initializing the `rustls` `ring` crypto provider and spawning the 4-lane scheduler.
+    #[must_use]
+    pub fn new(
+        stores: MailStores,
+        vault: Arc<dyn SecretVault>,
+        events: Arc<dyn EventBus>,
+    ) -> Self {
+        ensure_ring_crypto_provider();
+        let cancel = CancellationToken::new();
+        let settings = Arc::new(ArcSwap::from_pointee(AppSettings::default()));
+        let providers = ProviderRegistry::new();
+        let oauth = OAuthTokenManager::new(Arc::clone(&vault));
+        let graph = Arc::new(GraphMailClient::new());
+        let jmap = JmapIdentityClient::fastmail();
+        let smtp = SmtpSender::new();
+
+        let dispatcher: Arc<dyn MailDispatcher> = Arc::new(DefaultMailDispatcher {
+            smtp: smtp.clone(),
+            graph: Arc::clone(&graph),
+            vault: Arc::clone(&vault),
+            oauth: oauth.clone(),
+        });
+
+        let outbox = Arc::new(OutboxWorker::new(
+            Arc::clone(&stores.mail),
+            Arc::clone(&stores.accounts),
+            Arc::clone(&events),
+            dispatcher,
+        ));
+        let scheduler = SyncScheduler::spawn(Arc::clone(&settings), cancel.clone());
+        let snoozer = Arc::new(SnoozeWorker::new(
+            Arc::clone(&stores.mail),
+            Arc::clone(&events),
+        ));
+        let follow_ups = Arc::new(FollowUpWorker::new(Arc::clone(&stores.mail)));
+        let transfers = Arc::new(TransferRunner::new(Arc::clone(&stores.mail)));
+        let calendar = CalendarSyncClient::new(Arc::clone(&stores.calendar), Arc::clone(&graph));
+
+        Self {
+            stores,
+            vault,
+            events,
+            settings,
+            providers,
+            oauth,
+            graph,
+            jmap,
+            smtp,
+            outbox,
+            scheduler,
+            snoozer,
+            follow_ups,
+            transfers,
+            mime: MimeParser::new(),
+            sanitizer: HtmlSanitizer::new(),
+            image_proxy: ImageProxy::new(),
+            bookmark_fetcher: BookmarkFetcher::new(),
+            rules: RulesEngine::new(),
+            calendar,
+            contacts: ContactsEngine::new(),
+            lan_sync: PoolbLanSync::new(),
+            cancel,
+        }
+    }
+
+    /// Convenience constructor when a single storage type implements all `poolb-core` stores.
+    #[must_use]
+    pub fn from_unified<S>(
+        store: Arc<S>,
+        vault: Arc<dyn SecretVault>,
+        events: Arc<dyn EventBus>,
+    ) -> Self
+    where
+        S: MailStore
+            + AccountStore
+            + CalendarStore
+            + ContactStore
+            + RulesStore
+            + SettingsStore
+            + 'static,
+    {
+        Self::new(MailStores::from_unified(store), vault, events)
+    }
+
+    /// Starts the background Outbox (1s) and Snooze (15s) workers.
+    pub fn start_background_workers(&self) {
+        let outbox = Arc::clone(&self.outbox);
+        let cancel_outbox = self.cancel.clone();
+        tokio::spawn(async move {
+            outbox.run(cancel_outbox).await;
+        });
+
+        let snoozer = Arc::clone(&self.snoozer);
+        let cancel_snooze = self.cancel.clone();
+        tokio::spawn(async move {
+            snoozer.run(cancel_snooze).await;
+        });
+    }
+
+    /// Refreshes the lock-free `AppSettings` snapshot from `SettingsStore`.
+    pub async fn reload_settings(&self) -> PoolbResult<AppSettings> {
+        let loaded = self.stores.settings.load_settings().await?;
+        self.settings.store(Arc::new(loaded.clone()));
+        Ok(loaded)
+    }
+
+    /// Signals all background workers and the 4-lane scheduler to shut down cleanly.
+    pub fn shutdown(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Lists all 8 provider presets.
+    #[must_use]
+    pub fn provider_presets(&self) -> Vec<ProviderPreset> {
+        ProviderRegistry::all_presets()
+    }
+
+    /// Auto-detects provider & server settings for an email address (including Zoho MX lookup).
+    pub async fn detect_provider(&self, email: &str) -> DetectedProviderConfig {
+        self.providers.detect_with_mx(email).await
+    }
+
+    /// Starts an OAuth2 PKCE S256 ephemeral loopback server (`127.0.0.1:0`) for Gmail or Outlook.
+    pub async fn start_oauth_loopback(
+        &self,
+        req: &OAuthStartRequest,
+    ) -> PoolbResult<OAuthLoopbackServer> {
+        let endpoints = ProviderRegistry::oauth_endpoints(
+            req.provider,
+            req.tenant_id_override.as_deref(),
+        )
+        .ok_or_else(|| {
+            PoolbError::InvalidInput(format!(
+                "provider {:?} does not support OAuth2 PKCE",
+                req.provider
+            ))
+        })?;
+
+        let client_id = ProviderRegistry::resolve_oauth_client_id(
+            req.provider,
+            req.client_id_override.as_deref(),
+        )?;
+
+        let mut cfg = OAuthFlowConfig::new(req.provider, client_id, endpoints);
+        cfg.login_hint = req.login_hint.clone();
+        OAuthLoopbackServer::start(cfg).await
+    }
+
+    /// Persists a new mail account and stores its normalized password in `SecretVault`.
+    pub async fn add_account(&self, req: &AddAccountRequest) -> PoolbResult<MailAccount> {
+        let detected = self.providers.detect_with_mx(&req.email).await;
+        let account_id = new_id();
+
+        if let Some(ref raw_pw) = req.password
+            && !raw_pw.is_empty()
+        {
+            let normalized = ProviderRegistry::normalize_password(req.provider, raw_pw);
+            self.vault
+                .set_secret(
+                    &SecretScope::MailPassword,
+                    &account_id,
+                    SecretString::from(normalized),
+                )
+                .await?;
+        }
+
+        let account = MailAccount {
+            id: account_id,
+            provider: req.provider,
+            auth_mode: req.auth_mode,
+            email: req.email.trim().to_string(),
+            display_name: req.display_name.clone().unwrap_or_default(),
+            account_name: req
+                .account_name
+                .clone()
+                .unwrap_or_else(|| req.email.trim().to_string()),
+            username: req
+                .username
+                .clone()
+                .unwrap_or_else(|| req.email.trim().to_string()),
+            imap_host: req.imap_host.clone().unwrap_or(detected.imap_host),
+            imap_port: req.imap_port.unwrap_or(detected.imap_port),
+            imap_tls: req.imap_tls.unwrap_or(detected.imap_tls),
+            smtp_host: req.smtp_host.clone().unwrap_or(detected.smtp_host),
+            smtp_port: req.smtp_port.unwrap_or(detected.smtp_port),
+            smtp_tls: req.smtp_tls.unwrap_or(detected.smtp_tls),
+            use_graph: false,
+            oauth_client_id_override: req.oauth_client_id_override.clone(),
+            oauth_tenant_id_override: req.oauth_tenant_id_override.clone(),
+            color_index: 0,
+            avatar_url: None,
+            enabled: true,
+            sort_order: 0,
+            workspace_ids: Vec::new(),
+            signature_id: None,
+            reply_signature_id: None,
+            default_alias_id: None,
+            aliases: Vec::new(),
+            default_calendar_id: None,
+            notification_mode: Default::default(),
+            unread_count: 0,
+            sync_state: AccountSyncState {
+                status: SyncStatus::Idle,
+                ..AccountSyncState::default()
+            },
+            created_at: now_ms(),
+        };
+
+        self.stores.accounts.upsert_account(&account).await?;
+        Ok(account)
+    }
+
+    /// Tests IMAP & SMTP connectivity for an account (with automatic Outlook Graph fallback detection).
+    pub async fn test_account_connection(
+        &self,
+        account: &MailAccount,
+        password_override: Option<SecretString>,
+    ) -> TestAccountConnectionResponse {
+        let (imap_auth, smtp_auth) = match account.auth_mode {
+            AuthMode::OAuth2Pkce => match self.oauth.get_valid_access_token(&account.id).await {
+                Ok(token) => (
+                    ImapAuth::XOAuth2 {
+                        email: account.email.clone(),
+                        access_token: token.clone(),
+                    },
+                    SmtpAuth::XOAuth2 {
+                        email: account.email.clone(),
+                        access_token: token,
+                    },
+                ),
+                Err(e) => {
+                    return TestAccountConnectionResponse {
+                        imap_ok: false,
+                        smtp_ok: false,
+                        graph_fallback: false,
+                        error: Some(e.to_string()),
+                    };
+                }
+            },
+            _ => {
+                let pw = match password_override {
+                    Some(p) => p,
+                    None => match self
+                        .vault
+                        .get_secret(&SecretScope::MailPassword, &account.id)
+                        .await
+                    {
+                        Ok(Some(p)) => p,
+                        Ok(None) => {
+                            return TestAccountConnectionResponse {
+                                imap_ok: false,
+                                smtp_ok: false,
+                                graph_fallback: false,
+                                error: Some("No password stored for account".to_string()),
+                            };
+                        }
+                        Err(e) => {
+                            return TestAccountConnectionResponse {
+                                imap_ok: false,
+                                smtp_ok: false,
+                                graph_fallback: false,
+                                error: Some(e.to_string()),
+                            };
+                        }
+                    },
+                };
+                (
+                    ImapAuth::Password {
+                        username: account.username.clone(),
+                        password: pw.clone(),
+                    },
+                    SmtpAuth::Password {
+                        username: account.username.clone(),
+                        password: pw,
+                    },
+                )
+            }
+        };
+
+        let imap_res = ImapClient::test_connection(
+            &account.imap_host,
+            account.imap_port,
+            account.imap_tls,
+            &imap_auth,
+        )
+        .await;
+        let smtp_res = SmtpSender::test_connection(
+            &account.smtp_host,
+            account.smtp_port,
+            account.smtp_tls,
+            &smtp_auth,
+        )
+        .await;
+
+        let graph_fallback = account.provider == MailProvider::Outlook
+            && imap_res
+                .as_ref()
+                .err()
+                .is_some_and(|e| e.to_string().to_ascii_lowercase().contains("not connected"));
+
+        let error = match (&imap_res, &smtp_res) {
+            (Ok(_), Ok(true)) => None,
+            (Err(e), _) => Some(e.to_string()),
+            (_, Err(e)) => Some(e.to_string()),
+            (_, Ok(false)) => Some("SMTP server rejected connection test".to_string()),
+        };
+
+        TestAccountConnectionResponse {
+            imap_ok: imap_res.is_ok(),
+            smtp_ok: matches!(smtp_res, Ok(true)),
+            graph_fallback,
+            error,
+        }
+    }
+
+    /// Enqueues an outgoing email respecting Undo Send / Scheduled Send settings.
+    pub async fn send_message(&self, req: &SendMessageRequest) -> PoolbResult<OutboxEntry> {
+        let undo_secs = self.settings.load().composing.undo_send_secs;
+        self.outbox.enqueue_send(req, undo_secs).await
+    }
+
+    /// Cancels an Undo Send or Scheduled Send outbox item before dispatch.
+    pub async fn cancel_send(&self, outbox_id: &OutboxId) -> PoolbResult<OutboxEntry> {
+        self.outbox.cancel_outbox_entry(outbox_id).await
+    }
+
+    /// Snoozes a message until `until_ms`.
+    pub async fn snooze_message(
+        &self,
+        account_id: &AccountId,
+        message_id: &poolb_core::MessageId,
+        until_ms: TimestampMs,
+    ) -> PoolbResult<SnoozedMessage> {
+        self.snoozer
+            .snooze_message(account_id, message_id, until_ms)
+            .await
+    }
+
+    /// Parses raw RFC 5322 bytes using the zero-copy MIME parser + HTML sanitizer.
+    pub fn parse_raw_email(&self, raw: &[u8], ctx: &ParseContext) -> PoolbResult<ParsedEmail> {
+        self.mime.parse_message(raw, ctx)
+    }
+
+    /// Sanitizes HTML email body with tracker shield, remote-image blocking, and phishing checks.
+    #[must_use]
+    pub fn sanitize_html(&self, html: &str, opts: &SanitizeOptions) -> SanitizedEmailHtml {
+        self.sanitizer.sanitize(html, opts)
+    }
+
+    /// Fetches a remote image safely through the SSRF-hardened `ImageProxy`.
+    pub async fn proxy_image(&self, url: &str) -> PoolbResult<ProxiedImage> {
+        self.image_proxy.fetch_image(url).await
+    }
+
+    /// Fetches web bookmark metadata safely through the SSRF-hardened `BookmarkFetcher`.
+    pub async fn fetch_bookmark_metadata(&self, url: &str) -> PoolbResult<BookmarkMetadata> {
+        self.bookmark_fetcher.fetch_metadata(url).await
+    }
+
+    /// Runs all enabled mail rules against a newly synced message and records a reversible undo entry.
+    pub async fn run_rules_on_message(
+        &self,
+        message: &poolb_core::Message,
+        own_addresses: &[String],
+    ) -> PoolbResult<(RuleExecutionOutcome, Option<RuleUndoEntry>)> {
+        let rules = self.stores.rules.list_rules().await?;
+        self.rules
+            .apply_to_message(
+                &rules,
+                message,
+                own_addresses,
+                self.stores.mail.as_ref(),
+                self.stores.rules.as_ref(),
+            )
+            .await
+    }
+
+    /// Undoes a previously applied rule execution.
+    pub async fn undo_rule(&self, entry: &RuleUndoEntry) -> PoolbResult<()> {
+        self.rules
+            .undo_rule_execution(
+                entry,
+                self.stores.mail.as_ref(),
+                self.stores.rules.as_ref(),
+            )
+            .await
+    }
+
+    /// Imports RFC 6350 vCard contacts and persists them into `ContactStore`.
+    pub async fn import_vcards(&self, vcf_text: &str) -> PoolbResult<Vec<Contact>> {
+        let parsed = self.contacts.import_vcards(vcf_text);
+        for c in &parsed {
+            self.stores.contacts.upsert_contact(c).await?;
+        }
+        Ok(parsed)
+    }
+
+    /// Computes upcoming birthdays within the next 14 days.
+    #[must_use]
+    pub fn upcoming_birthdays_14d(
+        &self,
+        contacts: &[Contact],
+        today: NaiveDate,
+    ) -> Vec<UpcomingBirthday> {
+        self.contacts.upcoming_birthdays(contacts, today, 14)
+    }
+
+    /// Syncs remote calendars (Google or Outlook) for an OAuth account into `CalendarStore`.
+    pub async fn sync_account_calendar(
+        &self,
+        account: &MailAccount,
+        start_ms: TimestampMs,
+        end_ms: TimestampMs,
+    ) -> PoolbResult<Vec<CalendarEvent>> {
+        let token = self.oauth.get_valid_access_token(&account.id).await?;
+        match account.provider {
+            MailProvider::Gmail => {
+                self.calendar
+                    .sync_google_calendar(&account.id, &token, start_ms, end_ms)
+                    .await
+            }
+            MailProvider::Outlook => {
+                self.calendar
+                    .sync_outlook_calendar(&account.id, &token, start_ms, end_ms)
+                    .await
+            }
+            _ => Ok(Vec::new()),
+        }
+    }
+
+    /// Discovers Fastmail JMAP aliases for an account using its stored `FastmailJmapToken`.
+    pub async fn discover_fastmail_aliases(
+        &self,
+        account: &MailAccount,
+    ) -> PoolbResult<Vec<poolb_core::AccountAlias>> {
+        let token = self
+            .vault
+            .get_secret(&SecretScope::FastmailJmapToken, &account.id)
+            .await?
+            .ok_or_else(|| {
+                PoolbError::Unauthorized("Fastmail JMAP API token not configured".to_string())
+            })?;
+        self.jmap
+            .discover_aliases(&account.id, &account.email, &token)
+            .await
+    }
+
+    /// Emits a sync status update event for an account.
+    pub fn emit_sync_status(&self, account_id: AccountId, state: AccountSyncState) {
+        self.events
+            .emit(AppEvent::AccountSyncStatus { account_id, state });
+    }
+}

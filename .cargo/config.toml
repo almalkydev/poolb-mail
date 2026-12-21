@@ -1,0 +1,3 @@
+[build]
+# Keep build artifacts inside the workspace on E:\ instead of C:\
+target-dir = "target"

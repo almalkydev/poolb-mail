@@ -1,0 +1,27 @@
+[package]
+name = "poolb-db"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "1-Writer + 4-Reader SQLite WAL + FTS5 storage engine, BLAKE3 CAS, and streaming backup engine for Poolb Mail"
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+blake3.workspace = true
+chrono.workspace = true
+lz4_flex.workspace = true
+moka.workspace = true
+poolb-core.workspace = true
+rusqlite.workspace = true
+secrecy.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+ring.workspace = true

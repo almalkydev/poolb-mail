@@ -1,0 +1,827 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  Bold,
+  Clock,
+  Eraser,
+  FileText,
+  Italic,
+  Link as LinkIcon,
+  List,
+  ListOrdered,
+  Paperclip,
+  Send,
+  Smile,
+  Strikethrough,
+  Trash2,
+  Type,
+  Underline,
+  Undo2,
+  X,
+} from "lucide-react";
+import type { EmailAddress, EmailTemplate, RewriteStyle, SavedSignature } from "../lib/bindings";
+import { useAppStore } from "../stores/useAppStore";
+import { cn } from "../lib/cn";
+import { transport } from "../lib/transport";
+import { SparkleIcon } from "./BrandMark";
+
+const EMOJIS = [
+  "😀","😃","😄","😁","😆","😅","😂","🤣","😊",
+  "😇","🙂","😉","😍","🥰","😘","😎","🤩","🥳",
+  "🤔","🤨","😐","😴","🤯","😬","😅","🙏","👍",
+  "👎","👏","🙌","🤝","🔥","✨","🚀","🎉","💡",
+  "❤️","💙","💜","💚","✅","⚡","📌","📎","📅",
+  "☕","🍵","🍕","🌍","🏠","💻","🔒","🛡️","📝",
+];
+
+const COMPOSE_SLASH_COMMANDS = [
+  { cmd: "/bullet", label: "Bulleted List", insert: "\n• " },
+  { cmd: "/number", label: "Numbered List", insert: "\n1. " },
+  { cmd: "/link", label: "Insert Link", insert: "[Link Text](https://)" },
+  { cmd: "/large", label: "Large Heading", insert: "\n## " },
+  { cmd: "/huge", label: "Huge Heading", insert: "\n# " },
+  { cmd: "/normal", label: "Normal Text", insert: "\n" },
+  { cmd: "/small", label: "Small Note", insert: "\n— " },
+  { cmd: "/center", label: "Center Block", insert: "\n" },
+  { cmd: "/left", label: "Align Left", insert: "\n" },
+  { cmd: "/right", label: "Align Right", insert: "\n" },
+  { cmd: "/clear", label: "Clear Formatting", insert: "" },
+];
+
+const REWRITE_CHIPS: Array<{ style: RewriteStyle; label: string }> = [
+  { style: "my_voice", label: "Sound Like Me" },
+  { style: "shorter", label: "Shorter" },
+  { style: "friendlier", label: "Friendlier" },
+  { style: "formal", label: "More Formal" },
+  { style: "proofread", label: "Fix Spelling & Grammar" },
+];
+
+export const ComposeModal: React.FC = () => {
+  const open = useAppStore((s) => s.modals.composeOpen);
+  const init = useAppStore((s) => s.modals.composeInit);
+  const accounts = useAppStore((s) => s.accounts);
+  const contacts = useAppStore((s) => s.contacts);
+  const settings = useAppStore((s) => s.settings);
+
+  const closeCompose = useAppStore((s) => s.closeCompose);
+  const sendMail = useAppStore((s) => s.sendMail);
+  const pushToast = useAppStore((s) => s.pushToast);
+
+  const [accountId, setAccountId] = useState("");
+  const [toList, setToList] = useState<EmailAddress[]>([]);
+  const [toInput, setToInput] = useState("");
+  const [ccList, setCcList] = useState<EmailAddress[]>([]);
+  const [ccInput, setCcInput] = useState("");
+  const [bccList, setBccList] = useState<EmailAddress[]>([]);
+  const [bccInput, setBccInput] = useState("");
+  const [showCcBcc, setShowCcBcc] = useState(false);
+  const [subject, setSubject] = useState("");
+  const [body, setBody] = useState("");
+  const [prevBody, setPrevBody] = useState<string | null>(null);
+  const [showFormatBar, setShowFormatBar] = useState(true);
+  const [showEmojiPicker, setShowEmojiPicker] = useState(false);
+  const [emojiSearch, setEmojiSearch] = useState("");
+  const [showAiBar, setShowAiBar] = useState(false);
+  const [aiPrompt, setAiPrompt] = useState("");
+  const [aiBusy, setAiBusy] = useState(false);
+  const [showScheduleMenu, setShowScheduleMenu] = useState(false);
+  const [showTemplatesMenu, setShowTemplatesMenu] = useState(false);
+  const [templates, setTemplates] = useState<EmailTemplate[]>([]);
+  const [signatures, setSignatures] = useState<SavedSignature[]>([]);
+  const [selectedSigId, setSelectedSigId] = useState<string | null>(null);
+  const [attachments, setAttachments] = useState<Array<{ id: string; filename: string; sizeBytes: number }>>([]);
+  const [sending, setSending] = useState(false);
+  const [savedLabel, setSavedLabel] = useState("Draft saved");
+
+  const bodyRef = useRef<HTMLTextAreaElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const defAcc =
+      init?.accountId ??
+      settings.composing.defaultAccountId ??
+      accounts[0]?.id ??
+      "";
+    setAccountId(defAcc);
+    setToList(init?.to ?? []);
+    setCcList(init?.cc ?? []);
+    setBccList([]);
+    setShowCcBcc((init?.cc?.length ?? 0) > 0);
+    setSubject(init?.subject ?? "");
+    setBody(init?.body ?? "");
+    setPrevBody(null);
+    setAttachments([]);
+    setShowAiBar(false);
+    setShowEmojiPicker(false);
+    setShowScheduleMenu(false);
+    setSavedLabel("Draft saved");
+
+    Promise.all([transport.listTemplates(), transport.listSignatures()])
+      .then(([tpls, sigs]) => {
+        setTemplates(tpls);
+        setSignatures(sigs);
+        const match = sigs.find((s) => s.accountId === defAcc);
+        setSelectedSigId(match?.id ?? null);
+      })
+      .catch(() => {});
+  }, [open, init, accounts, settings.composing.defaultAccountId]);
+
+  if (!open) return null;
+
+  const commitRecipient = (
+    raw: string,
+    setter: React.Dispatch<React.SetStateAction<EmailAddress[]>>,
+    clearInput: () => void
+  ) => {
+    const clean = raw.trim().replace(/,$/, "");
+    if (!clean) return;
+    setter((prev) => [...prev, { name: null, email: clean }]);
+    clearInput();
+  };
+
+  const activeLine = body.split("\n").pop() ?? "";
+  const slashMatches = activeLine.startsWith("/")
+    ? COMPOSE_SLASH_COMMANDS.filter((c) => c.cmd.startsWith(activeLine.toLowerCase()))
+    : [];
+
+  const handleRewrite = async (style: RewriteStyle) => {
+    if (!body.trim()) return;
+    setAiBusy(true);
+    setPrevBody(body);
+    try {
+      const rewritten = await transport.rewriteText({
+        text: body,
+        style,
+        accountId,
+        recipientEmail: toList[0]?.email ?? null,
+        hasSignature: Boolean(selectedSigId),
+      });
+      setBody(rewritten);
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const handleAiCompose = async () => {
+    if (!aiPrompt.trim()) return;
+    setAiBusy(true);
+    setPrevBody(body || null);
+    try {
+      const expanded = await transport.expandReply({
+        messageId: init?.replyToMessageId ?? "new",
+        instruction: aiPrompt,
+        isSuggestionGist: false,
+        replyMode: init?.replyMode ?? "new",
+        existingDraft: body || null,
+        hasSignature: Boolean(selectedSigId),
+      });
+      setBody(expanded);
+      setAiPrompt("");
+    } finally {
+      setAiBusy(false);
+    }
+  };
+
+  const handleSend = async (scheduledAt: number | null = null) => {
+    const finalTo = [...toList];
+    if (toInput.trim()) finalTo.push({ name: null, email: toInput.trim() });
+    if (finalTo.length === 0) {
+      pushToast({
+        label: "Add at least one recipient before sending.",
+        kind: "send",
+        undoToken: null,
+        expiresAt: Date.now() + 3000,
+      });
+      return;
+    }
+
+    // Forgotten-attachment check
+    if (
+      settings.composing.remindForgottenAttachments &&
+      attachments.length === 0 &&
+      settings.composing.attachmentKeywords.some((kw) =>
+        body.toLowerCase().includes(kw.toLowerCase())
+      )
+    ) {
+      const proceed = window.confirm(
+        "You mentioned an attachment, but no files are attached. Send anyway?"
+      );
+      if (!proceed) return;
+    }
+
+    setSending(true);
+    try {
+      const sig = signatures.find((s) => s.id === selectedSigId);
+      const sep = settings.composing.signatureSeparatorDashes ? "\n\n-- \n" : "\n\n";
+      const fullPlain = sig ? `${body}${sep}${sig.plainText}` : body;
+      const fullHtml = `<p>${body.replace(/\n/g, "<br/>")}</p>${sig ? `<br/>${sig.html}` : ""}`;
+
+      await sendMail({
+        accountId: accountId || accounts[0]?.id || "acc_work",
+        aliasId: null,
+        draftId: init?.draftId ?? null,
+        to: finalTo,
+        cc: ccList,
+        bcc: bccList,
+        subject: subject.trim() || "(No Subject)",
+        htmlBody: fullHtml,
+        plainBody: fullPlain,
+        inReplyTo: null,
+        references: [],
+        answeringMessageId: init?.replyToMessageId ?? null,
+        attachments: attachments.map((a) => ({
+          id: a.id,
+          filename: a.filename,
+          contentType: "application/octet-stream",
+          sizeBytes: a.sizeBytes,
+          filePath: null,
+          blobHash: null,
+        })),
+        scheduledAt,
+        undoDelaySecs: null,
+      });
+      closeCompose();
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const contactMatches = toInput.trim()
+    ? contacts.filter(
+        (c) =>
+          c.displayName.toLowerCase().includes(toInput.toLowerCase()) ||
+          (c.primaryEmail?.toLowerCase().includes(toInput.toLowerCase()) ?? false)
+      )
+    : [];
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center p-4"
+      style={{ backgroundColor: "var(--scrim-modal)" }}
+      onClick={closeCompose}
+    >
+      <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Compose Message"
+        onClick={(e) => e.stopPropagation()}
+        style={{
+          backgroundColor: "var(--surface-sheet)",
+          boxShadow: "var(--shadow-modal)",
+        }}
+        className="animate-modal-in relative flex h-[560px] w-full max-w-[680px] flex-col overflow-hidden rounded-[16px] border border-[var(--border-strong)]"
+      >
+        {/* Top Titlebar (36px) */}
+        <div className="flex h-[38px] shrink-0 items-center justify-between border-b border-[var(--border-separator)] px-4">
+          <span className="text-[11.5px] text-[var(--text-tertiary)]">{savedLabel}</span>
+          <span className="max-w-[340px] truncate text-[13px] font-semibold text-[var(--text-primary)]">
+            {subject.trim() || "New Message"}
+          </span>
+          <button
+            type="button"
+            onClick={closeCompose}
+            className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
+          >
+            <X size={14} />
+          </button>
+        </div>
+
+        {/* Header Fields: From, To, Cc/Bcc, Subject */}
+        <div className="shrink-0 divide-y divide-[var(--border-separator)] border-b border-[var(--border-separator)] text-[13px]">
+          {/* From */}
+          <div className="flex items-center gap-2 px-4 py-2">
+            <span className="w-[54px] text-[12px] text-[var(--text-secondary)]">From</span>
+            <select
+              value={accountId}
+              onChange={(e) => setAccountId(e.target.value)}
+              className="flex-1 bg-transparent text-[13px] text-[var(--text-primary)] focus:outline-none"
+            >
+              {accounts.map((acc) => (
+                <option key={acc.id} value={acc.id} className="bg-[#1E1E1E] text-white">
+                  {acc.displayName} &lt;{acc.email}&gt;
+                </option>
+              ))}
+            </select>
+          </div>
+
+          {/* To */}
+          <div className="relative flex flex-wrap items-center gap-1.5 px-4 py-2">
+            <span className="w-[54px] text-[12px] text-[var(--text-secondary)]">To</span>
+            {toList.map((r, idx) => (
+              <span
+                key={`${r.email}_${idx}`}
+                className="inline-flex items-center gap-1 rounded-full bg-[var(--fill-pill)] px-2.5 py-0.5 text-[12px]"
+              >
+                <span>{r.name || r.email}</span>
+                <button
+                  type="button"
+                  onClick={() => setToList((prev) => prev.filter((_, i) => i !== idx))}
+                  className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                >
+                  <X size={11} />
+                </button>
+              </span>
+            ))}
+            <input
+              type="text"
+              value={toInput}
+              onChange={(e) => setToInput(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter" || e.key === "," || e.key === "Tab") {
+                  if (toInput.trim()) {
+                    e.preventDefault();
+                    commitRecipient(toInput, setToList, () => setToInput(""));
+                  }
+                }
+              }}
+              placeholder={toList.length === 0 ? "Recipients…" : ""}
+              className="min-w-[140px] flex-1 bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+            />
+            {!showCcBcc && (
+              <button
+                type="button"
+                onClick={() => setShowCcBcc(true)}
+                className="text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              >
+                Cc / Bcc
+              </button>
+            )}
+
+            {contactMatches.length > 0 && (
+              <div
+                className="absolute left-[70px] top-full z-30 mt-1 w-[280px] rounded-[10px] p-1"
+                style={{ backgroundColor: "var(--surface-popover)", boxShadow: "var(--shadow-popover)" }}
+              >
+                {contactMatches.slice(0, 5).map((c) => (
+                  <button
+                    key={c.id}
+                    type="button"
+                    onClick={() => {
+                      if (c.primaryEmail) {
+                        setToList((p) => [...p, { name: c.displayName, email: c.primaryEmail! }]);
+                        setToInput("");
+                      }
+                    }}
+                    className="flex w-full flex-col rounded-[7px] px-2.5 py-1.5 text-left hover:bg-[var(--fill-hover)]"
+                  >
+                    <span className="text-[12.5px] font-medium">{c.displayName}</span>
+                    <span className="text-[11px] text-[var(--text-secondary)]">{c.primaryEmail}</span>
+                  </button>
+                ))}
+              </div>
+            )}
+          </div>
+
+          {showCcBcc && (
+            <>
+              <div className="flex flex-wrap items-center gap-1.5 px-4 py-1.5">
+                <span className="w-[54px] text-[12px] text-[var(--text-secondary)]">Cc</span>
+                {ccList.map((r, i) => (
+                  <span key={i} className="inline-flex items-center gap-1 rounded-full bg-[var(--fill-pill)] px-2 py-0.5 text-[12px]">
+                    {r.name || r.email}
+                    <button type="button" onClick={() => setCcList((p) => p.filter((_, idx) => idx !== i))}>
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+                <input
+                  type="text"
+                  value={ccInput}
+                  onChange={(e) => setCcInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && ccInput.trim()) {
+                      e.preventDefault();
+                      commitRecipient(ccInput, setCcList, () => setCcInput(""));
+                    }
+                  }}
+                  className="flex-1 bg-transparent text-[12.5px] focus:outline-none"
+                />
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 px-4 py-1.5">
+                <span className="w-[54px] text-[12px] text-[var(--text-secondary)]">Bcc</span>
+                {bccList.map((r, i) => (
+                  <span key={i} className="inline-flex items-center gap-1 rounded-full bg-[var(--fill-pill)] px-2 py-0.5 text-[12px]">
+                    {r.name || r.email}
+                    <button type="button" onClick={() => setBccList((p) => p.filter((_, idx) => idx !== i))}>
+                      <X size={10} />
+                    </button>
+                  </span>
+                ))}
+                <input
+                  type="text"
+                  value={bccInput}
+                  onChange={(e) => setBccInput(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter" && bccInput.trim()) {
+                      e.preventDefault();
+                      commitRecipient(bccInput, setBccList, () => setBccInput(""));
+                    }
+                  }}
+                  className="flex-1 bg-transparent text-[12.5px] focus:outline-none"
+                />
+              </div>
+            </>
+          )}
+
+          {/* Subject */}
+          <div className="flex items-center gap-2 px-4 py-2">
+            <span className="w-[54px] text-[12px] text-[var(--text-secondary)]">Subject</span>
+            <input
+              type="text"
+              value={subject}
+              onChange={(e) => {
+                setSubject(e.target.value);
+                setSavedLabel("Draft saved");
+              }}
+              placeholder="Subject"
+              className="flex-1 bg-transparent text-[14px] font-semibold text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+            />
+          </div>
+        </div>
+
+        {/* Formatting Pill Bar */}
+        {showFormatBar && (
+          <div className="relative mx-3 mt-2.5 flex items-center gap-0.5 rounded-[18px] bg-[var(--fill-hover)] px-2 py-1">
+            {[
+              { icon: Bold, title: "Bold (Ctrl+B)", wrap: "**" },
+              { icon: Italic, title: "Italic (Ctrl+I)", wrap: "_" },
+              { icon: Underline, title: "Underline (Ctrl+U)", wrap: "__" },
+              { icon: Strikethrough, title: "Strikethrough", wrap: "~~" },
+            ].map((btn) => (
+              <button
+                key={btn.title}
+                type="button"
+                title={btn.title}
+                onClick={() => setBody((b) => `${b}${btn.wrap}text${btn.wrap}`)}
+                className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-pill)] hover:text-[var(--text-primary)]"
+              >
+                <btn.icon size={13.5} />
+              </button>
+            ))}
+            <span className="mx-1 h-4 w-[1px] bg-[var(--border-separator)]" />
+            <button
+              type="button"
+              title="Bulleted List"
+              onClick={() => setBody((b) => `${b}\n• `)}
+              className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-pill)] hover:text-[var(--text-primary)]"
+            >
+              <List size={14} />
+            </button>
+            <button
+              type="button"
+              title="Numbered List"
+              onClick={() => setBody((b) => `${b}\n1. `)}
+              className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-pill)] hover:text-[var(--text-primary)]"
+            >
+              <ListOrdered size={14} />
+            </button>
+            <span className="mx-1 h-4 w-[1px] bg-[var(--border-separator)]" />
+            <button
+              type="button"
+              title="Add Link (Ctrl+K)"
+              onClick={() => setBody((b) => `${b} [link](https://)`)}
+              className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-pill)] hover:text-[var(--text-primary)]"
+            >
+              <LinkIcon size={13.5} />
+            </button>
+            <button
+              type="button"
+              title="Emoji Picker"
+              onClick={() => setShowEmojiPicker((v) => !v)}
+              className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-pill)] hover:text-[var(--text-primary)]"
+            >
+              <Smile size={14} />
+            </button>
+            <button
+              type="button"
+              title="Clear Formatting"
+              onClick={() => setBody((b) => b.replace(/[*_~`#]/g, ""))}
+              className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-pill)] hover:text-[var(--text-primary)]"
+            >
+              <Eraser size={13.5} />
+            </button>
+
+            {/* 9-Column EmojiPicker Popover */}
+            {showEmojiPicker && (
+              <div
+                className="animate-modal-in absolute left-2 top-[38px] z-40 w-[324px] rounded-[12px] p-2.5"
+                style={{ backgroundColor: "var(--surface-popover)", boxShadow: "var(--shadow-popover)" }}
+              >
+                <input
+                  type="text"
+                  value={emojiSearch}
+                  onChange={(e) => setEmojiSearch(e.target.value)}
+                  placeholder="Filter emoji…"
+                  className="mb-2 h-[28px] w-full rounded-[7px] bg-[var(--surface-input)] px-2.5 text-[12px] focus:outline-none"
+                />
+                <div className="grid max-h-[180px] grid-cols-9 gap-1 overflow-y-auto">
+                  {EMOJIS.map((em, i) => (
+                    <button
+                      key={i}
+                      type="button"
+                      onClick={() => {
+                        setBody((b) => b + em);
+                        setShowEmojiPicker(false);
+                      }}
+                      className="flex h-[30px] w-[30px] items-center justify-center rounded-[6px] text-[17px] hover:bg-[var(--fill-hover)]"
+                    >
+                      {em}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {/* ComposeAIBar */}
+        {showAiBar && (
+          <div className="mx-4 mt-2.5 space-y-2 rounded-[12px] bg-[var(--palette-purple)]/10 p-2.5">
+            <div className="flex items-center gap-2">
+              <SparkleIcon size={13} className="text-[var(--palette-purple)] shrink-0" />
+              <input
+                type="text"
+                value={aiPrompt}
+                onChange={(e) => setAiPrompt(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && aiPrompt.trim()) {
+                    e.preventDefault();
+                    void handleAiCompose();
+                  }
+                }}
+                placeholder="Ask AI to write or revise this email…"
+                className="flex-1 bg-transparent text-[12.5px] focus:outline-none"
+              />
+              <button
+                type="button"
+                disabled={aiBusy || !aiPrompt.trim()}
+                onClick={() => void handleAiCompose()}
+                className="rounded-full bg-[var(--palette-purple)] px-3 py-1 text-[11.5px] font-semibold text-white disabled:opacity-40"
+              >
+                {aiBusy ? "Writing…" : "Write"}
+              </button>
+              <button type="button" onClick={() => setShowAiBar(false)}>
+                <X size={13} />
+              </button>
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {REWRITE_CHIPS.map((chip) => (
+                <button
+                  key={chip.style}
+                  type="button"
+                  disabled={aiBusy || !body.trim()}
+                  onClick={() => void handleRewrite(chip.style)}
+                  className="rounded-full bg-[var(--fill-pill)] px-2.5 py-0.5 text-[11px] font-medium hover:bg-[var(--fill-pill-hover)] disabled:opacity-40"
+                >
+                  {chip.label}
+                </button>
+              ))}
+              {prevBody !== null && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setBody(prevBody);
+                    setPrevBody(null);
+                  }}
+                  className="inline-flex items-center gap-1 rounded-full bg-[var(--fill-pill)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--palette-orange)]"
+                >
+                  <Undo2 size={11} /> Undo
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Editor Area + 11 Slash Commands */}
+        <div className="relative flex-1 overflow-y-auto px-5 py-3">
+          {slashMatches.length > 0 && (
+            <div
+              className="animate-modal-in absolute left-5 top-2 z-30 w-[260px] rounded-[12px] p-1.5"
+              style={{ backgroundColor: "var(--surface-popover)", boxShadow: "var(--shadow-popover)" }}
+            >
+              {slashMatches.map((sc) => (
+                <button
+                  key={sc.cmd}
+                  type="button"
+                  onClick={() => {
+                    const lines = body.split("\n");
+                    lines[lines.length - 1] = sc.insert.trimStart();
+                    setBody(lines.join("\n"));
+                    bodyRef.current?.focus();
+                  }}
+                  className="flex w-full items-center justify-between rounded-[7px] px-2.5 py-1.5 text-[12px] hover:bg-[var(--fill-hover)]"
+                >
+                  <span className="font-mono font-semibold text-[var(--accent)]">{sc.cmd}</span>
+                  <span className="text-[var(--text-secondary)]">{sc.label}</span>
+                </button>
+              ))}
+            </div>
+          )}
+
+          <textarea
+            ref={bodyRef}
+            value={body}
+            onChange={(e) => setBody(e.target.value)}
+            onKeyDown={(e) => {
+              if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+                e.preventDefault();
+                void handleSend();
+              }
+            }}
+            placeholder="Write your message… (type / for 11 formatting commands)"
+            className="h-full min-h-[160px] w-full resize-none bg-transparent text-[14px] leading-relaxed text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+          />
+
+          {attachments.length > 0 && (
+            <div className="mt-2 flex flex-wrap gap-1.5">
+              {attachments.map((att) => (
+                <span
+                  key={att.id}
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--fill-pill)] px-2.5 py-1 text-[11.5px]"
+                >
+                  <Paperclip size={11} />
+                  <span>{att.filename}</span>
+                  <button
+                    type="button"
+                    onClick={() => setAttachments((p) => p.filter((a) => a.id !== att.id))}
+                  >
+                    <X size={11} />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Bottom Action Bar */}
+        <div className="relative flex shrink-0 items-center justify-between border-t border-[var(--border-separator)] px-3.5 py-2.5">
+          <div className="flex items-center gap-1.5">
+            <label
+              title="Attach Files"
+              className="inline-flex h-[32px] w-[32px] cursor-pointer items-center justify-center rounded-full bg-[var(--fill-pill)] text-[var(--text-secondary)] hover:bg-[var(--fill-pill-hover)] hover:text-[var(--text-primary)]"
+            >
+              <Paperclip size={14} />
+              <input
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  const files = Array.from(e.target.files ?? []);
+                  setAttachments((prev) => [
+                    ...prev,
+                    ...files.map((f) => ({
+                      id: `att_${Date.now()}_${f.name}`,
+                      filename: f.name,
+                      sizeBytes: f.size,
+                    })),
+                  ]);
+                }}
+              />
+            </label>
+
+            <button
+              type="button"
+              onClick={() => setShowFormatBar((v) => !v)}
+              title="Toggle Formatting Bar"
+              className={cn(
+                "inline-flex h-[32px] w-[32px] items-center justify-center rounded-full transition-colors",
+                showFormatBar
+                  ? "bg-[var(--fill-selected)] text-[var(--text-primary)]"
+                  : "bg-[var(--fill-pill)] text-[var(--text-secondary)]"
+              )}
+            >
+              <Type size={14} />
+            </button>
+
+            {settings.ai.enabled && (
+              <button
+                type="button"
+                onClick={() => setShowAiBar((v) => !v)}
+                title="Write with AI (Ctrl+Shift+J)"
+                className={cn(
+                  "inline-flex h-[32px] w-[32px] items-center justify-center rounded-full transition-colors",
+                  showAiBar
+                    ? "bg-[var(--palette-purple)]/25 text-[var(--palette-purple)]"
+                    : "bg-[var(--fill-pill)] text-[var(--palette-purple)] hover:bg-[var(--fill-pill-hover)]"
+                )}
+              >
+                <SparkleIcon size={14} />
+              </button>
+            )}
+
+            {/* Templates Menu */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowTemplatesMenu((v) => !v)}
+                title="Insert Template"
+                className="inline-flex h-[32px] w-[32px] items-center justify-center rounded-full bg-[var(--fill-pill)] text-[var(--text-secondary)] hover:bg-[var(--fill-pill-hover)] hover:text-[var(--text-primary)]"
+              >
+                <FileText size={14} />
+              </button>
+              {showTemplatesMenu && (
+                <div
+                  className="animate-modal-in absolute bottom-full left-0 mb-2 w-[220px] rounded-[12px] p-1.5 z-40"
+                  style={{ backgroundColor: "var(--surface-popover)", boxShadow: "var(--shadow-popover)" }}
+                >
+                  {templates.map((tpl) => (
+                    <button
+                      key={tpl.id}
+                      type="button"
+                      onClick={() => {
+                        setSubject(tpl.subject);
+                        setBody(tpl.plainBody);
+                        setShowTemplatesMenu(false);
+                      }}
+                      className="block w-full truncate rounded-[7px] px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--fill-hover)]"
+                    >
+                      {tpl.name}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {signatures.length > 0 && (
+              <select
+                value={selectedSigId ?? ""}
+                onChange={(e) => setSelectedSigId(e.target.value || null)}
+                className="h-[30px] rounded-full bg-[var(--fill-pill)] px-2.5 text-[11.5px] text-[var(--text-secondary)] focus:outline-none"
+              >
+                <option value="" className="bg-[#1E1E1E]">No Signature</option>
+                {signatures.map((s) => (
+                  <option key={s.id} value={s.id} className="bg-[#1E1E1E]">
+                    Sig: {s.name}
+                  </option>
+                ))}
+              </select>
+            )}
+
+            <button
+              type="button"
+              onClick={closeCompose}
+              title="Discard Draft"
+              className="inline-flex h-[32px] w-[32px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--palette-red)]"
+            >
+              <Trash2 size={14} />
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {/* Send Later Clock Flyout */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setShowScheduleMenu((v) => !v)}
+                title="Send Later"
+                className="inline-flex h-[32px] items-center gap-1 rounded-full bg-[var(--fill-pill)] px-3 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--fill-pill-hover)] hover:text-[var(--text-primary)]"
+              >
+                <Clock size={13} />
+                <span>Later</span>
+              </button>
+              {showScheduleMenu && (
+                <div
+                  className="animate-modal-in absolute bottom-full right-0 mb-2 w-[210px] rounded-[12px] p-1.5 z-40"
+                  style={{ backgroundColor: "var(--surface-popover)", boxShadow: "var(--shadow-popover)" }}
+                >
+                  {[
+                    { label: "This Evening · 6:00 PM", ms: Date.now() + 3 * 3_600_000 },
+                    { label: "Tomorrow Morning · 8:00 AM", ms: Date.now() + 18 * 3_600_000 },
+                    { label: "Tomorrow Afternoon · 1:00 PM", ms: Date.now() + 23 * 3_600_000 },
+                    { label: "Monday Morning · 8:00 AM", ms: Date.now() + 3 * 86_400_000 },
+                  ].map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={() => {
+                        setShowScheduleMenu(false);
+                        void handleSend(opt.ms);
+                      }}
+                      className="block w-full rounded-[7px] px-2.5 py-1.5 text-left text-[12px] hover:bg-[var(--fill-hover)]"
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Primary Send Pill */}
+            <button
+              type="button"
+              disabled={sending}
+              onClick={() => void handleSend(null)}
+              style={{
+                backgroundColor: "var(--compose-bg)",
+                color: "var(--compose-ink)",
+              }}
+              className="inline-flex h-[32px] items-center gap-1.5 rounded-[16px] px-4 text-[13px] font-semibold transition-opacity hover:opacity-90 disabled:opacity-50"
+            >
+              <Send size={13} />
+              <span>{sending ? "Sending…" : "Send"}</span>
+            </button>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

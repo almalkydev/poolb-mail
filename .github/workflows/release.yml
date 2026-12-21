@@ -1,0 +1,205 @@
+name: Release Poolb Mail
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 0.1.1 or 0.1.1-beta.1)"
+        required: true
+        type: string
+      prerelease:
+        description: "Mark release as pre-release"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  GITHUB_REPO: almalkydev/poolb-mail
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release-windows:
+    name: Build & Publish Windows Release
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 9
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: "pnpm"
+          cache-dependency-path: apps/desktop/pnpm-lock.yaml
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: windows-release
+
+      - name: Resolve and validate release version
+        id: version
+        shell: pwsh
+        run: |
+          $raw = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.version }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          $clean = $raw.Trim().TrimStart('v', 'V')
+          if ($clean -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') {
+            throw "Invalid semantic version '$raw'. Expected vMAJOR.MINOR.PATCH (optional -prerelease)."
+          }
+          $tag = "v$clean"
+          $isPre = ("${{ inputs.prerelease }}" -eq "true") -or ($clean -match '-')
+
+          $cargoToml = Get-Content -Raw "Cargo.toml"
+          $cargoMatch = [regex]::Match($cargoToml, '(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"')
+          if (-not $cargoMatch.Success) {
+            throw "Could not locate [workspace.package] version in Cargo.toml"
+          }
+          $cargoVer = $cargoMatch.Groups[1].Value
+
+          $tauriConf = Get-Content -Raw "apps/desktop/src-tauri/tauri.conf.json" | ConvertFrom-Json
+          $tauriVer = $tauriConf.version
+
+          if ($cargoVer -ne $clean) {
+            throw "Version mismatch: tag=$clean, Cargo.toml=$cargoVer. Bump Cargo.toml before tagging."
+          }
+          if ($tauriVer -ne $clean) {
+            throw "Version mismatch: tag=$clean, tauri.conf.json=$tauriVer. Bump tauri.conf.json before tagging."
+          }
+
+          "version=$clean" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "prerelease=$($isPre.ToString().ToLowerInvariant())" >> $env:GITHUB_OUTPUT
+          Write-Host "Validated release $tag (prerelease=$isPre)"
+
+      - name: Install desktop frontend dependencies
+        run: pnpm --dir apps/desktop install --frozen-lockfile
+
+      - name: Typecheck & build frontend
+        run: |
+          pnpm --dir apps/desktop typecheck
+          pnpm --dir apps/desktop build
+
+      - name: Run Rust workspace tests
+        run: cargo test --workspace
+
+      - name: Build release CLI (poolb.exe)
+        run: cargo build --release -p poolb-cli
+
+      - name: Build Tauri NSIS Windows installer
+        shell: pwsh
+        env:
+          POOLB_UPDATE_PUBKEY: ${{ vars.POOLB_UPDATE_PUBKEY }}
+        run: |
+          pnpm --dir apps/desktop tauri build --bundles nsis
+
+      - name: Stage release artifacts, SHA256SUMS.txt, and latest.json
+        shell: pwsh
+        env:
+          POOLB_UPDATE_SIGNING_KEY: ${{ secrets.POOLB_UPDATE_SIGNING_KEY }}
+          RELEASE_VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $outDir = Join-Path $PWD "release-artifacts"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $nsisDir = "target/release/bundle/nsis"
+          $setup = Get-ChildItem -Path $nsisDir -Filter "*-setup.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          if (-not $setup) {
+            $setup = Get-ChildItem -Path $nsisDir -Filter "*.exe" | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+          }
+          if (-not $setup) {
+            throw "No NSIS installer .exe found in $nsisDir"
+          }
+
+          $cli = Get-Item "target/release/poolb.exe"
+          $stagedSetup = Copy-Item -Path $setup.FullName -Destination (Join-Path $outDir $setup.Name) -PassThru
+          $stagedCli = Copy-Item -Path $cli.FullName -Destination (Join-Path $outDir "poolb.exe") -PassThru
+
+          $setupHash = (Get-FileHash -Algorithm SHA256 -Path $stagedSetup.FullName).Hash.ToLowerInvariant()
+          $cliHash = (Get-FileHash -Algorithm SHA256 -Path $stagedCli.FullName).Hash.ToLowerInvariant()
+
+          $sums = @(
+            "$setupHash *$($stagedSetup.Name)",
+            "$cliHash *$($stagedCli.Name)"
+          ) -join "`n"
+          Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Value ($sums + "`n") -NoNewline -Encoding UTF8
+
+          $downloadUrl = "https://github.com/$env:GITHUB_REPO/releases/download/$env:RELEASE_TAG/$($stagedSetup.Name)"
+          $releaseUrl = "https://github.com/$env:GITHUB_REPO/releases/tag/$env:RELEASE_TAG"
+
+          # Optional Ed25519 manifest signature (canonical payload verified by updater.rs).
+          $signature = ""
+          if ($env:POOLB_UPDATE_SIGNING_KEY -and $env:POOLB_UPDATE_SIGNING_KEY.Trim().Length -gt 0) {
+            $signature = node -e @"
+              const crypto = require('crypto');
+              const pem = process.env.POOLB_UPDATE_SIGNING_KEY.replace(/\\n/g, '\n');
+              const payload = Buffer.from(
+                ['poolb-mail-update:v1', process.env.RELEASE_VERSION, process.argv[1], process.argv[2]].join('\n'),
+                'utf8'
+              );
+              const key = crypto.createPrivateKey(pem);
+              process.stdout.write(crypto.sign(null, payload, key).toString('base64'));
+          "@ $downloadUrl $setupHash
+          }
+
+          $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $manifest = [ordered]@{
+            version      = $env:RELEASE_VERSION
+            notes        = "Poolb Mail $env:RELEASE_TAG — see release page for full changelog and SHA-256 verification."
+            pub_date     = $pubDate
+            release_name = "Poolb Mail $env:RELEASE_TAG"
+            release_url  = $releaseUrl
+            asset_name   = $stagedSetup.Name
+            asset_size   = [int64]$stagedSetup.Length
+            url          = $downloadUrl
+            sha256       = $setupHash
+            signature    = $signature
+            platforms    = [ordered]@{
+              "windows-x86_64" = [ordered]@{
+                url        = $downloadUrl
+                sha256     = $setupHash
+                signature  = $signature
+                asset_name = $stagedSetup.Name
+                asset_size = [int64]$stagedSetup.Length
+              }
+            }
+          }
+          $manifestJson = $manifest | ConvertTo-Json -Depth 6
+          Set-Content -Path (Join-Path $outDir "latest.json") -Value $manifestJson -Encoding UTF8
+
+          Write-Host "Staged release artifacts:"
+          Get-ChildItem $outDir | Format-Table Name, Length
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: Poolb Mail ${{ steps.version.outputs.tag }}
+          prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: |
+            release-artifacts/*.exe
+            release-artifacts/SHA256SUMS.txt
+            release-artifacts/latest.json
