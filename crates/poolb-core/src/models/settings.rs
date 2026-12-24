@@ -355,7 +355,7 @@ impl Default for MenuBarSettings {
 #[serde(rename_all = "camelCase")]
 #[serde(default)]
 pub struct SecuritySettings {
-    /// Default `false`: remote images are blocked and fetched via SSRF-safe `poolb-proxy://` only on opt-in.
+    /// Default `true`: remote images load through SSRF-safe `poolb-proxy://` (users can toggle OFF).
     pub always_load_remote_images: bool,
     pub always_load_images_from_contacts: bool,
     pub block_tracking_pixels: bool,
@@ -369,7 +369,7 @@ pub struct SecuritySettings {
 impl Default for SecuritySettings {
     fn default() -> Self {
         Self {
-            always_load_remote_images: false,
+            always_load_remote_images: true,
             always_load_images_from_contacts: false,
             block_tracking_pixels: true,
             strip_url_tracking_params: true,

@@ -111,7 +111,8 @@ fn to_response(result: Resolved) -> Response<Vec<u8>> {
             .header("Content-Type", mime)
             .header("Cache-Control", "private, max-age=3600")
             .header("X-Content-Type-Options", "nosniff")
-            .header("Cross-Origin-Resource-Policy", "same-origin")
+            .header("Cross-Origin-Resource-Policy", "cross-origin")
+            .header("Access-Control-Allow-Origin", "*")
             .body(bytes)
             .unwrap_or_default(),
         Err((status, msg)) => Response::builder()

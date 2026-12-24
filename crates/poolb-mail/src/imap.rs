@@ -238,14 +238,28 @@ impl ImapClient {
                 .to_string();
             let role = infer_mailbox_role(attrs, &decoded_path);
 
-            let (total_count, unread_count) = if is_selectable {
-                match self
-                    .session
-                    .status(&raw_path, "(MESSAGES UNSEEN)")
-                    .await
+            let is_system_role = matches!(
+                role,
+                MailboxRole::Inbox
+                    | MailboxRole::Drafts
+                    | MailboxRole::Sent
+                    | MailboxRole::Archive
+                    | MailboxRole::Junk
+                    | MailboxRole::Trash
+                    | MailboxRole::Flagged
+            );
+
+            // Only query STATUS on primary system folders to avoid 100+ sequential
+            // round-trips on large Gmail label trees during initial sync.
+            let (total_count, unread_count) = if is_selectable && is_system_role {
+                match tokio::time::timeout(
+                    Duration::from_secs(5),
+                    self.session.status(&raw_path, "(MESSAGES UNSEEN)"),
+                )
+                .await
                 {
-                    Ok(st) => (st.exists, st.unseen.unwrap_or(0)),
-                    Err(_) => (0, 0),
+                    Ok(Ok(st)) => (st.exists, st.unseen.unwrap_or(0)),
+                    _ => (0, 0),
                 }
             } else {
                 (0, 0)
@@ -278,58 +292,39 @@ impl ImapClient {
         Ok(folders)
     }
 
-    /// Performs a `CONDSTORE` / UID delta sync on `mailbox_path`.
+    /// Selects `mailbox_path` and fetches a bounded sequence-number window counting back from
+    /// the newest message (`offset_from_newest = 0` starts at `EXISTS`).
     ///
-    /// - Uses `SELECT ... (CONDSTORE)` when supported.
-    /// - Detects `UIDVALIDITY` changes and signals `full_resync_required = true`.
-    /// - Uses `CHANGEDSINCE <modseq>` when `CONDSTORE` is available and `last_highest_modseq` is known,
-    ///   otherwise fetches UIDs `>(last_uid_next - 1)`.
-    /// - Requests `X-GM-THRID` and `X-GM-LABELS` automatically on Gmail (`X-GM-EXT-1`).
-    pub async fn fetch_delta(
+    /// This avoids downloading the entire mailbox (`1:*`) on initial sync and enables instant
+    /// progressive multi-chunk sync (e.g. newest 25 first, then 25..50, 50..75, etc.).
+    pub async fn fetch_recent_window(
         &mut self,
         mailbox_path: &str,
-        known_uid_validity: u32,
-        known_uid_next: u32,
-        known_highest_modseq: Option<u64>,
+        offset_from_newest: u32,
+        count: usize,
         include_body: bool,
-        max_messages: usize,
     ) -> PoolbResult<ImapDeltaResult> {
-        let mb: Mailbox = if self.capabilities.condstore {
-            self.session
-                .select_condstore(mailbox_path)
-                .await
-                .map_err(|e| PoolbError::Protocol(format!("IMAP SELECT CONDSTORE failed: {e}")))?
-        } else {
-            self.session
-                .select(mailbox_path)
-                .await
-                .map_err(|e| PoolbError::Protocol(format!("IMAP SELECT failed: {e}")))?
-        };
+        let mb: Mailbox = tokio::time::timeout(Duration::from_secs(20), async {
+            if self.capabilities.condstore {
+                self.session
+                    .select_condstore(mailbox_path)
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP SELECT CONDSTORE failed: {e}")))
+            } else {
+                self.session
+                    .select(mailbox_path)
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP SELECT failed: {e}")))
+            }
+        })
+        .await
+        .map_err(|_| PoolbError::Timeout(format!("IMAP SELECT timed out for {mailbox_path}")))??;
 
         let uid_validity = mb.uid_validity.unwrap_or(0);
         let uid_next = mb.uid_next.unwrap_or(1);
         let highest_modseq = mb.highest_modseq;
-        let full_resync_required = known_uid_validity != 0 && known_uid_validity != uid_validity;
 
-        if mb.exists == 0 {
-            return Ok(ImapDeltaResult {
-                uid_validity,
-                uid_next,
-                highest_modseq,
-                exists: 0,
-                unseen: mb.unseen,
-                full_resync_required,
-                messages: Vec::new(),
-            });
-        }
-
-        // Fast short-circuit when nothing changed on server.
-        if !full_resync_required
-            && known_uid_next > 0
-            && uid_next <= known_uid_next
-            && known_highest_modseq.is_some()
-            && known_highest_modseq == highest_modseq
-        {
+        if mb.exists == 0 || count == 0 || offset_from_newest >= mb.exists {
             return Ok(ImapDeltaResult {
                 uid_validity,
                 uid_next,
@@ -341,12 +336,40 @@ impl ImapClient {
             });
         }
 
-        let mut query_items = vec![
-            "UID",
-            "FLAGS",
-            "INTERNALDATE",
-            "RFC822.SIZE",
-        ];
+        let end_seq = mb.exists.saturating_sub(offset_from_newest);
+        let span = u32::try_from(count.saturating_sub(1)).unwrap_or(u32::MAX);
+        let start_seq = end_seq.saturating_sub(span).max(1);
+        let seq_set = format!("{start_seq}:{end_seq}");
+        let fetch_attr = self.build_fetch_attr(include_body, None);
+
+        let fetched: Vec<_> = tokio::time::timeout(Duration::from_secs(45), async {
+            let stream = self
+                .session
+                .fetch(&seq_set, &fetch_attr)
+                .await
+                .map_err(|e| PoolbError::Protocol(format!("IMAP FETCH {seq_set} failed: {e}")))?;
+            stream
+                .try_collect()
+                .await
+                .map_err(|e| PoolbError::Protocol(format!("IMAP FETCH stream error: {e}")))
+        })
+        .await
+        .map_err(|_| PoolbError::Timeout(format!("IMAP FETCH timed out for {mailbox_path}")))??;
+
+        let messages = Self::parse_fetched_items(fetched, count);
+        Ok(ImapDeltaResult {
+            uid_validity,
+            uid_next,
+            highest_modseq,
+            exists: mb.exists,
+            unseen: mb.unseen,
+            full_resync_required: false,
+            messages,
+        })
+    }
+
+    fn build_fetch_attr(&self, include_body: bool, changed_since: Option<u64>) -> String {
+        let mut query_items = vec!["UID", "FLAGS", "INTERNALDATE", "RFC822.SIZE"];
         if self.capabilities.condstore {
             query_items.push("MODSEQ");
         }
@@ -360,37 +383,20 @@ impl ImapClient {
             query_items.push("BODY.PEEK[HEADER]");
         }
 
-        let fetch_attr = if !full_resync_required
-            && self.capabilities.condstore
-            && let Some(modseq) = known_highest_modseq
+        if self.capabilities.condstore
+            && let Some(modseq) = changed_since
             && modseq > 0
         {
             format!("({}) (CHANGEDSINCE {modseq})", query_items.join(" "))
         } else {
             format!("({})", query_items.join(" "))
-        };
+        }
+    }
 
-        let uid_set = if full_resync_required
-            || known_uid_next <= 1
-            || (self.capabilities.condstore && known_highest_modseq.is_some())
-        {
-            "1:*".to_string()
-        } else {
-            format!("{known_uid_next}:*")
-        };
-
-        let fetched: Vec<_> = {
-            let stream = self
-                .session
-                .uid_fetch(&uid_set, &fetch_attr)
-                .await
-                .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH failed: {e}")))?;
-            stream
-                .try_collect()
-                .await
-                .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH stream error: {e}")))?
-        };
-
+    fn parse_fetched_items(
+        fetched: Vec<async_imap::types::Fetch>,
+        max_messages: usize,
+    ) -> Vec<ImapFetchedMessage> {
         let mut messages = Vec::with_capacity(fetched.len().min(max_messages));
         for item in fetched.into_iter().rev().take(max_messages) {
             let Some(uid) = item.uid else {
@@ -440,6 +446,141 @@ impl ImapClient {
                 raw_rfc822,
             });
         }
+        messages
+    }
+
+    /// Performs a `CONDSTORE` / UID delta sync on `mailbox_path`.
+    ///
+    /// - Initial syncs (`known_uid_next <= 1` or `UIDVALIDITY` reset) fetch ONLY the bounded
+    ///   newest sequence range `(EXISTS - max_messages + 1):EXISTS` instead of `1:*`!
+    /// - Incremental syncs fetch ONLY new UIDs (`known_uid_next:*`) when `uid_next` advanced.
+    /// - Requests `X-GM-THRID` and `X-GM-LABELS` automatically on Gmail (`X-GM-EXT-1`).
+    pub async fn fetch_delta(
+        &mut self,
+        mailbox_path: &str,
+        known_uid_validity: u32,
+        known_uid_next: u32,
+        known_highest_modseq: Option<u64>,
+        include_body: bool,
+        max_messages: usize,
+    ) -> PoolbResult<ImapDeltaResult> {
+        let mb: Mailbox = tokio::time::timeout(Duration::from_secs(20), async {
+            if self.capabilities.condstore {
+                self.session
+                    .select_condstore(mailbox_path)
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP SELECT CONDSTORE failed: {e}")))
+            } else {
+                self.session
+                    .select(mailbox_path)
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP SELECT failed: {e}")))
+            }
+        })
+        .await
+        .map_err(|_| PoolbError::Timeout(format!("IMAP SELECT timed out for {mailbox_path}")))??;
+
+        let uid_validity = mb.uid_validity.unwrap_or(0);
+        let uid_next = mb.uid_next.unwrap_or(1);
+        let highest_modseq = mb.highest_modseq;
+        let full_resync_required = known_uid_validity != 0 && known_uid_validity != uid_validity;
+
+        if mb.exists == 0 || max_messages == 0 {
+            return Ok(ImapDeltaResult {
+                uid_validity,
+                uid_next,
+                highest_modseq,
+                exists: 0,
+                unseen: mb.unseen,
+                full_resync_required,
+                messages: Vec::new(),
+            });
+        }
+
+        // Fast short-circuit when nothing changed on server.
+        if !full_resync_required
+            && known_uid_next > 0
+            && uid_next <= known_uid_next
+            && (known_highest_modseq.is_none() || known_highest_modseq == highest_modseq)
+        {
+            return Ok(ImapDeltaResult {
+                uid_validity,
+                uid_next,
+                highest_modseq,
+                exists: mb.exists,
+                unseen: mb.unseen,
+                full_resync_required: false,
+                messages: Vec::new(),
+            });
+        }
+
+        // Initial sync or UIDVALIDITY reset: fetch ONLY the newest bounded sequence window!
+        if full_resync_required || known_uid_next <= 1 {
+            let span = u32::try_from(max_messages.saturating_sub(1)).unwrap_or(u32::MAX);
+            let start_seq = mb.exists.saturating_sub(span).max(1);
+            let seq_set = format!("{start_seq}:{}", mb.exists);
+            let fetch_attr = self.build_fetch_attr(include_body, None);
+
+            let fetched: Vec<_> = tokio::time::timeout(Duration::from_secs(45), async {
+                let stream = self
+                    .session
+                    .fetch(&seq_set, &fetch_attr)
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP FETCH failed: {e}")))?;
+                stream
+                    .try_collect()
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP FETCH stream error: {e}")))
+            })
+            .await
+            .map_err(|_| PoolbError::Timeout(format!("IMAP FETCH timed out for {mailbox_path}")))??;
+
+            let messages = Self::parse_fetched_items(fetched, max_messages);
+            return Ok(ImapDeltaResult {
+                uid_validity,
+                uid_next,
+                highest_modseq,
+                exists: mb.exists,
+                unseen: mb.unseen,
+                full_resync_required,
+                messages,
+            });
+        }
+
+        // Incremental sync: fetch strictly new UIDs >= known_uid_next.
+        if uid_next <= known_uid_next {
+            return Ok(ImapDeltaResult {
+                uid_validity,
+                uid_next,
+                highest_modseq,
+                exists: mb.exists,
+                unseen: mb.unseen,
+                full_resync_required: false,
+                messages: Vec::new(),
+            });
+        }
+
+        let uid_set = format!("{known_uid_next}:*");
+        let fetch_attr = self.build_fetch_attr(include_body, None);
+
+        let fetched: Vec<_> = tokio::time::timeout(Duration::from_secs(45), async {
+            let stream = self
+                .session
+                .uid_fetch(&uid_set, &fetch_attr)
+                .await
+                .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH failed: {e}")))?;
+            stream
+                .try_collect()
+                .await
+                .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH stream error: {e}")))
+        })
+        .await
+        .map_err(|_| PoolbError::Timeout(format!("IMAP UID FETCH timed out for {mailbox_path}")))??;
+
+        let messages = Self::parse_fetched_items(fetched, max_messages)
+            .into_iter()
+            .filter(|m| m.uid >= known_uid_next)
+            .collect();
 
         Ok(ImapDeltaResult {
             uid_validity,
@@ -447,7 +588,7 @@ impl ImapClient {
             highest_modseq,
             exists: mb.exists,
             unseen: mb.unseen,
-            full_resync_required,
+            full_resync_required: false,
             messages,
         })
     }

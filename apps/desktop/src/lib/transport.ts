@@ -148,6 +148,21 @@ export interface UpdateInstallResponse {
   message: string;
 }
 
+export interface DetectedProviderResponse {
+  provider: ProviderPreset["provider"];
+  preset: ProviderPreset;
+  imapHost: string;
+  imapPort: number;
+  imapTls: ProviderPreset["imapTls"];
+  smtpHost: string;
+  smtpPort: number;
+  smtpTls: ProviderPreset["smtpTls"];
+  imapFallbackHost: string | null;
+  smtpFallbackHost: string | null;
+  zohoRegion: string | null;
+  detectedViaMx: boolean;
+}
+
 export interface LaunchAtLoginStatus {
   enabled: boolean;
   startMinimized: boolean;
@@ -160,6 +175,89 @@ export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+/**
+ * Formats any Tauri IPC ErrorPayload (`{ code, message }`), Error, or provider API error
+ * into a crisp, human-readable message (never `[object Object]`).
+ */
+export function extractErrorMessage(err: unknown): string {
+  let raw = "";
+  let code = "";
+
+  if (err instanceof Error) {
+    raw = err.message;
+  } else if (typeof err === "string") {
+    raw = err;
+  } else if (err && typeof err === "object") {
+    const rec = err as Record<string, unknown>;
+    if (typeof rec.code === "string") code = rec.code;
+    if (typeof rec.message === "string" && rec.message.trim()) {
+      raw = rec.message;
+    } else if (typeof rec.error === "string" && rec.error.trim()) {
+      raw = rec.error;
+    } else if (
+      rec.error &&
+      typeof rec.error === "object" &&
+      typeof (rec.error as Record<string, unknown>).message === "string"
+    ) {
+      raw = (rec.error as Record<string, unknown>).message as string;
+    } else {
+      try {
+        raw = JSON.stringify(err);
+      } catch {
+        raw = "Unexpected error";
+      }
+    }
+  }
+
+  raw = raw.trim();
+  if (!raw || raw === "[object Object]") {
+    return "Request failed — please try again.";
+  }
+
+  const lower = `${code} ${raw}`.toLowerCase();
+  if (
+    lower.includes("quota") ||
+    lower.includes("resource_exhausted") ||
+    lower.includes("insufficient_quota") ||
+    lower.includes("billing") ||
+    lower.includes("exceeded your current") ||
+    lower.includes("credit")
+  ) {
+    return "AI quota exceeded — your API plan limit has been reached. Wait for quota reset or switch models/provider in Settings → AI Providers.";
+  }
+  if (
+    code === "rate_limited" ||
+    lower.includes("rate limit") ||
+    lower.includes("too many requests") ||
+    lower.includes("http 429") ||
+    lower.includes("429:")
+  ) {
+    return "AI rate limit reached — too many requests right now. Wait a few seconds and try again, or switch models in Settings → AI Providers.";
+  }
+  if (
+    code === "unauthorized" ||
+    lower.includes("api key") ||
+    lower.includes("invalid_api_key") ||
+    lower.includes("http 401") ||
+    lower.includes("http 403")
+  ) {
+    return `AI authentication failed — check your API key in Settings → AI Providers. (${raw})`;
+  }
+  if (
+    lower.includes("overloaded") ||
+    lower.includes("http 503") ||
+    lower.includes("http 529") ||
+    lower.includes("service unavailable")
+  ) {
+    return "AI provider is temporarily overloaded — please try again in a few seconds.";
+  }
+  if (code === "timeout" || lower.includes("timed out") || lower.includes("timeout")) {
+    return "AI request timed out — check your internet connection or try again.";
+  }
+
+  return raw;
+}
+
 export interface PoolbTransport {
   readonly mode: "tauri" | "mock";
 
@@ -170,6 +268,7 @@ export interface PoolbTransport {
 
   // Accounts & Workspaces
   listProviderPresets(): Promise<ProviderPreset[]>;
+  detectProviderConfig(email: string): Promise<DetectedProviderResponse>;
   addAccount(req: AddAccountRequest): Promise<MailAccount>;
   updateAccount(account: MailAccount): Promise<MailAccount>;
   removeAccount(accountId: string): Promise<void>;
@@ -227,6 +326,8 @@ export interface PoolbTransport {
     req: AiChatSendRequest,
     onChunk?: (chunk: { sessionId: string; messageId: string; deltaText: string; done: boolean }) => void
   ): Promise<AiChatSession>;
+  cancelAiChat(): Promise<void>;
+  cancelAiInline(): Promise<void>;
   deleteAiSession(sessionId: string): Promise<void>;
   resolveAiApproval(req: AiApprovalDecisionRequest): Promise<AiChatSession>;
   suggestReplies(req: AiSuggestRepliesRequest): Promise<ReplySuggestion[]>;
@@ -297,6 +398,7 @@ export interface PoolbTransport {
     startMinimized?: boolean
   ): Promise<LaunchAtLoginStatus>;
   systemGetLaunchAtLogin(): Promise<LaunchAtLoginStatus>;
+  openExternalUrl(url: string): Promise<void>;
 
   subscribeEvents(handler: (event: AppEvent) => void): () => void;
   subscribeUpdateProgress(handler: (event: UpdateProgressEvent) => void): () => void;
@@ -484,6 +586,52 @@ class MockTransport implements PoolbTransport {
     return {
       authUrl: `https://accounts.example.com/oauth2/authorize?provider=${req.provider}&pkce=S256`,
       stateId: uid("oauth"),
+    };
+  }
+
+  async detectProviderConfig(email: string): Promise<DetectedProviderResponse> {
+    await delay(140);
+    const domain = (email.split("@")[1] ?? "").trim().toLowerCase();
+    const byDomain = (provider: ProviderPreset["provider"]): DetectedProviderResponse => {
+      const preset =
+        DEMO_PROVIDER_PRESETS.find((p) => p.provider === provider) ?? DEMO_PROVIDER_PRESETS[0];
+      return {
+        provider: preset.provider,
+        preset: clone(preset),
+        imapHost: preset.imapHost,
+        imapPort: preset.imapPort,
+        imapTls: preset.imapTls,
+        smtpHost: preset.smtpHost,
+        smtpPort: preset.smtpPort,
+        smtpTls: preset.smtpTls,
+        imapFallbackHost: null,
+        smtpFallbackHost: null,
+        zohoRegion: null,
+        detectedViaMx: false,
+      };
+    };
+    if (domain === "gmail.com" || domain === "googlemail.com") return byDomain("gmail");
+    if (["outlook.com", "hotmail.com", "live.com", "msn.com"].includes(domain)) return byDomain("outlook");
+    if (["icloud.com", "me.com", "mac.com"].includes(domain)) return byDomain("i_cloud");
+    if (domain.startsWith("yahoo.") || domain === "ymail.com") return byDomain("yahoo");
+    if (domain === "aol.com") return byDomain("aol");
+    if (domain === "fastmail.com" || domain === "fastmail.fm") return byDomain("fastmail");
+    if (domain.startsWith("zoho.") || domain.startsWith("zohomail.")) return byDomain("zoho");
+    const otherPreset =
+      DEMO_PROVIDER_PRESETS.find((p) => p.provider === "other") ?? DEMO_PROVIDER_PRESETS[0];
+    return {
+      provider: "other",
+      preset: clone(otherPreset),
+      imapHost: domain ? `imap.${domain}` : "",
+      imapPort: 993,
+      imapTls: "implicit_tls",
+      smtpHost: domain ? `smtp.${domain}` : "",
+      smtpPort: 587,
+      smtpTls: "start_tls",
+      imapFallbackHost: domain ? `mail.${domain}` : null,
+      smtpFallbackHost: domain ? `mail.${domain}` : null,
+      zohoRegion: null,
+      detectedViaMx: false,
     };
   }
 
@@ -1145,7 +1293,7 @@ class MockTransport implements PoolbTransport {
           to: [{ name: "Maya Patel", email: "maya.patel@northstar.studio" }],
           cc: [{ name: "Liam Okafor", email: "liam.okafor@northstar.studio" }],
           subject: "Re: Poolb v1.0 desktop launch checklist & visual sign-off",
-          body: "Hey Maya,\n\nVisual QA numbers look awesome — 7.4:1 contrast and locked 120fps springs are exactly what we wanted. Let's lock the release branch for Thursday at 10 AM.\n\nCheers,\nJordan",
+          body: "Hey Maya,\n\nVisual QA numbers look awesome — 7.4:1 contrast and locked 120fps springs are exactly what we wanted. Let's lock the release branch for Thursday at 10 AM.\n\nCheers,\nAhmed",
           fromAccountId: "acc_work",
           replyToMessageId: "msg_1b",
           attachments: [],
@@ -1208,6 +1356,12 @@ class MockTransport implements PoolbTransport {
     session.updatedAt = Date.now();
     return clone(session);
   }
+  async cancelAiChat(): Promise<void> {
+    /* mock no-op */
+  }
+  async cancelAiInline(): Promise<void> {
+    /* mock no-op */
+  }
   async deleteAiSession(sessionId: string): Promise<void> {
     this.aiSessions = this.aiSessions.filter((s) => s.id !== sessionId);
   }
@@ -1248,7 +1402,7 @@ class MockTransport implements PoolbTransport {
   }
   async expandReply(req: AiExpandReplyRequest): Promise<string> {
     await delay(220);
-    return `Hi,\n\n${req.instruction}. Everything looks solid on my side — let me know if you need anything else before we proceed.\n\nBest,\nJordan`;
+    return `Hi,\n\n${req.instruction}. Everything looks solid on my side — let me know if you need anything else before we proceed.\n\nBest,\nAhmed`;
   }
   async rewriteText(req: AiRewriteRequest): Promise<string> {
     await delay(200);
@@ -1259,12 +1413,12 @@ class MockTransport implements PoolbTransport {
       case "friendlier":
         return `Hey! ${trimmed} Really appreciate you pulling this together!`;
       case "formal":
-        return `Dear colleague,\n\n${trimmed}\n\nKind regards,\nJordan Chen`;
+        return `Dear colleague,\n\n${trimmed}\n\nKind regards,\nAhmed`;
       case "proofread":
         return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
       case "my_voice":
       default:
-        return `Hey — ${trimmed}\n\nCheers,\nJordan`;
+        return `Hey — ${trimmed}\n\nCheers,\nAhmed`;
     }
   }
   async summarizeThread(req: AiSummarizeRequest): Promise<string> {
@@ -1282,7 +1436,7 @@ class MockTransport implements PoolbTransport {
         detectedConfidence: 0.99,
         translatedHtml: null,
         translatedText:
-          "Hello Jordan! I booked the Shinkansen tickets for Tuesday morning at 9:15 AM departing from Tokyo Station. Do you prefer the Mount Fuji side seats (E seats) or aisle seats? I also found a small coffee roaster near Gion for our arrival in Kyoto. See you soon, Claire.",
+          "Hello Ahmed! I booked the Shinkansen tickets for Tuesday morning at 9:15 AM departing from Tokyo Station. Do you prefer the Mount Fuji side seats (E seats) or aisle seats? I also found a small coffee roaster near Gion for our arrival in Kyoto. See you soon, Claire.",
         engine: "offline_bergamot",
         cached: false,
       };
@@ -1648,8 +1802,8 @@ class MockTransport implements PoolbTransport {
     await delay(420);
     const channel: UpdateChannel = opts?.channel ?? this.settings.updates.channel ?? "stable";
     const isBeta = channel === "beta" || Boolean(opts?.includePrerelease);
-    const latestVersion = isBeta ? "0.2.0-beta.1" : "0.1.1";
-    const assetName = `Poolb-Mail-${latestVersion}-setup.exe`;
+    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.1";
+    const assetName = `Poolb-Mail-${latestVersion}-x64-setup.exe`;
     const result: UpdateCheckResult = {
       status: "update_available",
       currentVersion: DEMO_ABOUT.version,
@@ -1768,6 +1922,12 @@ class MockTransport implements PoolbTransport {
       enabled: this.settings.general.launchAtLogin || this.launchAtLoginState.enabled,
     });
   }
+
+  async openExternalUrl(url: string): Promise<void> {
+    if (typeof window !== "undefined") {
+      window.open(url, "_blank", "noopener,noreferrer");
+    }
+  }
 }
 
 /**
@@ -1790,11 +1950,11 @@ class TauriTransport implements PoolbTransport {
       const { invoke } = await import("@tauri-apps/api/core");
       return await invoke<T>(cmd, args);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err ?? "");
+      const msg = extractErrorMessage(err);
       if (/command\s+\S+\s+not\s+found|unknown\s+command|not\s+implemented/i.test(msg)) {
         return fallbackFn();
       }
-      throw err;
+      throw new Error(msg);
     }
   }
 
@@ -1852,6 +2012,8 @@ class TauriTransport implements PoolbTransport {
     this.invokeOrFallback("test_account_connection", { request }, () => this.fallback.testAccountConnection(request));
   startOAuth = (request: OAuthStartRequest) =>
     this.invokeOrFallback("start_oauth", { request }, () => this.fallback.startOAuth(request));
+  detectProviderConfig = (email: string) =>
+    this.invokeOrFallback("detect_provider_config", { email }, () => this.fallback.detectProviderConfig(email));
   syncAccount = (accountId?: string) =>
     this.invokeOrFallback("sync_account", { accountId: accountId ?? null }, () => this.fallback.syncAccount(accountId));
   saveWorkspace = (workspace: Workspace) =>
@@ -1959,6 +2121,10 @@ class TauriTransport implements PoolbTransport {
       unlisten?.();
     }
   };
+  cancelAiChat = () =>
+    this.invokeOrFallback("ai_chat_cancel", undefined, () => this.fallback.cancelAiChat());
+  cancelAiInline = () =>
+    this.invokeOrFallback("ai_inline_cancel", undefined, () => this.fallback.cancelAiInline());
   deleteAiSession = (sessionId: string) =>
     this.invokeOrFallback("delete_ai_session", { sessionId }, () => this.fallback.deleteAiSession(sessionId));
   resolveAiApproval = (request: AiApprovalDecisionRequest) =>
@@ -2126,6 +2292,11 @@ class TauriTransport implements PoolbTransport {
   systemGetLaunchAtLogin = async (): Promise<LaunchAtLoginStatus> => {
     const { invoke } = await import("@tauri-apps/api/core");
     return await invoke<LaunchAtLoginStatus>("system_get_launch_at_login", {});
+  };
+
+  openExternalUrl = async (url: string): Promise<void> => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke<void>("open_external_url", { url });
   };
 }
 

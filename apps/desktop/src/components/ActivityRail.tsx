@@ -194,24 +194,24 @@ export const ActivityRail: React.FC = () => {
               )}
             >
               <span className="rail-pill" />
-              <div className="relative">
+              <div className="relative inline-flex items-center justify-center">
                 <div
-                  className="flex h-[36px] w-[36px] items-center justify-center rounded-[9px] text-[13px] font-bold text-[#0A0A0A] shadow-sm transition-transform duration-150 hover:scale-[1.04]"
+                  className="flex h-[38px] w-[38px] items-center justify-center rounded-[10px] text-[12.5px] font-bold tracking-[-0.02em] text-[#0A0A0A] shadow-sm transition-transform duration-150 hover:scale-[1.04]"
                   style={{
                     background: `linear-gradient(180deg, ${color} 0%, ${color}dd 100%)`,
                   }}
                 >
                   {getInitials(acc.displayName || acc.email)}
                 </div>
-                {/* Provider mini-badge with cutout ring */}
-                <div
-                  className="absolute -bottom-1 -right-1 rounded-[5px] p-[1.5px]"
+                {/* Provider mini-badge with tight cutout ring (inline-flex prevents tall line-box cap) */}
+                <span
+                  className="absolute -bottom-[3px] -right-[3px] inline-flex items-center justify-center rounded-[5px] p-[1.5px] leading-none"
                   style={{ backgroundColor: "var(--surface-frame)" }}
                 >
                   <ProviderBadge provider={acc.provider} size={14} />
-                </div>
+                </span>
                 {settings.appearance.showRailUnreadBadges && acc.unreadCount > 0 && (
-                  <span className="absolute -right-1.5 -top-1.5 flex h-[16px] min-w-[16px] items-center justify-center rounded-full bg-[var(--palette-red)] px-1 text-[10px] font-bold text-white tabular-nums">
+                  <span className="absolute -right-1.5 -top-1.5 inline-flex h-[16px] min-w-[16px] items-center justify-center rounded-full bg-[var(--palette-red)] px-1 text-[10px] font-bold leading-none text-white tabular-nums">
                     {acc.unreadCount}
                   </span>
                 )}
@@ -223,7 +223,7 @@ export const ActivityRail: React.FC = () => {
         {settings.appearance.showRailAddAccount && (
           <button
             type="button"
-            onClick={openAddAccount}
+            onClick={() => openAddAccount()}
             title="Add Account"
             className="press-scale mt-0.5 inline-flex h-[36px] w-[36px] items-center justify-center rounded-[9px] bg-[var(--fill-hover)] text-[var(--text-secondary)] hover:bg-[var(--fill-selected)] hover:text-[var(--text-primary)] transition-colors"
           >

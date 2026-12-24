@@ -1,5 +1,6 @@
 import React, { useState } from "react";
 import {
+  AlertTriangle,
   Archive,
   Bell,
   ChevronRight,
@@ -215,15 +216,18 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
                     )}
                   >
                     <span className="flex items-center gap-2 min-w-0">
-                      <span className="relative shrink-0">
+                      <span className="relative inline-flex shrink-0 items-center justify-center">
                         <span
-                          className="inline-flex h-[18px] w-[18px] items-center justify-center rounded-[5px] text-[9px] font-bold text-[#0A0A0A]"
+                          className="inline-flex h-[20px] w-[20px] items-center justify-center rounded-[5.5px] text-[9px] font-bold leading-none text-[#0A0A0A]"
                           style={{ backgroundColor: color }}
                         >
                           {getInitials(acc.displayName || acc.email)}
                         </span>
-                        <span className="absolute -bottom-0.5 -right-0.5">
-                          <ProviderBadge provider={acc.provider} size={9} />
+                        <span
+                          className="absolute -bottom-[2px] -right-[2px] inline-flex items-center justify-center rounded-[3px] p-[1px] leading-none"
+                          style={{ backgroundColor: "var(--surface-sidebar)" }}
+                        >
+                          <ProviderBadge provider={acc.provider} size={10} />
                         </span>
                       </span>
                       <span className="truncate">{acc.email}</span>
@@ -239,7 +243,7 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
 
               <button
                 type="button"
-                onClick={openAddAccount}
+                onClick={() => openAddAccount()}
                 className="flex h-[30px] w-full items-center gap-2 rounded-[9px] px-2.5 text-[12.5px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors"
               >
                 <Plus size={14} strokeWidth={1.8} />
@@ -475,6 +479,47 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
           </div>
         )}
       </div>
+
+      {/* Inline Account Sign-Out / Re-Auth Banner (1-click Retry opens AccountSheet pre-filled) */}
+      {(() => {
+        const brokenAccount = accounts.find(
+          (a) => a.syncState.status === "auth_error" || a.syncState.status === "error"
+        );
+        if (!brokenAccount) return null;
+        const providerLabel =
+          brokenAccount.provider === "outlook"
+            ? "Microsoft"
+            : brokenAccount.provider === "gmail"
+              ? "Google"
+              : brokenAccount.provider === "i_cloud"
+                ? "iCloud"
+                : brokenAccount.accountName || brokenAccount.email;
+        const detail =
+          brokenAccount.syncState.lastError ||
+          `${providerLabel} signed this account out — sign in again to resume sync.`;
+        return (
+          <div className="mx-2 mb-1.5 flex items-center gap-2 rounded-[9px] border border-[var(--palette-orange)]/25 bg-[var(--palette-orange)]/10 px-2.5 py-2 text-[11.5px]">
+            <AlertTriangle size={14} className="shrink-0 text-[var(--palette-orange)]" />
+            <span className="min-w-0 flex-1 line-clamp-2 text-[var(--text-secondary)]" title={detail}>
+              {detail}
+            </span>
+            <button
+              type="button"
+              onClick={() =>
+                openAddAccount({
+                  provider: brokenAccount.provider,
+                  email: brokenAccount.email,
+                  displayName: brokenAccount.displayName,
+                  reauth: true,
+                })
+              }
+              className="shrink-0 font-semibold text-[var(--accent)] hover:underline"
+            >
+              Retry
+            </button>
+          </div>
+        );
+      })()}
 
       {/* Bottom Sync Status Bar */}
       <button

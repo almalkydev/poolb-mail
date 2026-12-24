@@ -578,11 +578,11 @@ impl AiToolbox {
         ctx: &ToolExecutionContext,
         cancel: &CancellationToken,
     ) -> PoolbResult<(String, Option<AiApprovalRequest>)> {
-        let body = args
+        let raw_body = args
             .get("body")
             .and_then(Value::as_str)
-            .ok_or_else(|| PoolbError::InvalidInput("draft_email requires `body`".to_string()))?
-            .to_string();
+            .ok_or_else(|| PoolbError::InvalidInput("draft_email requires `body`".to_string()))?;
+        let body = normalize_ai_email_body(raw_body);
         let to = parse_address_list(args.get("to"));
         let cc = parse_address_list(args.get("cc"));
         let subject = args
@@ -642,7 +642,7 @@ impl AiToolbox {
                 cc,
                 bcc: Vec::new(),
                 subject,
-                html_body: body.replace('\n', "<br>"),
+                html_body: plain_body_to_html(&body),
                 plain_body: body,
                 quote_html: None,
                 quote_text: None,
@@ -683,11 +683,11 @@ impl AiToolbox {
         ctx: &ToolExecutionContext,
         cancel: &CancellationToken,
     ) -> PoolbResult<(String, Option<AiApprovalRequest>)> {
-        let body = args
+        let raw_body = args
             .get("body")
             .and_then(Value::as_str)
-            .ok_or_else(|| PoolbError::InvalidInput("send_email requires `body`".to_string()))?
-            .to_string();
+            .ok_or_else(|| PoolbError::InvalidInput("send_email requires `body`".to_string()))?;
+        let body = normalize_ai_email_body(raw_body);
         let to = parse_address_list(args.get("to"));
         if to.is_empty() {
             return Err(PoolbError::InvalidInput(
@@ -786,7 +786,7 @@ impl AiToolbox {
             cc,
             bcc,
             subject,
-            html_body: body.replace('\n', "<br>"),
+            html_body: plain_body_to_html(&body),
             plain_body: body,
             in_reply_to: None,
             references: Vec::new(),
@@ -2152,4 +2152,74 @@ pub(crate) fn format_iso_ms(ms: TimestampMs) -> String {
     DateTime::from_timestamp_millis(ms)
         .map(|dt| dt.to_rfc3339())
         .unwrap_or_else(|| ms.to_string())
+}
+
+/// Normalizes an AI-generated email body so double-escaped newline sequences
+/// (e.g. literal `\n` or `\r\n` emitted inside JSON tool arguments) become real line breaks.
+pub(crate) fn normalize_ai_email_body(raw: &str) -> String {
+    let unified = raw
+        .replace("\r\n", "\n")
+        .replace('\r', "\n")
+        .replace("\\r\\n", "\n")
+        .replace("\\n", "\n")
+        .replace("\\t", "    ");
+    unified.trim().to_string()
+}
+
+/// Converts a plain-text email body into clean HTML paragraphs for multipart MIME / draft storage.
+pub(crate) fn plain_body_to_html(plain: &str) -> String {
+    if plain.trim().is_empty() {
+        return String::new();
+    }
+    let escaped = plain
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;");
+
+    let mut paragraphs = Vec::new();
+    let mut current: Vec<&str> = Vec::new();
+
+    for line in escaped.split('\n') {
+        if line.trim().is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(format!("<p>{}</p>", current.join("<br/>")));
+                current.clear();
+            }
+        } else {
+            current.push(line);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(format!("<p>{}</p>", current.join("<br/>")));
+    }
+
+    paragraphs.join("\n")
+}
+
+#[cfg(test)]
+mod body_formatting_tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_double_escaped_newlines_and_builds_html() {
+        let raw = r"Hi Alex,\n\nI'm writing this test email.\nSecond line.\n\nBest regards,\nAhmed";
+        let plain = normalize_ai_email_body(raw);
+        assert!(!plain.contains(r"\n"));
+        assert_eq!(
+            plain,
+            "Hi Alex,\n\nI'm writing this test email.\nSecond line.\n\nBest regards,\nAhmed"
+        );
+
+        let html = plain_body_to_html(&plain);
+        assert_eq!(
+            html,
+            "<p>Hi Alex,</p>\n<p>I'm writing this test email.<br/>Second line.</p>\n<p>Best regards,<br/>Ahmed</p>"
+        );
+    }
+
+    #[test]
+    fn escapes_html_special_chars_in_plain_body_to_html() {
+        let html = plain_body_to_html("Check A & B <script>");
+        assert_eq!(html, "<p>Check A &amp; B &lt;script&gt;</p>");
+    }
 }

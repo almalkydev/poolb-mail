@@ -1051,7 +1051,7 @@ export const CalendarPage: React.FC = () => {
           <div className="p-2.5 border-t border-[var(--border-separator)]">
             <button
               type="button"
-              onClick={openAddAccount}
+              onClick={() => openAddAccount()}
               className="w-full h-8 px-2.5 rounded-[9px] flex items-center gap-2 text-[12.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:bg-[var(--fill-hover)] transition-colors"
             >
               <Plus className="w-3.5 h-3.5" />

@@ -869,6 +869,24 @@ body,
   opacity: 0.35;
 }
 
+/* InboxReveal Radial Iris Exit (750ms Onboarding -> Live Inbox) */
+@keyframes poolb-iris-exit {
+  0% {
+    clip-path: circle(140% at 50% 50%);
+    opacity: 1;
+    transform: scale(1);
+  }
+  100% {
+    clip-path: circle(0% at 50% 50%);
+    opacity: 0;
+    transform: scale(1.02);
+  }
+}
+
+.animate-iris-exit {
+  animation: poolb-iris-exit 650ms cubic-bezier(0.3, 0, 0.2, 1) forwards;
+}
+
 /* Editorial Serif Utility */
 .font-editorial {
   font-family: var(--font-serif);

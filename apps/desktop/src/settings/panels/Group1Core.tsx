@@ -2314,8 +2314,8 @@ export const SecurityPanel: React.FC = () => {
         <SettingsRow
           iconTint="teal"
           icon={<Shield size={14} color="#FFF" />}
-          title="Always load remote images"
-          description="Off by default to prevent senders from detecting when you open an email."
+          title="Load remote images in emails"
+          description="On by default via SSRF-safe proxy while tracking pixels stay blocked. Turn off to block remote images."
           right={
             <SettingsToggle
               checked={sec.alwaysLoadRemoteImages}

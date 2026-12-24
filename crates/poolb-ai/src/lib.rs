@@ -320,6 +320,23 @@ impl AiEngine {
         delta_tx: Option<&mpsc::UnboundedSender<LlmStreamDelta>>,
         cancel: &CancellationToken,
     ) -> PoolbResult<String> {
+        if req.reply_mode == poolb_core::ReplyMode::New
+            || req.message_id.trim().is_empty()
+            || req.message_id == "new"
+        {
+            return self
+                .inline
+                .compose_freeform(
+                    &req.instruction,
+                    req.existing_draft.as_deref(),
+                    None,
+                    None,
+                    req.has_signature,
+                    delta_tx,
+                    cancel,
+                )
+                .await;
+        }
         self.suggest.expand_reply(req, delta_tx, cancel).await
     }
 

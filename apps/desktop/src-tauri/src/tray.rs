@@ -56,8 +56,8 @@ pub fn build(app: &AppHandle) -> tauri::Result<()> {
                 let _ = windows::show_tray_popup(tray.app_handle());
             }
         });
-    if let Some(icon) = app.default_window_icon() {
-        builder = builder.icon(icon.clone());
+    if let Some(icon) = windows::app_window_icon().or_else(|| app.default_window_icon().cloned()) {
+        builder = builder.icon(icon);
     }
     builder.build(app)?;
     Ok(())

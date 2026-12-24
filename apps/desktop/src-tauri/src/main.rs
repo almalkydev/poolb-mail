@@ -112,6 +112,7 @@ fn run_app(start_in_background: bool) {
             commands::get_settings,
             commands::save_settings,
             commands::list_provider_presets,
+            commands::detect_provider_config,
             commands::add_account,
             commands::update_account,
             commands::remove_account,
@@ -160,6 +161,8 @@ fn run_app(start_in_background: bool) {
             commands::test_ai_provider,
             commands::list_ai_sessions,
             commands::ai_chat_send,
+            commands::ai_chat_cancel,
+            commands::ai_inline_cancel,
             commands::delete_ai_session,
             commands::resolve_ai_approval,
             commands::ai_suggest_replies,
@@ -218,9 +221,12 @@ fn run_app(start_in_background: bool) {
             commands::updater_get_status,
             commands::system_set_launch_at_login,
             commands::system_get_launch_at_login,
+            commands::open_external_url,
         ])
         .setup(move |app| {
             let handle = app.handle().clone();
+            // Explicitly stamp the crisp Poolb P/B Monogram onto the native HWND (bypasses stale Windows taskbar icon cache).
+            windows::apply_app_icon(&handle);
             if start_in_background {
                 windows::hide_main(&handle);
             }
@@ -240,6 +246,15 @@ fn run_app(start_in_background: bool) {
                 }
                 if let Ok(settings) = boot_state.db.load_settings().await {
                     windows::apply_appearance(&boot_handle, &settings);
+                }
+                // Auto-sync all accounts immediately on startup, then every 90s in the background.
+                sync::sync_accounts(Arc::clone(&boot_state), None).await;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(90));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                ticker.tick().await; // consume initial tick
+                loop {
+                    ticker.tick().await;
+                    sync::sync_accounts(Arc::clone(&boot_state), None).await;
                 }
             });
 

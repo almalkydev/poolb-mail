@@ -37,13 +37,22 @@ fn about_info() -> AboutInfo {
 
 #[tauri::command]
 pub async fn app_bootstrap(state: S<'_>) -> CmdResult<AppBootstrapResponse> {
+    // Run all 6 initial SQLite read queries concurrently across the 4-reader WAL pool.
+    let (settings, accounts, workspaces, labels, folders, search_folders) = tokio::try_join!(
+        state.db.load_settings(),
+        state.db.list_accounts(),
+        state.db.list_workspaces(),
+        state.db.list_labels(),
+        state.db.list_folders(None),
+        state.db.list_search_folders(),
+    )?;
     Ok(AppBootstrapResponse {
-        settings: state.db.load_settings().await?,
-        accounts: state.db.list_accounts().await?,
-        workspaces: state.db.list_workspaces().await?,
-        labels: state.db.list_labels().await?,
-        folders: state.db.list_folders(None).await?,
-        search_folders: state.db.list_search_folders().await?,
+        settings,
+        accounts,
+        workspaces,
+        labels,
+        folders,
+        search_folders,
         about: about_info(),
     })
 }
@@ -99,10 +108,24 @@ pub async fn list_provider_presets(state: S<'_>) -> CmdResult<Vec<ProviderPreset
 }
 
 #[tauri::command]
+pub async fn detect_provider_config(
+    state: S<'_>,
+    email: String,
+) -> CmdResult<poolb_mail::DetectedProviderConfig> {
+    Ok(state.mail.detect_provider(&email).await)
+}
+
+#[tauri::command]
 pub async fn add_account(state: S<'_>, request: AddAccountRequest) -> CmdResult<MailAccount> {
     let account = state.mail.add_account(&request).await?;
     state.bus.emit(AppEvent::FoldersChanged {
         account_id: account.id.clone(),
+    });
+    // Immediately kick off progressive mail sync on first login so the user never has to sync manually.
+    let sync_state = Arc::clone(&state);
+    let sync_account_id = account.id.clone();
+    tauri::async_runtime::spawn(async move {
+        crate::sync::sync_accounts(sync_state, Some(sync_account_id)).await;
     });
     Ok(account)
 }
@@ -213,15 +236,25 @@ pub async fn start_oauth(
     tauri::async_runtime::spawn(async move {
         match server.complete_and_exchange().await {
             Ok(tokens) => {
-                let Some(email) = req.login_hint.clone().filter(|e| e.contains('@')) else {
-                    tracing::warn!("OAuth completed without a login hint; account not created");
+                let (jwt_email, jwt_name) = tokens
+                    .id_token
+                    .as_deref()
+                    .map(extract_identity_from_id_token)
+                    .unwrap_or((None, None));
+                let email = req
+                    .login_hint
+                    .clone()
+                    .filter(|e| e.contains('@'))
+                    .or(jwt_email);
+                let Some(email) = email else {
+                    tracing::warn!("OAuth completed without email claim or login hint; account not created");
                     return;
                 };
                 let add = AddAccountRequest {
                     provider: req.provider,
                     auth_mode: AuthMode::OAuth2Pkce,
                     email,
-                    display_name: None,
+                    display_name: jwt_name,
                     account_name: None,
                     username: None,
                     password: None,
@@ -240,9 +273,12 @@ pub async fn start_oauth(
                         {
                             tracing::warn!("storing OAuth tokens failed: {e}");
                         }
+                        let acc_id = account.id.clone();
                         app_state.bus.emit(AppEvent::FoldersChanged {
-                            account_id: account.id,
+                            account_id: acc_id.clone(),
                         });
+                        // Immediately kick off initial sync so inbox populates right after browser sign-in.
+                        sync::sync_accounts(Arc::clone(&app_state), Some(acc_id)).await;
                     }
                     Err(e) => tracing::warn!("account creation after OAuth failed: {e}"),
                 }
@@ -255,12 +291,46 @@ pub async fn start_oauth(
     Ok(OAuthStartResponse { auth_url, state_id })
 }
 
-/// Opens `url` in the default browser. Only valid `https://` URLs are ever launched.
+/// Extracts `(email, name)` from an OIDC `id_token` JWT payload (received directly over TLS from
+/// the provider's token endpoint). Best-effort only; never trusted for authorization decisions.
+fn extract_identity_from_id_token(id_token: &str) -> (Option<String>, Option<String>) {
+    use base64::Engine as _;
+    let Some(payload_b64) = id_token.split('.').nth(1) else {
+        return (None, None);
+    };
+    let Ok(bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload_b64) else {
+        return (None, None);
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return (None, None);
+    };
+    let email = ["email", "preferred_username", "upn"]
+        .iter()
+        .find_map(|k| v.get(*k).and_then(|s| s.as_str()))
+        .map(str::trim)
+        .filter(|s| s.contains('@'))
+        .map(str::to_string);
+    let name = v
+        .get("name")
+        .and_then(|s| s.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    (email, name)
+}
+
+/// Opens `url` in the default system browser. Strictly allowlists `https://`, `http://`, and `mailto:`.
 fn open_in_browser(url: &str) {
-    let Ok(parsed) = url::Url::parse(url) else {
+    let Ok(parsed) = url::Url::parse(url.trim()) else {
         return;
     };
-    if parsed.scheme() != "https" || parsed.host().is_none() {
+    let scheme = parsed.scheme();
+    let allowed = match scheme {
+        "https" | "http" => parsed.host().is_some(),
+        "mailto" => true,
+        _ => false,
+    };
+    if !allowed {
         return;
     }
     #[cfg(windows)]
@@ -269,6 +339,38 @@ fn open_in_browser(url: &str) {
             .args(["url.dll,FileProtocolHandler", parsed.as_str()])
             .spawn();
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .arg(parsed.as_str())
+            .spawn();
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let _ = std::process::Command::new("xdg-open")
+            .arg(parsed.as_str())
+            .spawn();
+    }
+}
+
+#[tauri::command]
+pub async fn open_external_url(url: String) -> CmdResult<()> {
+    let parsed = url::Url::parse(url.trim())
+        .map_err(|_| PoolbError::InvalidInput("Invalid URL".into()))?;
+    let allowed = match parsed.scheme() {
+        "https" | "http" => parsed.host().is_some(),
+        "mailto" => true,
+        _ => false,
+    };
+    if !allowed {
+        return Err(PoolbError::InvalidInput(format!(
+            "Refusing to open unsupported URL scheme: {}",
+            parsed.scheme()
+        ))
+        .into());
+    }
+    open_in_browser(parsed.as_str());
+    Ok(())
 }
 
 #[tauri::command]
@@ -994,7 +1096,38 @@ pub async fn list_ai_sessions(state: S<'_>) -> CmdResult<Vec<AiChatSession>> {
 
 #[tauri::command]
 pub async fn ai_chat_send(state: S<'_>, request: AiChatSendRequest) -> CmdResult<AiChatSession> {
-    Ok(state.ai.send_chat(request, CancellationToken::new()).await?)
+    let cancel = CancellationToken::new();
+    if let Ok(mut guard) = state.active_ai_chat_cancel.lock() {
+        if let Some(prev) = guard.take() {
+            prev.cancel();
+        }
+        *guard = Some(cancel.clone());
+    }
+    let res = state.ai.send_chat(request, cancel).await;
+    if let Ok(mut guard) = state.active_ai_chat_cancel.lock() {
+        *guard = None;
+    }
+    Ok(res?)
+}
+
+#[tauri::command]
+pub async fn ai_chat_cancel(state: S<'_>) -> CmdResult<()> {
+    if let Ok(mut guard) = state.active_ai_chat_cancel.lock()
+        && let Some(tok) = guard.take()
+    {
+        tok.cancel();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ai_inline_cancel(state: S<'_>) -> CmdResult<()> {
+    if let Ok(mut guard) = state.active_ai_inline_cancel.lock()
+        && let Some(tok) = guard.take()
+    {
+        tok.cancel();
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1035,18 +1168,34 @@ pub async fn ai_suggest_replies(
 
 #[tauri::command]
 pub async fn ai_expand_reply(state: S<'_>, request: AiExpandReplyRequest) -> CmdResult<String> {
-    Ok(state
-        .ai
-        .expand_reply(&request, None, &CancellationToken::new())
-        .await?)
+    let cancel = CancellationToken::new();
+    if let Ok(mut guard) = state.active_ai_inline_cancel.lock() {
+        if let Some(prev) = guard.take() {
+            prev.cancel();
+        }
+        *guard = Some(cancel.clone());
+    }
+    let res = state.ai.expand_reply(&request, None, &cancel).await;
+    if let Ok(mut guard) = state.active_ai_inline_cancel.lock() {
+        *guard = None;
+    }
+    Ok(res?)
 }
 
 #[tauri::command]
 pub async fn ai_rewrite_text(state: S<'_>, request: AiRewriteRequest) -> CmdResult<String> {
-    Ok(state
-        .ai
-        .rewrite_text(&request, None, &CancellationToken::new())
-        .await?)
+    let cancel = CancellationToken::new();
+    if let Ok(mut guard) = state.active_ai_inline_cancel.lock() {
+        if let Some(prev) = guard.take() {
+            prev.cancel();
+        }
+        *guard = Some(cancel.clone());
+    }
+    let res = state.ai.rewrite_text(&request, None, &cancel).await;
+    if let Ok(mut guard) = state.active_ai_inline_cancel.lock() {
+        *guard = None;
+    }
+    Ok(res?)
 }
 
 #[tauri::command]

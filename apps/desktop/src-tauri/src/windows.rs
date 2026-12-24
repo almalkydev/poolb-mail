@@ -10,6 +10,22 @@ pub const SETTINGS: &str = "settings";
 pub const NOTCH: &str = "notch-hud";
 pub const TRAY_POPUP: &str = "tray-popup";
 
+const APP_ICON_PNG: &[u8] = include_bytes!("../icons/icon.png");
+
+/// Loads the embedded high-res Poolb P/B Monogram PNG for runtime window/tray icons.
+pub fn app_window_icon() -> Option<tauri::image::Image<'static>> {
+    tauri::image::Image::from_bytes(APP_ICON_PNG)
+        .ok()
+        .map(|img| img.to_owned())
+}
+
+/// Applies the Poolb P/B Monogram directly to the main native window HWND (`WM_SETICON`).
+pub fn apply_app_icon(app: &AppHandle) {
+    if let (Some(w), Some(icon)) = (app.get_webview_window(MAIN), app_window_icon()) {
+        let _ = w.set_icon(icon);
+    }
+}
+
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
@@ -63,13 +79,16 @@ pub fn open_settings(app: &AppHandle) -> Result<(), String> {
         w.set_focus().map_err(err)?;
         return Ok(());
     }
-    WebviewWindowBuilder::new(app, SETTINGS, app_url("settings"))
+    let w = WebviewWindowBuilder::new(app, SETTINGS, app_url("settings"))
         .title("Poolb Mail Settings")
         .inner_size(1040.0, 740.0)
         .min_inner_size(720.0, 520.0)
         .center()
         .build()
         .map_err(err)?;
+    if let Some(icon) = app_window_icon() {
+        let _ = w.set_icon(icon);
+    }
     Ok(())
 }
 

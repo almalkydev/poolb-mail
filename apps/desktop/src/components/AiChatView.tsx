@@ -11,16 +11,77 @@ import {
   Newspaper,
   Paperclip,
   Reply,
+  Square,
   SquarePen,
   Sun,
   Wrench,
   X,
 } from "lucide-react";
-import type { AiApprovalRequest, AiChatScope } from "../lib/bindings";
+import type { AiApprovalRequest, AiChatScope, AiToolCall } from "../lib/bindings";
 import { useAppStore } from "../stores/useAppStore";
 import { cn } from "../lib/cn";
-import { formatRelativeTime, getGreeting } from "../lib/format";
+import { formatRelativeTime } from "../lib/format";
 import { SparkleIcon } from "./BrandMark";
+
+function normalizeBodyPreview(raw: string): string {
+  return raw
+    .replace(/\\r\\n/g, "\n")
+    .replace(/\\n/g, "\n")
+    .replace(/\\t/g, "  ")
+    .trim();
+}
+
+function formatToolCallLabel(tc: AiToolCall): string {
+  if (tc.summary && tc.summary.trim() && !/^[a-z0-9_]+$/.test(tc.summary.trim())) {
+    return tc.summary.trim();
+  }
+  const running = tc.status === "running";
+  const failed = tc.status === "failed";
+  const cancelled = tc.status === "cancelled";
+
+  switch (tc.name) {
+    case "send_email":
+      if (running) return "Sending mail…";
+      if (cancelled) return "Send cancelled";
+      if (failed) return "Could not send mail";
+      return "Mail sent";
+    case "draft_email":
+      if (running) return "Drafting email…";
+      if (cancelled) return "Draft cancelled";
+      return "Draft ready";
+    case "search_emails":
+      return running ? "Searching mail…" : "Searched mail";
+    case "list_emails":
+      return running ? "Checking inbox…" : "Checked inbox";
+    case "read_email":
+    case "read_thread":
+      return running ? "Reading email…" : "Read email";
+    case "list_accounts":
+      return running ? "Checking accounts…" : "Checked accounts";
+    case "list_folders":
+      return running ? "Checking folders…" : "Checked folders";
+    case "list_labels":
+      return running ? "Checking labels…" : "Checked labels";
+    case "propose_action":
+      if (running) return "Preparing action…";
+      if (cancelled) return "Action cancelled";
+      return "Action completed";
+    case "ask_question":
+      return running ? "Waiting for your answer…" : "Answered question";
+    case "list_events":
+      return running ? "Checking calendar…" : "Checked calendar";
+    case "create_event":
+      return running ? "Creating event…" : "Event created";
+    case "change_event":
+      return running ? "Updating event…" : "Event updated";
+    case "delete_event":
+      return running ? "Removing event…" : "Event removed";
+    case "respond_to_invite":
+      return running ? "Updating RSVP…" : "RSVP updated";
+    default:
+      return tc.name.replace(/_/g, " ").replace(/^\w/, (c) => c.toUpperCase());
+  }
+}
 
 function renderInlineMarkdown(text: string): React.ReactNode[] {
   const parts = text.split(/(\*\*[^*\n]+\*\*|`[^`\n]+`|\*[^*\n]+\*)/g);
@@ -192,9 +253,14 @@ export const AiChatView: React.FC<AiChatViewProps> = ({ compact = false }) => {
   const activeAiSessionId = useAppStore((s) => s.activeAiSessionId);
   const aiStreaming = useAppStore((s) => s.aiStreaming);
   const aiStreamingText = useAppStore((s) => s.aiStreamingText);
+  const aiPendingUserPrompt = useAppStore((s) => s.aiPendingUserPrompt);
+  const aiLiveToolCalls = useAppStore((s) => s.aiLiveToolCalls);
+  const aiPendingApprovals = useAppStore((s) => s.aiPendingApprovals);
+  const aiLastError = useAppStore((s) => s.aiLastError);
   const threads = useAppStore((s) => s.threads);
 
   const sendAiPrompt = useAppStore((s) => s.sendAiPrompt);
+  const cancelAiPrompt = useAppStore((s) => s.cancelAiPrompt);
   const newAiSession = useAppStore((s) => s.newAiSession);
   const selectAiSession = useAppStore((s) => s.selectAiSession);
   const resolveAiApproval = useAppStore((s) => s.resolveAiApproval);
@@ -223,7 +289,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({ compact = false }) => {
   );
 
   const isUnconfigured = activeProvider?.status !== "ready";
-  const firstName = accounts[0]?.displayName?.split(" ")[0] ?? "Jordan";
+  const firstName = accounts[0]?.displayName?.split(" ")[0] ?? "Ahmed";
   const slashMatches = input.startsWith("/")
     ? SLASH_COMMANDS.filter((c) => c.cmd.startsWith(input.split(" ")[0].toLowerCase()))
     : [];
@@ -296,7 +362,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({ compact = false }) => {
               <span className="font-medium">{appr.kind.subject}</span>
             </div>
             <p className="whitespace-pre-line border-t border-[var(--border-separator)] pt-1.5 text-[var(--text-primary)]/90">
-              {appr.kind.body}
+              {normalizeBodyPreview(appr.kind.body)}
             </p>
           </div>
         )}
@@ -519,15 +585,28 @@ export const AiChatView: React.FC<AiChatViewProps> = ({ compact = false }) => {
             <Mic size={13.5} />
           </button>
 
-          <button
-            type="button"
-            disabled={!input.trim() && !aiStreaming}
-            onClick={() => void handleSend()}
-            title="Send (Enter)"
-            className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-full bg-[var(--fill-pill-hover)] text-[var(--text-primary)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-40 transition-colors"
-          >
-            <ArrowUp size={14} strokeWidth={2.2} />
-          </button>
+          {aiStreaming ? (
+            <button
+              type="button"
+              data-testid="ai-cancel-button"
+              onClick={() => void cancelAiPrompt()}
+              aria-label="Cancel prompt"
+              title="Stop generating"
+              className="press-scale inline-flex h-[30px] w-[30px] items-center justify-center rounded-[8px] bg-[#FF453A] text-white hover:bg-[#E0352B] transition-colors shadow-sm"
+            >
+              <Square size={11} className="fill-white" />
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!input.trim()}
+              onClick={() => void handleSend()}
+              title="Send (Enter)"
+              className="inline-flex h-[30px] w-[30px] items-center justify-center rounded-full bg-[var(--fill-pill-hover)] text-[var(--text-primary)] hover:bg-[var(--accent)] hover:text-white disabled:opacity-40 transition-colors"
+            >
+              <ArrowUp size={14} strokeWidth={2.2} />
+            </button>
+          )}
         </div>
       </div>
     </div>
@@ -608,7 +687,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({ compact = false }) => {
       </div>
 
       {/* Empty State vs Active Conversation */}
-      {!activeSession && !aiStreaming ? (
+      {!activeSession && !aiStreaming && !aiLastError ? (
         <div className="flex flex-1 flex-col items-center justify-center px-6 pb-10">
           <div className="w-full max-w-[540px]">
             {settings.askAi.showGreeting && (
@@ -620,9 +699,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({ compact = false }) => {
                   )}
                 >
                   <SparkleIcon size={compact ? 18 : 22} className="shrink-0" />
-                  <span>
-                    {getGreeting()}, {firstName}
-                  </span>
+                  <span>Hello, {firstName}</span>
                 </h2>
 
                 {isUnconfigured && (
@@ -695,7 +772,7 @@ export const AiChatView: React.FC<AiChatViewProps> = ({ compact = false }) => {
                             className="inline-flex items-center gap-1.5 rounded-full bg-[var(--fill-pill)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]"
                           >
                             <Wrench size={11} className="text-[var(--palette-teal)]" />
-                            <span>{tc.summary ?? tc.name}</span>
+                            <span>{formatToolCallLabel(tc)}</span>
                           </span>
                         ))}
                       </div>
@@ -752,11 +829,65 @@ export const AiChatView: React.FC<AiChatViewProps> = ({ compact = false }) => {
                 );
               })}
 
+              {aiLastError && !aiStreaming && (
+                <div
+                  role="alert"
+                  className="rounded-[14px] border border-[var(--palette-red)]/30 bg-[var(--palette-red)]/10 p-3.5 text-[12.5px]"
+                >
+                  <div className="flex items-start gap-2.5">
+                    <AlertCircle size={16} className="mt-0.5 shrink-0 text-[var(--palette-red)]" />
+                    <div className="min-w-0 flex-1 space-y-2">
+                      <p className="leading-relaxed text-[var(--text-primary)]">{aiLastError}</p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() => openSettings("ai_providers")}
+                          className="rounded-full bg-[var(--fill-pill)] px-3 py-1 text-[11.5px] font-semibold text-[var(--text-primary)] hover:bg-[var(--fill-pill-hover)]"
+                        >
+                          Open AI Providers
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               {aiStreaming && (
-                <div className="space-y-2">
+                <div className="space-y-3">
+                  {/* Show the user's just-sent prompt immediately */}
+                  {aiPendingUserPrompt && (
+                    <div className="flex justify-end">
+                      <div className="max-w-[82%] rounded-[16px] bg-[var(--fill-selected)] px-4 py-2.5 text-[13.5px] text-[var(--text-primary)]">
+                        {aiPendingUserPrompt}
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Live tool execution steps */}
+                  {aiLiveToolCalls.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {aiLiveToolCalls.map((tc) => (
+                        <span
+                          key={tc.id}
+                          className="inline-flex items-center gap-1.5 rounded-full bg-[var(--fill-pill)] px-2.5 py-1 text-[11px] text-[var(--text-secondary)]"
+                        >
+                          <Wrench size={11} className="text-[var(--palette-teal)]" />
+                          <span>{formatToolCallLabel(tc)}</span>
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Live Human-in-the-Loop Approval Cards (e.g. Send Email confirmation!) */}
+                  {aiPendingApprovals.map((appr) => renderApprovalCard(appr))}
+
                   <div className="inline-flex items-center gap-1.5 text-[11.5px] text-[var(--palette-purple)]">
                     <SparkleIcon size={12} className="ai-ring-spin" />
-                    <span>Thinking…</span>
+                    <span>
+                      {aiPendingApprovals.length > 0
+                        ? "Waiting for your confirmation…"
+                        : "Thinking…"}
+                    </span>
                   </div>
                   {aiStreamingText && (
                     <div className="text-[13.5px] leading-relaxed text-[var(--text-primary)]">

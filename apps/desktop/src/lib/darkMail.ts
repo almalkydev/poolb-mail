@@ -161,8 +161,37 @@ export function buildSandboxedEmailDocument(opts: BuildEmailDocOptions): string 
   const { darkMode, readerBg, emailScale, allowRemoteImages } = opts;
   let body = opts.html;
 
+  const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
+
+  // WebView2 reaches custom protocols cleanly via http://<scheme>.localhost/... inside srcdoc iframes.
+  if (isTauri) {
+    body = body.replace(
+      /\bsrc="poolb-cid:\/\/([^"]+)"/gi,
+      'src="http://poolb-cid.localhost/$1"'
+    );
+    body = body.replace(
+      /\bsrc="poolb-proxy:\/\/([^"]+)"/gi,
+      'src="http://poolb-proxy.localhost/$1"'
+    );
+  }
+
   if (allowRemoteImages) {
-    body = body.replace(/data-poolb-remote-src="([^"]+)"/gi, 'src="$1"');
+    body = body.replace(
+      /data-poolb-remote-src="([^"]+)"/gi,
+      (_match, rawUrl: string) => {
+        const cleanUrl = rawUrl.replace(/&amp;/g, "&");
+        if (isTauri) {
+          return `src="http://poolb-proxy.localhost/fetch?url=${encodeURIComponent(cleanUrl)}"`;
+        }
+        return `src="${rawUrl}"`;
+      }
+    );
+  } else {
+    // When user disabled remote images in Settings -> Security, also suppress any pre-proxied remote img src.
+    body = body.replace(
+      /\bsrc="(?:poolb-proxy:\/\/|http:\/\/poolb-proxy\.localhost\/)([^"]+)"/gi,
+      'data-poolb-blocked-proxy="$1"'
+    );
   }
 
   if (darkMode) {

@@ -134,7 +134,9 @@ jobs:
           }
 
           $cli = Get-Item "target/release/poolb.exe"
-          $stagedSetup = Copy-Item -Path $setup.FullName -Destination (Join-Path $outDir $setup.Name) -PassThru
+          # Use a hyphenated filename without spaces so GitHub Release download URLs match latest.json verbatim.
+          $canonicalSetupName = "Poolb-Mail-$env:RELEASE_VERSION-x64-setup.exe"
+          $stagedSetup = Copy-Item -Path $setup.FullName -Destination (Join-Path $outDir $canonicalSetupName) -PassThru
           $stagedCli = Copy-Item -Path $cli.FullName -Destination (Join-Path $outDir "poolb.exe") -PassThru
 
           $setupHash = (Get-FileHash -Algorithm SHA256 -Path $stagedSetup.FullName).Hash.ToLowerInvariant()
@@ -152,22 +154,19 @@ jobs:
           # Optional Ed25519 manifest signature (canonical payload verified by updater.rs).
           $signature = ""
           if ($env:POOLB_UPDATE_SIGNING_KEY -and $env:POOLB_UPDATE_SIGNING_KEY.Trim().Length -gt 0) {
-            $signature = node -e @"
-              const crypto = require('crypto');
-              const pem = process.env.POOLB_UPDATE_SIGNING_KEY.replace(/\\n/g, '\n');
-              const payload = Buffer.from(
-                ['poolb-mail-update:v1', process.env.RELEASE_VERSION, process.argv[1], process.argv[2]].join('\n'),
-                'utf8'
-              );
-              const key = crypto.createPrivateKey(pem);
-              process.stdout.write(crypto.sign(null, payload, key).toString('base64'));
-          "@ $downloadUrl $setupHash
+            $signScript = "const crypto=require('crypto');const pem=process.env.POOLB_UPDATE_SIGNING_KEY.replace(/\\n/g,'\n');const payload=Buffer.from(['poolb-mail-update:v1',process.env.RELEASE_VERSION,process.argv[1],process.argv[2]].join('\n'),'utf8');const key=crypto.createPrivateKey(pem);process.stdout.write(crypto.sign(null,payload,key).toString('base64'));"
+            $signature = node -e $signScript $downloadUrl $setupHash
           }
 
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
+          $releaseNotesText = if (Test-Path "RELEASE_NOTES.md") {
+            (Get-Content -Raw "RELEASE_NOTES.md").Trim()
+          } else {
+            "Poolb Mail $env:RELEASE_TAG — see release page for full changelog and SHA-256 verification."
+          }
           $manifest = [ordered]@{
             version      = $env:RELEASE_VERSION
-            notes        = "Poolb Mail $env:RELEASE_TAG — see release page for full changelog and SHA-256 verification."
+            notes        = $releaseNotesText
             pub_date     = $pubDate
             release_name = "Poolb Mail $env:RELEASE_TAG"
             release_url  = $releaseUrl
@@ -197,8 +196,8 @@ jobs:
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: Poolb Mail ${{ steps.version.outputs.tag }}
+          body_path: RELEASE_NOTES.md
           prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
-          generate_release_notes: true
           files: |
             release-artifacts/*.exe
             release-artifacts/SHA256SUMS.txt

@@ -54,6 +54,9 @@ pub struct StoredOAuthTokens {
     pub client_id: String,
     #[serde(rename = "tu")]
     pub token_url: String,
+    /// Ephemeral OIDC ID token returned during initial code exchange (never persisted to CredMgr).
+    #[serde(skip)]
+    pub id_token: Option<String>,
 }
 
 impl std::fmt::Debug for StoredOAuthTokens {
@@ -411,6 +414,8 @@ struct TokenEndpointResponse {
     expires_in: Option<i64>,
     #[serde(default)]
     scope: Option<String>,
+    #[serde(default)]
+    id_token: Option<String>,
 }
 
 /// Exchanges an OAuth2 authorization code + PKCE `code_verifier` for tokens via SSRF-pinned HTTPS.
@@ -472,6 +477,7 @@ pub async fn exchange_authorization_code(
         scope: body.scope,
         client_id: config.client_id.clone(),
         token_url: config.endpoints.token_url.clone(),
+        id_token: body.id_token,
     })
 }
 
@@ -535,6 +541,7 @@ pub async fn refresh_oauth_tokens(
         scope: body.scope.or_else(|| existing.scope.clone()),
         client_id: existing.client_id.clone(),
         token_url: existing.token_url.clone(),
+        id_token: body.id_token,
     })
 }
 

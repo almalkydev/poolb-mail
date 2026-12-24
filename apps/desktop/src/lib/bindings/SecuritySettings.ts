@@ -2,7 +2,7 @@
 
 export type SecuritySettings = { 
 /**
- * Default `false`: remote images are blocked and fetched via SSRF-safe `poolb-proxy://` only on opt-in.
+ * Default `true`: remote images load through SSRF-safe `poolb-proxy://` (users can toggle OFF).
  */
 alwaysLoadRemoteImages: boolean, alwaysLoadImagesFromContacts: boolean, blockTrackingPixels: boolean, stripUrlTrackingParams: boolean, phishingLinkWarnings: boolean, 
 /**

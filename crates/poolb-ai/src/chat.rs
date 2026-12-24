@@ -20,10 +20,10 @@ use tokio_util::sync::CancellationToken;
 
 use poolb_core::ipc::AiChatSendRequest;
 use poolb_core::{
-    AiApprovalRequest, AiChatAttachment, AiChatMessage, AiChatRole,
-    AiChatSession, AiReferencedEmail, AiToolCall, AiToolCallStatus, AnswerLength, AppEvent,
-    AppSettings, AskAiSettings, DraftAttachment, EventBus, MailStore, MailboxRole, MemoryStore,
-    Message, PoolbError, PoolbResult, SettingsStore, new_id, now_ms,
+    AiApprovalKind, AiApprovalRequest, AiApprovalStatus, AiChatAttachment, AiChatMessage,
+    AiChatRole, AiChatSession, AiReferencedEmail, AiToolCall, AiToolCallStatus, AnswerLength,
+    AppEvent, AppSettings, AskAiSettings, DraftAttachment, EventBus, MailStore, MailboxRole,
+    MemoryStore, Message, PoolbError, PoolbResult, SettingsStore, new_id, now_ms,
 };
 
 use crate::providers::acp::AcpToolHandler;
@@ -37,8 +37,8 @@ use crate::tools::{
     AiToolbox, ToolExecutionContext, calendar_chat_tool_definitions, mail_chat_tool_definitions,
 };
 
-/// Maximum agentic tool-calling rounds per user prompt (`spec-ai.md` Section 2.2).
-pub const MAX_ROUNDS: usize = 12;
+/// Maximum agentic tool-calling rounds per user prompt (bounded to avoid runaway loops).
+pub const MAX_ROUNDS: usize = 6;
 /// Maximum characters injected for the currently open email context.
 pub const MAX_OPEN_EMAIL_CHARS: usize = 12_000;
 /// Maximum characters returned to the model from any single tool call.
@@ -582,6 +582,10 @@ impl ChatOrchestrator {
             session.title = truncate_chars(first_line, 60).to_string();
         }
         session.messages.push(user_msg);
+        session.updated_at = now;
+        // Persist session immediately before tool execution so pending approvals (e.g. send_email)
+        // can resolve cleanly even on the first message of a brand-new chat.
+        let _ = self.memory_store.upsert_chat_session(&session).await;
 
         // Assemble LLM message history from prior non-error turns
         let mut llm_messages: Vec<LlmMessage> = Vec::new();
@@ -644,9 +648,10 @@ impl ChatOrchestrator {
         };
 
         let mut active_resolved = resolved.clone();
+        let mut pending_terminal_fallback: Option<String> = None;
 
         for round in 0..MAX_ROUNDS {
-            let is_last_round = round + 1 == MAX_ROUNDS;
+            let is_last_round = round + 1 == MAX_ROUNDS || pending_terminal_fallback.is_some();
             let llm_req = LlmRequest {
                 system: Some(system_prompt.clone()),
                 messages: llm_messages.clone(),
@@ -692,20 +697,44 @@ impl ChatOrchestrator {
                 }
             });
 
-            let resp = self
-                .router
-                .stream_chat(
-                    &active_resolved,
-                    &llm_req,
-                    Some(&delta_tx),
-                    acp_handler.clone(),
-                    &cancel,
+            let resp = if pending_terminal_fallback.is_some() {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(8),
+                    self.router.stream_chat(
+                        &active_resolved,
+                        &llm_req,
+                        Some(&delta_tx),
+                        acp_handler.clone(),
+                        &cancel,
+                    ),
                 )
-                .await;
+                .await
+                {
+                    Ok(res) => res,
+                    Err(_) => Err(PoolbError::AiProvider("post-action wrap-up timed out".into())),
+                }
+            } else {
+                self.router
+                    .stream_chat(
+                        &active_resolved,
+                        &llm_req,
+                        Some(&delta_tx),
+                        acp_handler.clone(),
+                        &cancel,
+                    )
+                    .await
+            };
             drop(delta_tx);
             let _ = forward_task.await;
 
-            let resp = resp?;
+            let resp = match resp {
+                Ok(r) => r,
+                Err(_) if pending_terminal_fallback.is_some() => {
+                    final_raw_text = pending_terminal_fallback.take().unwrap_or_default();
+                    break;
+                }
+                Err(e) => return Err(e),
+            };
             total_in = total_in.saturating_add(resp.input_tokens);
             total_out = total_out.saturating_add(resp.output_tokens);
             answered_by_model = resp.model_used.clone();
@@ -715,10 +744,15 @@ impl ChatOrchestrator {
             }
 
             if resp.tool_calls.is_empty() || is_last_round {
-                final_raw_text = resp.text;
+                final_raw_text = if resp.text.trim().is_empty() {
+                    pending_terminal_fallback.take().unwrap_or_default()
+                } else {
+                    resp.text
+                };
                 break;
             }
 
+            let tool_count = resp.tool_calls.len();
             llm_messages.push(LlmMessage::assistant_with_tools(
                 resp.text,
                 resp.tool_calls.clone(),
@@ -731,7 +765,7 @@ impl ChatOrchestrator {
                     name: tc.name.clone(),
                     arguments_json: tc.arguments_json.clone(),
                     status: AiToolCallStatus::Running,
-                    summary: None,
+                    summary: Some(human_tool_summary(&tc.name, AiToolCallStatus::Running)),
                     result_preview: None,
                     duration_ms: None,
                 };
@@ -750,16 +784,30 @@ impl ChatOrchestrator {
                     .await
                 {
                     Ok((out, maybe_approval)) => {
+                        let was_rejected = maybe_approval
+                            .as_ref()
+                            .is_some_and(|a| a.status == AiApprovalStatus::Rejected);
+                        if tool_count == 1
+                            && let Some(ref app) = maybe_approval
+                        {
+                            pending_terminal_fallback = build_terminal_approval_reply(app);
+                        }
                         if let Some(app) = maybe_approval {
                             recorded_approvals.push(app);
                         }
-                        step.status = AiToolCallStatus::Completed;
+                        step.status = if was_rejected {
+                            AiToolCallStatus::Cancelled
+                        } else {
+                            AiToolCallStatus::Completed
+                        };
+                        step.summary = Some(human_tool_summary(&tc.name, step.status));
                         step.result_preview = Some(truncate_chars(&out, 200).to_string());
                         step.duration_ms = Some(tc_start.elapsed().as_millis() as u64);
                         out
                     }
                     Err(PoolbError::Cancelled) => {
                         step.status = AiToolCallStatus::Cancelled;
+                        step.summary = Some(human_tool_summary(&tc.name, AiToolCallStatus::Cancelled));
                         step.duration_ms = Some(tc_start.elapsed().as_millis() as u64);
                         self.event_bus.emit(AppEvent::AiToolCallUpdated {
                             session_id: session.id.clone(),
@@ -770,6 +818,7 @@ impl ChatOrchestrator {
                     }
                     Err(err) => {
                         step.status = AiToolCallStatus::Failed;
+                        step.summary = Some(human_tool_summary(&tc.name, AiToolCallStatus::Failed));
                         step.result_preview = Some(err.to_string());
                         step.duration_ms = Some(tc_start.elapsed().as_millis() as u64);
                         serde_json::json!({ "error": err.to_string() }).to_string()
@@ -859,6 +908,190 @@ impl ChatOrchestrator {
             }
         }
         refs
+    }
+}
+
+fn human_tool_summary(name: &str, status: AiToolCallStatus) -> String {
+    let running = status == AiToolCallStatus::Running;
+    let cancelled = status == AiToolCallStatus::Cancelled;
+    let failed = status == AiToolCallStatus::Failed;
+
+    match name {
+        "send_email" => {
+            if running {
+                "Sending mail…".to_string()
+            } else if cancelled {
+                "Send cancelled".to_string()
+            } else if failed {
+                "Could not send mail".to_string()
+            } else {
+                "Mail sent".to_string()
+            }
+        }
+        "draft_email" => {
+            if running {
+                "Drafting email…".to_string()
+            } else if cancelled {
+                "Draft cancelled".to_string()
+            } else if failed {
+                "Could not draft email".to_string()
+            } else {
+                "Draft ready".to_string()
+            }
+        }
+        "search_emails" => {
+            if running {
+                "Searching mail…".to_string()
+            } else {
+                "Searched mail".to_string()
+            }
+        }
+        "list_emails" => {
+            if running {
+                "Checking inbox…".to_string()
+            } else {
+                "Checked inbox".to_string()
+            }
+        }
+        "read_email" | "read_thread" => {
+            if running {
+                "Reading email…".to_string()
+            } else {
+                "Read email".to_string()
+            }
+        }
+        "list_accounts" => {
+            if running {
+                "Checking accounts…".to_string()
+            } else {
+                "Checked accounts".to_string()
+            }
+        }
+        "list_folders" => {
+            if running {
+                "Checking folders…".to_string()
+            } else {
+                "Checked folders".to_string()
+            }
+        }
+        "list_labels" => {
+            if running {
+                "Checking labels…".to_string()
+            } else {
+                "Checked labels".to_string()
+            }
+        }
+        "propose_action" => {
+            if running {
+                "Preparing action…".to_string()
+            } else if cancelled {
+                "Action cancelled".to_string()
+            } else if failed {
+                "Action failed".to_string()
+            } else {
+                "Action completed".to_string()
+            }
+        }
+        "ask_question" => {
+            if running {
+                "Waiting for your answer…".to_string()
+            } else {
+                "Answered question".to_string()
+            }
+        }
+        "list_events" => {
+            if running {
+                "Checking calendar…".to_string()
+            } else {
+                "Checked calendar".to_string()
+            }
+        }
+        "create_event" => {
+            if running {
+                "Creating event…".to_string()
+            } else if cancelled {
+                "Event cancelled".to_string()
+            } else {
+                "Event created".to_string()
+            }
+        }
+        "change_event" => {
+            if running {
+                "Updating event…".to_string()
+            } else if cancelled {
+                "Update cancelled".to_string()
+            } else {
+                "Event updated".to_string()
+            }
+        }
+        "delete_event" => {
+            if running {
+                "Removing event…".to_string()
+            } else if cancelled {
+                "Removal cancelled".to_string()
+            } else {
+                "Event removed".to_string()
+            }
+        }
+        "respond_to_invite" => {
+            if running {
+                "Updating RSVP…".to_string()
+            } else if cancelled {
+                "RSVP cancelled".to_string()
+            } else {
+                "RSVP updated".to_string()
+            }
+        }
+        other => other.replace('_', " "),
+    }
+}
+
+fn build_terminal_approval_reply(approval: &AiApprovalRequest) -> Option<String> {
+    let rejected = approval.status == AiApprovalStatus::Rejected;
+    match &approval.kind {
+        AiApprovalKind::SendEmail { to, send_at, .. } => {
+            if rejected {
+                return Some("Okay, I cancelled sending that email.".to_string());
+            }
+            let recipients = to
+                .iter()
+                .map(|a| a.email.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            if send_at.is_some() {
+                Some(format!("Your email to {recipients} has been scheduled."))
+            } else {
+                Some(format!("Your email to {recipients} has been sent."))
+            }
+        }
+        AiApprovalKind::DraftEmail { to, .. } => {
+            if rejected {
+                return Some("Okay, I dismissed that draft.".to_string());
+            }
+            if to.is_empty() {
+                Some("Your draft has been saved.".to_string())
+            } else {
+                let recipients = to
+                    .iter()
+                    .map(|a| a.email.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Some(format!("Your draft to {recipients} has been saved."))
+            }
+        }
+        AiApprovalKind::ProposeAction {
+            action,
+            message_ids,
+            ..
+        } => {
+            if rejected {
+                return Some("Okay, I cancelled that action.".to_string());
+            }
+            let count = message_ids.len();
+            let noun = if count == 1 { "message" } else { "messages" };
+            Some(format!("Done — applied `{action}` to {count} {noun}."))
+        }
+        _ => None,
     }
 }
 

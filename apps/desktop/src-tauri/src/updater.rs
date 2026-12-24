@@ -1437,24 +1437,24 @@ mod tests {
             GithubAsset {
                 name: "poolb.exe".into(),
                 size: 100,
-                browser_download_url: "https://github.com/almalkydev/poolb-mail/releases/download/v0.1.1/poolb.exe".into(),
+                browser_download_url: "https://github.com/almalkydev/poolb-mail/releases/download/v1.0.0/poolb.exe".into(),
                 digest: None,
             },
             GithubAsset {
-                name: "Poolb.Mail_0.1.1_arm64-setup.exe".into(),
+                name: "Poolb-Mail-1.0.0-arm64-setup.exe".into(),
                 size: 200,
-                browser_download_url: "https://github.com/almalkydev/poolb-mail/releases/download/v0.1.1/Poolb.Mail_0.1.1_arm64-setup.exe".into(),
+                browser_download_url: "https://github.com/almalkydev/poolb-mail/releases/download/v1.0.0/Poolb-Mail-1.0.0-arm64-setup.exe".into(),
                 digest: None,
             },
             GithubAsset {
-                name: "Poolb.Mail_0.1.1_x64-setup.exe".into(),
+                name: "Poolb-Mail-1.0.0-x64-setup.exe".into(),
                 size: 300,
-                browser_download_url: "https://github.com/almalkydev/poolb-mail/releases/download/v0.1.1/Poolb.Mail_0.1.1_x64-setup.exe".into(),
+                browser_download_url: "https://github.com/almalkydev/poolb-mail/releases/download/v1.0.0/Poolb-Mail-1.0.0-x64-setup.exe".into(),
                 digest: Some(format!("sha256:{}", "a".repeat(64))),
             },
         ];
         let picked = select_windows_installer(&assets).expect("should select x64 setup");
-        assert_eq!(picked.name, "Poolb.Mail_0.1.1_x64-setup.exe");
+        assert_eq!(picked.name, "Poolb-Mail-1.0.0-x64-setup.exe");
     }
 
     #[test]

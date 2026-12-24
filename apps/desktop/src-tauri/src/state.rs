@@ -60,6 +60,8 @@ pub struct AppState {
     pub data_dir: PathBuf,
     pub started_at: Instant,
     pub undo: Mutex<HashMap<String, UndoSnapshot>>,
+    pub active_ai_chat_cancel: Mutex<Option<tokio_util::sync::CancellationToken>>,
+    pub active_ai_inline_cancel: Mutex<Option<tokio_util::sync::CancellationToken>>,
 }
 
 impl AppState {
@@ -116,6 +118,8 @@ impl AppState {
             data_dir,
             started_at: Instant::now(),
             undo: Mutex::new(HashMap::new()),
+            active_ai_chat_cancel: Mutex::new(None),
+            active_ai_inline_cancel: Mutex::new(None),
         }))
     }
 

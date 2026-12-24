@@ -29,8 +29,8 @@ Bloop.email v1.0.21 ships as a self-contained .NET 8 and WinUI 3 application (62
 | Area | poolb (this repo) | Bloop.email v1.0.21 |
 | --- | --- | --- |
 | Runtime | Native Rust + Tauri v2 (system WebView2) | Self-contained .NET 8.0.34 + WinUI 3 + WebView2 |
-| Disk footprint | 6.94 MB NSIS installer, 22.9 MB installed (2 files) | 209.5 MB across 627 files |
-| Host process RAM | 16.8 MB working set (5.5 MB private) | 636.6 MB working set (222.4 MB private) |
+| Disk footprint | 7.2 MB NSIS installer, 22.8 MB installed (2 files) | 209.5 MB across 627 files |
+| Host process RAM | 16.7 MB working set (5.4 MB private) | 636.6 MB working set (222.4 MB private) |
 | Local storage | 1-writer / 4-reader SQLite 3.55 WAL + 256 MiB mmap + FTS5 + BLAKE3/LZ4 CAS | Flat JSON + `.eml` files |
 | 50k-email search | 1.94 ms FTS5 BM25 (0.59 ms folder pagination) | ~50 to 150 ms file scan |
 | Mail providers | Gmail, Outlook/Graph, iCloud, Yahoo, AOL, Fastmail/JMAP, Zoho, custom IMAP/SMTP | Same 8 providers |
@@ -55,13 +55,13 @@ For desktop integration, poolb includes an interactive startup animation, Window
   <img src="assets/readme/architecture.svg" alt="poolb Rust workspace architecture diagram" width="100%" />
 </p>
 
-All secrets stay inside Windows Credential Manager (`PoolbMail/<scope>/<id>`) via `SecretVault` and never cross IPC into the WebView. Outbound HTTP calls share one TLS stack (`rustls` + `ring` + `rustls-platform-verifier`), and remote images are blocked by default until you allow a message or trust the sender.
+All secrets stay inside Windows Credential Manager (`PoolbMail/<scope>/<id>`) via `SecretVault` and never cross IPC into the WebView. Outbound HTTP calls share one TLS stack (`rustls` + `ring` + `rustls-platform-verifier`). Email images load through the SSRF-safe `poolb-proxy://` proxy by default while tracking pixels stay blocked, and you can turn off remote images anytime in Settings > Security.
 
 ## Getting started
 
 ### Download installer
 
-Grab the latest Windows x64 installer (`Poolb Mail_*_x64-setup.exe`) from the [Releases](https://github.com/almalkydev/poolb-mail/releases) page. The app checks GitHub Releases for updates automatically (configurable in Settings > Software Update) and verifies downloads with SHA-256 before launching the installer.
+Grab the latest Windows x64 installer (`Poolb-Mail-*-x64-setup.exe`) from the [Releases](https://github.com/almalkydev/poolb-mail/releases) page. The app checks GitHub Releases for updates automatically (configurable in Settings > Software Update) and verifies downloads with SHA-256 before launching the installer.
 
 ### Build from source
 

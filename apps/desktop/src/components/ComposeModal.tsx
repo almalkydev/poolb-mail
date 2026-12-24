@@ -8,9 +8,11 @@ import {
   Link as LinkIcon,
   List,
   ListOrdered,
+  Loader2,
   Paperclip,
   Send,
   Smile,
+  Square,
   Strikethrough,
   Trash2,
   Type,
@@ -21,7 +23,7 @@ import {
 import type { EmailAddress, EmailTemplate, RewriteStyle, SavedSignature } from "../lib/bindings";
 import { useAppStore } from "../stores/useAppStore";
 import { cn } from "../lib/cn";
-import { transport } from "../lib/transport";
+import { extractErrorMessage, transport } from "../lib/transport";
 import { SparkleIcon } from "./BrandMark";
 
 const EMOJIS = [
@@ -83,6 +85,7 @@ export const ComposeModal: React.FC = () => {
   const [showAiBar, setShowAiBar] = useState(false);
   const [aiPrompt, setAiPrompt] = useState("");
   const [aiBusy, setAiBusy] = useState(false);
+  const [aiStatusText, setAiStatusText] = useState<string | null>(null);
   const [showScheduleMenu, setShowScheduleMenu] = useState(false);
   const [showTemplatesMenu, setShowTemplatesMenu] = useState(false);
   const [templates, setTemplates] = useState<EmailTemplate[]>([]);
@@ -93,9 +96,19 @@ export const ComposeModal: React.FC = () => {
   const [savedLabel, setSavedLabel] = useState("Draft saved");
 
   const bodyRef = useRef<HTMLTextAreaElement>(null);
+  const wasOpenRef = useRef(false);
+  const aiReqSeqRef = useRef(0);
 
+  // Only initialize draft fields on open transition (false -> true) so background account
+  // sync updates NEVER reset or wipe the user's in-progress email or AI generation!
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      wasOpenRef.current = false;
+      return;
+    }
+    if (wasOpenRef.current) return;
+    wasOpenRef.current = true;
+
     const defAcc =
       init?.accountId ??
       settings.composing.defaultAccountId ??
@@ -111,6 +124,8 @@ export const ComposeModal: React.FC = () => {
     setPrevBody(null);
     setAttachments([]);
     setShowAiBar(false);
+    setAiBusy(false);
+    setAiStatusText(null);
     setShowEmojiPicker(false);
     setShowScheduleMenu(false);
     setSavedLabel("Draft saved");
@@ -143,41 +158,90 @@ export const ComposeModal: React.FC = () => {
     ? COMPOSE_SLASH_COMMANDS.filter((c) => c.cmd.startsWith(activeLine.toLowerCase()))
     : [];
 
+  const handleCancelAi = () => {
+    aiReqSeqRef.current += 1;
+    setAiBusy(false);
+    setAiStatusText(null);
+    void transport.cancelAiInline().catch(() => {});
+  };
+
   const handleRewrite = async (style: RewriteStyle) => {
-    if (!body.trim()) return;
+    if (!body.trim() || aiBusy) return;
+    const seq = ++aiReqSeqRef.current;
+    const label = REWRITE_CHIPS.find((c) => c.style === style)?.label ?? "Rewriting";
     setAiBusy(true);
-    setPrevBody(body);
+    setAiStatusText(`Applying "${label}"…`);
+    const snapshot = body;
+    setPrevBody(snapshot);
     try {
       const rewritten = await transport.rewriteText({
-        text: body,
+        text: snapshot,
         style,
         accountId,
         recipientEmail: toList[0]?.email ?? null,
         hasSignature: Boolean(selectedSigId),
       });
-      setBody(rewritten);
+      if (seq !== aiReqSeqRef.current) return;
+      if (rewritten && rewritten.trim()) {
+        setBody(rewritten);
+      }
+    } catch (err) {
+      if (seq !== aiReqSeqRef.current) return;
+      const msg = extractErrorMessage(err);
+      if (!msg.toLowerCase().includes("cancel")) {
+        pushToast({
+          label: msg,
+          kind: "move",
+          undoToken: null,
+          expiresAt: Date.now() + 6000,
+        });
+      }
     } finally {
-      setAiBusy(false);
+      if (seq === aiReqSeqRef.current) {
+        setAiBusy(false);
+        setAiStatusText(null);
+      }
     }
   };
 
   const handleAiCompose = async () => {
-    if (!aiPrompt.trim()) return;
+    if (!aiPrompt.trim() || aiBusy) return;
+    const seq = ++aiReqSeqRef.current;
+    const promptText = aiPrompt.trim();
     setAiBusy(true);
-    setPrevBody(body || null);
+    setAiStatusText("Writing your email…");
+    const snapshot = body;
+    setPrevBody(snapshot || null);
     try {
       const expanded = await transport.expandReply({
         messageId: init?.replyToMessageId ?? "new",
-        instruction: aiPrompt,
+        instruction: promptText,
         isSuggestionGist: false,
         replyMode: init?.replyMode ?? "new",
-        existingDraft: body || null,
+        existingDraft: snapshot || null,
         hasSignature: Boolean(selectedSigId),
       });
-      setBody(expanded);
-      setAiPrompt("");
+      if (seq !== aiReqSeqRef.current) return;
+      if (expanded && expanded.trim()) {
+        setBody(expanded);
+        setAiPrompt("");
+      }
+    } catch (err) {
+      if (seq !== aiReqSeqRef.current) return;
+      const msg = extractErrorMessage(err);
+      if (!msg.toLowerCase().includes("cancel")) {
+        pushToast({
+          label: msg,
+          kind: "move",
+          undoToken: null,
+          expiresAt: Date.now() + 6000,
+        });
+      }
     } finally {
-      setAiBusy(false);
+      if (seq === aiReqSeqRef.current) {
+        setAiBusy(false);
+        setAiStatusText(null);
+      }
     }
   };
 
@@ -535,34 +599,68 @@ export const ComposeModal: React.FC = () => {
 
         {/* ComposeAIBar */}
         {showAiBar && (
-          <div className="mx-4 mt-2.5 space-y-2 rounded-[12px] bg-[var(--palette-purple)]/10 p-2.5">
+          <div
+            className={cn(
+              "mx-4 mt-2.5 space-y-2 rounded-[12px] bg-[var(--palette-purple)]/10 p-2.5 transition-all",
+              aiBusy && "ring-1 ring-[var(--palette-purple)]/50"
+            )}
+          >
             <div className="flex items-center gap-2">
-              <SparkleIcon size={13} className="text-[var(--palette-purple)] shrink-0" />
+              {aiBusy ? (
+                <Loader2 size={14} className="animate-spin text-[var(--palette-purple)] shrink-0" />
+              ) : (
+                <SparkleIcon size={13} className="text-[var(--palette-purple)] shrink-0" />
+              )}
               <input
                 type="text"
                 value={aiPrompt}
+                disabled={aiBusy}
                 onChange={(e) => setAiPrompt(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === "Enter" && aiPrompt.trim()) {
+                  if (e.key === "Enter" && aiPrompt.trim() && !aiBusy) {
                     e.preventDefault();
                     void handleAiCompose();
                   }
                 }}
-                placeholder="Ask AI to write or revise this email…"
-                className="flex-1 bg-transparent text-[12.5px] focus:outline-none"
+                placeholder={aiBusy && aiStatusText ? aiStatusText : "Ask AI to write or revise this email…"}
+                className="flex-1 bg-transparent text-[12.5px] focus:outline-none disabled:opacity-70"
               />
+              {aiBusy ? (
+                <button
+                  type="button"
+                  onClick={handleCancelAi}
+                  aria-label="Cancel AI generation"
+                  title="Cancel"
+                  className="press-scale inline-flex h-[26px] w-[26px] items-center justify-center rounded-[7px] bg-[#FF453A] text-white hover:bg-[#E0352B] transition-colors"
+                >
+                  <Square size={10} className="fill-white" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={!aiPrompt.trim()}
+                  onClick={() => void handleAiCompose()}
+                  className="press-scale rounded-full bg-[var(--palette-purple)] px-3 py-1 text-[11.5px] font-semibold text-white disabled:opacity-40"
+                >
+                  Write
+                </button>
+              )}
               <button
                 type="button"
-                disabled={aiBusy || !aiPrompt.trim()}
-                onClick={() => void handleAiCompose()}
-                className="rounded-full bg-[var(--palette-purple)] px-3 py-1 text-[11.5px] font-semibold text-white disabled:opacity-40"
+                onClick={() => {
+                  if (aiBusy) handleCancelAi();
+                  setShowAiBar(false);
+                }}
               >
-                {aiBusy ? "Writing…" : "Write"}
-              </button>
-              <button type="button" onClick={() => setShowAiBar(false)}>
                 <X size={13} />
               </button>
             </div>
+            {aiBusy && aiStatusText && (
+              <div className="flex items-center gap-2 text-[11px] font-medium text-[var(--palette-purple)]">
+                <span className="h-1.5 w-1.5 rounded-full bg-[var(--palette-purple)] animate-pulse" />
+                <span>{aiStatusText}</span>
+              </div>
+            )}
             <div className="flex flex-wrap items-center gap-1.5">
               {REWRITE_CHIPS.map((chip) => (
                 <button
@@ -575,7 +673,7 @@ export const ComposeModal: React.FC = () => {
                   {chip.label}
                 </button>
               ))}
-              {prevBody !== null && (
+              {prevBody !== null && !aiBusy && (
                 <button
                   type="button"
                   onClick={() => {

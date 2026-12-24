@@ -332,8 +332,9 @@ impl ProviderRegistry {
                         "email".to_string(),
                         "profile".to_string(),
                         "offline_access".to_string(),
-                        "https://outlook.office.com/IMAP.AccessAsUser.All".to_string(),
-                        "https://outlook.office.com/SMTP.Send".to_string(),
+                        // Microsoft v2.0 rejects mixing outlook.office.com and graph.microsoft.com
+                        // in a single authorize call (AADSTS28000); use Microsoft Graph consistently.
+                        "https://graph.microsoft.com/User.Read".to_string(),
                         "https://graph.microsoft.com/Mail.ReadWrite".to_string(),
                         "https://graph.microsoft.com/Mail.Send".to_string(),
                         "https://graph.microsoft.com/Calendars.ReadWrite".to_string(),
@@ -417,21 +418,80 @@ impl ProviderRegistry {
                 preset,
             },
             MailProvider::Other => {
-                let (imap_host, smtp_host) = match domain.as_str() {
-                    "gmx.com" | "gmx.net" | "gmx.de" => {
-                        ("imap.gmx.com".to_string(), "mail.gmx.com".to_string())
-                    }
-                    "" => (String::new(), String::new()),
-                    d => (format!("imap.{d}"), format!("smtp.{d}")),
+                let (imap_host, imap_port, smtp_host, smtp_port, smtp_tls) = match domain.as_str() {
+                    "gmx.com" | "gmx.net" | "gmx.de" => (
+                        "imap.gmx.com".to_string(),
+                        993,
+                        "mail.gmx.com".to_string(),
+                        587,
+                        TlsMode::StartTls,
+                    ),
+                    "web.de" => (
+                        "imap.web.de".to_string(),
+                        993,
+                        "smtp.web.de".to_string(),
+                        587,
+                        TlsMode::StartTls,
+                    ),
+                    "yandex.com" | "yandex.ru" | "ya.ru" => (
+                        "imap.yandex.com".to_string(),
+                        993,
+                        "smtp.yandex.com".to_string(),
+                        465,
+                        TlsMode::ImplicitTls,
+                    ),
+                    "mail.ru" | "bk.ru" | "inbox.ru" | "list.ru" => (
+                        "imap.mail.ru".to_string(),
+                        993,
+                        "smtp.mail.ru".to_string(),
+                        465,
+                        TlsMode::ImplicitTls,
+                    ),
+                    "mailbox.org" => (
+                        "imap.mailbox.org".to_string(),
+                        993,
+                        "smtp.mailbox.org".to_string(),
+                        465,
+                        TlsMode::ImplicitTls,
+                    ),
+                    "runbox.com" => (
+                        "mail.runbox.com".to_string(),
+                        993,
+                        "mail.runbox.com".to_string(),
+                        587,
+                        TlsMode::StartTls,
+                    ),
+                    "migadu.com" => (
+                        "imap.migadu.com".to_string(),
+                        993,
+                        "smtp.migadu.com".to_string(),
+                        465,
+                        TlsMode::ImplicitTls,
+                    ),
+                    "proton.me" | "protonmail.com" | "pm.me" => (
+                        "127.0.0.1".to_string(),
+                        1143,
+                        "127.0.0.1".to_string(),
+                        1025,
+                        TlsMode::StartTls,
+                    ),
+                    "" => (String::new(), 993, String::new(), 587, TlsMode::StartTls),
+                    d => (
+                        format!("imap.{d}"),
+                        993,
+                        format!("smtp.{d}"),
+                        587,
+                        TlsMode::StartTls,
+                    ),
                 };
                 DetectedProviderConfig {
                     provider,
                     imap_host,
-                    imap_port: 993,
+                    imap_port,
                     imap_tls: TlsMode::ImplicitTls,
                     smtp_host,
-                    smtp_port: 587,
-                    smtp_tls: TlsMode::StartTls,
+                    smtp_port,
+                    smtp_tls,
                     imap_fallback_host: None,
                     smtp_fallback_host: None,
                     zoho_region: None,

@@ -2,10 +2,12 @@ import { create } from "zustand";
 import type {
   AboutInfo,
   AiApprovalDecisionRequest,
+  AiApprovalRequest,
   AiChatScope,
   AiChatSession,
   AiProviderInfoResponse,
   AiProviderKind,
+  AiToolCall,
   AppEvent,
   AppSettings,
   Bookmark,
@@ -20,6 +22,7 @@ import type {
   MailBatchActionKind,
   MailCategory,
   MailLabel,
+  MailProvider,
   MailboxRole,
   Message,
   NotchAction,
@@ -35,6 +38,7 @@ import type {
 import { createDefaultSettings, DEMO_ABOUT } from "../lib/demoData";
 import {
   POOLB_GITHUB_REPO,
+  extractErrorMessage,
   transport,
   type LaunchAtLoginStatus,
   type UpdateChannel,
@@ -90,8 +94,16 @@ export interface ComposeDraftInit {
   draftId?: string;
 }
 
+export interface AddAccountInit {
+  provider?: MailProvider;
+  email?: string;
+  displayName?: string;
+  reauth?: boolean;
+}
+
 export interface AppModalsState {
   addAccountOpen: boolean;
+  addAccountInit: AddAccountInit | null;
   composeOpen: boolean;
   composeInit: ComposeDraftInit | null;
   searchPaletteOpen: boolean;
@@ -158,6 +170,10 @@ export interface AppState {
   activeAiSessionId: string | null;
   aiStreamingText: string;
   aiStreaming: boolean;
+  aiPendingUserPrompt: string | null;
+  aiLiveToolCalls: AiToolCall[];
+  aiPendingApprovals: AiApprovalRequest[];
+  aiLastError: string | null;
 
   // Secondary Views Data
   calendars: Calendar[];
@@ -220,6 +236,7 @@ export interface AppState {
   // Actions — AI
   refreshAi: () => Promise<void>;
   sendAiPrompt: (prompt: string, scope?: AiChatScope, openMessageId?: string | null) => Promise<void>;
+  cancelAiPrompt: () => Promise<void>;
   newAiSession: () => void;
   selectAiSession: (sessionId: string) => void;
   resolveAiApproval: (req: AiApprovalDecisionRequest) => Promise<void>;
@@ -241,7 +258,7 @@ export interface AppState {
   deleteBookmark: (id: string) => Promise<void>;
 
   // Actions — Modals & Chrome
-  openAddAccount: () => void;
+  openAddAccount: (init?: AddAccountInit) => void;
   closeAddAccount: () => void;
   openCompose: (init?: ComposeDraftInit) => void;
   closeCompose: () => void;
@@ -316,6 +333,7 @@ function applySettingsToDom(settings: AppSettings) {
 }
 
 let eventsSubscribed = false;
+let aiChatRequestCounter = 0;
 
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
@@ -357,6 +375,10 @@ export const useAppStore = create<AppState>((set, get) => ({
   activeAiSessionId: null,
   aiStreamingText: "",
   aiStreaming: false,
+  aiPendingUserPrompt: null,
+  aiLiveToolCalls: [],
+  aiPendingApprovals: [],
+  aiLastError: null,
 
   calendars: [],
   calendarEvents: [],
@@ -366,6 +388,7 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   modals: {
     addAccountOpen: false,
+    addAccountInit: null,
     composeOpen: false,
     composeInit: null,
     searchPaletteOpen: false,
@@ -418,6 +441,14 @@ export const useAppStore = create<AppState>((set, get) => ({
       calendarIds: null,
     });
 
+    const isMainWindow =
+      typeof window === "undefined" || !new URLSearchParams(window.location.search).get("window");
+    const forceOnboarding =
+      typeof window !== "undefined" &&
+      new URLSearchParams(window.location.search).get("onboarding") === "1";
+    const shouldOpenOnboarding =
+      isMainWindow && (forceOnboarding || !snap.settings.general.welcomeTourCompleted);
+
     set({
       initialized: true,
       about: snap.about,
@@ -436,6 +467,10 @@ export const useAppStore = create<AppState>((set, get) => ({
       notes,
       bookmarks,
       lastSyncAt: snap.accounts[0]?.syncState.lastSyncAt ?? now,
+      modals: {
+        ...get().modals,
+        onboardingOpen: shouldOpenOnboarding || get().modals.onboardingOpen,
+      },
       updateState: {
         ...get().updateState,
         currentVersion: snap.about.version,
@@ -864,7 +899,16 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   sendAiPrompt: async (prompt, scope, openMessageId) => {
     const s = get();
-    set({ aiStreaming: true, aiStreamingText: "" });
+    aiChatRequestCounter += 1;
+    const reqId = aiChatRequestCounter;
+    set({
+      aiStreaming: true,
+      aiStreamingText: "",
+      aiPendingUserPrompt: prompt,
+      aiLiveToolCalls: [],
+      aiPendingApprovals: [],
+      aiLastError: null,
+    });
     try {
       const updated = await transport.sendAiChat(
         {
@@ -878,12 +922,14 @@ export const useAppStore = create<AppState>((set, get) => ({
         },
         transport.mode === "mock"
           ? (chunk) => {
+              if (reqId !== aiChatRequestCounter) return;
               set((st) => ({
                 aiStreamingText: chunk.done ? "" : st.aiStreamingText + chunk.deltaText,
               }));
             }
           : undefined
       );
+      if (reqId !== aiChatRequestCounter) return;
       set((st) => {
         const exists = st.aiSessions.some((x) => x.id === updated.id);
         return {
@@ -893,21 +939,75 @@ export const useAppStore = create<AppState>((set, get) => ({
           activeAiSessionId: updated.id,
           aiStreaming: false,
           aiStreamingText: "",
+          aiPendingUserPrompt: null,
+          aiLiveToolCalls: [],
+          aiPendingApprovals: [],
         };
       });
-    } catch {
-      set({ aiStreaming: false, aiStreamingText: "" });
+    } catch (err) {
+      if (reqId !== aiChatRequestCounter) return;
+      const msg = extractErrorMessage(err);
+      const isCancelled = msg.toLowerCase().includes("cancel");
+      if (!isCancelled) {
+        get().pushToast({
+          label: msg,
+          kind: "move",
+          undoToken: null,
+          expiresAt: Date.now() + 6500,
+        });
+      }
+      set({
+        aiStreaming: false,
+        aiStreamingText: "",
+        aiPendingUserPrompt: null,
+        aiLiveToolCalls: [],
+        aiPendingApprovals: [],
+        aiLastError: isCancelled ? null : msg,
+      });
     }
   },
 
-  newAiSession: () => set({ activeAiSessionId: null, aiStreamingText: "" }),
+  cancelAiPrompt: async () => {
+    aiChatRequestCounter += 1;
+    set({
+      aiStreaming: false,
+      aiStreamingText: "",
+      aiPendingUserPrompt: null,
+      aiLiveToolCalls: [],
+      aiPendingApprovals: [],
+      aiLastError: null,
+    });
+    try {
+      await transport.cancelAiChat();
+    } catch {
+      /* ignore cancel race */
+    }
+  },
+
+  newAiSession: () =>
+    set({
+      activeAiSessionId: null,
+      aiStreamingText: "",
+      aiPendingUserPrompt: null,
+      aiLiveToolCalls: [],
+      aiPendingApprovals: [],
+      aiLastError: null,
+    }),
   selectAiSession: (sessionId) => set({ activeAiSessionId: sessionId }),
 
   resolveAiApproval: async (req) => {
-    const updated = await transport.resolveAiApproval(req);
     set((st) => ({
-      aiSessions: st.aiSessions.map((x) => (x.id === updated.id ? updated : x)),
+      aiPendingApprovals: st.aiPendingApprovals.filter((a) => a.id !== req.approvalId),
     }));
+    const updated = await transport.resolveAiApproval(req);
+    set((st) => {
+      const exists = st.aiSessions.some((x) => x.id === updated.id);
+      return {
+        aiSessions: exists
+          ? st.aiSessions.map((x) => (x.id === updated.id ? updated : x))
+          : [updated, ...st.aiSessions],
+      };
+    });
     await get().refreshThreads();
   },
 
@@ -1008,8 +1108,14 @@ export const useAppStore = create<AppState>((set, get) => ({
     set((s) => ({ bookmarks: s.bookmarks.filter((b) => b.id !== id) }));
   },
 
-  openAddAccount: () => set((s) => ({ modals: { ...s.modals, addAccountOpen: true } })),
-  closeAddAccount: () => set((s) => ({ modals: { ...s.modals, addAccountOpen: false } })),
+  openAddAccount: (init) =>
+    set((s) => ({
+      modals: { ...s.modals, addAccountOpen: true, addAccountInit: init ?? null },
+    })),
+  closeAddAccount: () =>
+    set((s) => ({
+      modals: { ...s.modals, addAccountOpen: false, addAccountInit: null },
+    })),
   openCompose: (init) =>
     set((s) => ({ modals: { ...s.modals, composeOpen: true, composeInit: init ?? null } })),
   closeCompose: () =>
@@ -1038,7 +1144,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         set({ settings: ev.payload.settings });
         applySettingsToDom(ev.payload.settings);
         break;
-      case "account_sync_status":
+      case "account_sync_status": {
         set((s) => ({
           accounts: s.accounts.map((a) =>
             a.id === ev.payload.accountId ? { ...a, syncState: ev.payload.state } : a
@@ -1046,6 +1152,34 @@ export const useAppStore = create<AppState>((set, get) => ({
           syncStatus: ev.payload.state.status,
           lastSyncAt: ev.payload.state.lastSyncAt ?? s.lastSyncAt,
         }));
+        if (ev.payload.state.status === "idle") {
+          void transport.listFolders().then((folders) => {
+            set((s) => ({
+              folders,
+              accounts: s.accounts.map((acc) => {
+                const inbox = folders.find(
+                  (f) => f.accountId === acc.id && f.role === "inbox"
+                );
+                return inbox ? { ...acc, unreadCount: inbox.unreadCount } : acc;
+              }),
+            }));
+          });
+          void get().refreshThreads();
+        }
+        break;
+      }
+      case "folders_changed":
+        void transport.listFolders().then((folders) => {
+          set((s) => ({
+            folders,
+            accounts: s.accounts.map((acc) => {
+              const inbox = folders.find(
+                (f) => f.accountId === acc.id && f.role === "inbox"
+              );
+              return inbox ? { ...acc, unreadCount: inbox.unreadCount } : acc;
+            }),
+          }));
+        });
         break;
       case "threads_delta":
         void get().refreshThreads();
@@ -1072,12 +1206,33 @@ export const useAppStore = create<AppState>((set, get) => ({
           notchState: { expanded: true, activeEvent: ev.payload },
         });
         break;
+      case "ai_tool_call_updated":
+        set((s) => {
+          const tc = ev.payload.toolCall;
+          const exists = s.aiLiveToolCalls.some((x) => x.id === tc.id);
+          return {
+            aiLiveToolCalls: exists
+              ? s.aiLiveToolCalls.map((x) => (x.id === tc.id ? tc : x))
+              : [...s.aiLiveToolCalls, tc],
+          };
+        });
+        break;
+      case "ai_approval_requested":
+        set((s) => {
+          const appr = ev.payload.request;
+          if (s.aiPendingApprovals.some((a) => a.id === appr.id)) return s;
+          return {
+            aiPendingApprovals: [...s.aiPendingApprovals, appr],
+          };
+        });
+        break;
       case "ai_stream_chunk":
         set((s) => {
           if (ev.payload.done) return { aiStreamingText: "" };
+          // Ignore late coalesced chunks arriving after sendAiPrompt has already completed or been cancelled.
+          if (!s.aiStreaming) return s;
           if (s.activeAiSessionId && s.activeAiSessionId !== ev.payload.sessionId) return s;
           return {
-            aiStreaming: true,
             activeAiSessionId: s.activeAiSessionId ?? ev.payload.sessionId,
             aiStreamingText: s.aiStreamingText + ev.payload.deltaText,
           };

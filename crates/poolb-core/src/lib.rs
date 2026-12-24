@@ -38,8 +38,8 @@ mod tests {
         assert_eq!(s.appearance.surfaces_light.reader, "#FFFFFF");
         assert_eq!(s.appearance.surfaces_light.assistant, "#FBFBFB");
 
-        // Privacy & MCP safe opt-in defaults
-        assert!(!s.security.always_load_remote_images);
+        // Privacy & MCP safe defaults (remote images on by default via SSRF-safe proxy; trackers blocked)
+        assert!(s.security.always_load_remote_images);
         assert!(s.security.block_tracking_pixels);
         assert!(s.security.strip_url_tracking_params);
         assert!(s.security.phishing_link_warnings);

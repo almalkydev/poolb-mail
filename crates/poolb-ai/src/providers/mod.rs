@@ -38,8 +38,8 @@ use self::openai::{fetch_openai_models, stream_openai_compat};
 pub const DEFAULT_QUIET_TIMEOUT: Duration = Duration::from_secs(90);
 /// Default first-token timeout for `-pro` models when fallbacks exist (60 seconds).
 pub const DEFAULT_FIRST_TOKEN_PRO_TIMEOUT: Duration = Duration::from_secs(60);
-/// Default first-token timeout for standard models when fallbacks exist (30 seconds).
-pub const DEFAULT_FIRST_TOKEN_FAST_TIMEOUT: Duration = Duration::from_secs(30);
+/// Default first-token timeout for standard models when fallbacks exist (15 seconds).
+pub const DEFAULT_FIRST_TOKEN_FAST_TIMEOUT: Duration = Duration::from_secs(15);
 
 static RING_INIT: Once = Once::new();
 
@@ -704,7 +704,15 @@ impl LlmRouter {
                 self.timeouts.quiet_limit
             };
 
-            let mut disable_reasoning = self.reasoning_off_models.contains(model_id);
+            // Disable hidden chain-of-thought thinking tokens by default on fast Gemini Flash
+            // models (sets reasoning_effort="none" -> thinkingBudget=0) so replies, rewrites,
+            // summaries, and chat respond in ~0.5s instead of stalling 10-20s!
+            // If a model rejects `reasoning_effort` with HTTP 400, we cache it in
+            // `reasoning_off_models` (meaning: omit reasoning_effort for this model) and retry.
+            let is_fast_gemini = resolved.provider == AiProviderKind::Gemini
+                && model_id.to_ascii_lowercase().contains("flash");
+            let mut send_reasoning_none =
+                is_fast_gemini && !self.reasoning_off_models.contains(model_id);
             let mut include_tools = !request.tools.is_empty();
             let mut custom_toolless_retried = false;
             let mut attempt = 0usize;
@@ -739,7 +747,7 @@ impl LlmRouter {
                             resolved.api_key.as_ref(),
                             model_id,
                             request,
-                            disable_reasoning,
+                            send_reasoning_none,
                             include_tools,
                             first_token_timeout,
                             self.timeouts.quiet_limit,
@@ -757,18 +765,25 @@ impl LlmRouter {
                             return Err(PoolbError::Cancelled);
                         }
 
-                        // Reasoning effort auto-disable on HTTP 400 mentioning `reasoning_effort`
+                        // If we sent `reasoning_effort: "none"` and got ANY HTTP 400 back,
+                        // immediately omit `reasoning_effort`, cache the model, and retry cleanly.
                         if resolved.provider != AiProviderKind::Anthropic
-                            && !disable_reasoning
                             && let ProviderError::Http {
                                 status: 400,
                                 ref message,
                             } = err
-                            && message.to_ascii_lowercase().contains("reasoning_effort")
                         {
-                            self.reasoning_off_models.insert(model_id.clone());
-                            disable_reasoning = true;
-                            continue;
+                            if send_reasoning_none {
+                                self.reasoning_off_models.insert(model_id.clone());
+                                send_reasoning_none = false;
+                                continue;
+                            } else if message.to_ascii_lowercase().contains("reasoning_effort")
+                                && !self.reasoning_off_models.contains(model_id)
+                            {
+                                self.reasoning_off_models.insert(model_id.clone());
+                                send_reasoning_none = true;
+                                continue;
+                            }
                         }
 
                         // Custom provider round-0 toolless fallback

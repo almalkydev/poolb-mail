@@ -124,7 +124,7 @@ export function createDefaultSettings(): AppSettings {
       waitingOnYouFirst: true,
     },
     security: {
-      alwaysLoadRemoteImages: false,
+      alwaysLoadRemoteImages: true,
       alwaysLoadImagesFromContacts: false,
       blockTrackingPixels: true,
       stripUrlTrackingParams: true,
@@ -387,7 +387,7 @@ export function createDefaultSettings(): AppSettings {
 
 export const DEMO_ABOUT: AboutInfo = {
   appName: "Poolb Mail",
-  version: "0.1.0",
+  version: "1.0.0",
   targetOs: "windows",
   license: "MIT",
   websiteUrl: "https://poolb.app",
@@ -538,10 +538,10 @@ export const DEMO_ACCOUNTS: MailAccount[] = [
     id: "acc_work",
     provider: "outlook",
     authMode: "o_auth2_pkce",
-    email: "jordan.chen@northstar.studio",
-    displayName: "Jordan Chen",
+    email: "ahmed@northstar.studio",
+    displayName: "Ahmed",
     accountName: "Northstar Studio",
-    username: "jordan.chen@northstar.studio",
+    username: "ahmed@northstar.studio",
     imapHost: "outlook.office365.com",
     imapPort: 993,
     imapTls: "implicit_tls",
@@ -592,10 +592,10 @@ export const DEMO_ACCOUNTS: MailAccount[] = [
     id: "acc_personal",
     provider: "gmail",
     authMode: "o_auth2_pkce",
-    email: "jordan.personal@poolb.demo",
-    displayName: "Jordan Chen",
+    email: "ahmed@poolb.app",
+    displayName: "Ahmed",
     accountName: "Personal Gmail",
-    username: "jordan.personal@poolb.demo",
+    username: "ahmed@poolb.app",
     imapHost: "imap.gmail.com",
     imapPort: 993,
     imapTls: "implicit_tls",
@@ -703,11 +703,11 @@ export const DEMO_THREADS: Thread[] = [
     folderId: "fld_work_inbox",
     threadKey: "q4-release-review",
     subject: "Poolb v1.0 desktop launch checklist & visual sign-off",
-    snippet: "Hey Jordan — the new dark-mode OKLab email transform looks crisp across Gmail and Outlook newsletters. Ready for Thursday's cut?",
+    snippet: "Hey Ahmed — the new dark-mode OKLab email transform looks crisp across Gmail and Outlook newsletters. Ready for Thursday's cut?",
     participants: [
       { name: "Maya Patel", email: "maya.patel@northstar.studio" },
       { name: "Liam Okafor", email: "liam.okafor@northstar.studio" },
-      { name: "Jordan Chen", email: "jordan.chen@northstar.studio" },
+      { name: "Ahmed", email: "ahmed@northstar.studio" },
     ],
     lastSender: { name: "Maya Patel", email: "maya.patel@northstar.studio" },
     messageCount: 3,
@@ -738,7 +738,7 @@ export const DEMO_THREADS: Thread[] = [
     snippet: "You've been invited to Architecture & Motion Polish Sync. Join link and updated 120fps spring timings attached.",
     participants: [
       { name: "Liam Okafor", email: "liam.okafor@northstar.studio" },
-      { name: "Jordan Chen", email: "jordan.chen@northstar.studio" },
+      { name: "Ahmed", email: "ahmed@northstar.studio" },
     ],
     lastSender: { name: "Liam Okafor", email: "liam.okafor@northstar.studio" },
     messageCount: 1,
@@ -769,7 +769,7 @@ export const DEMO_THREADS: Thread[] = [
     snippet: "All 32 XSS and SSRF test vectors passed cleanly. Could you confirm whether you want the signed PDF summary before Friday?",
     participants: [
       { name: "Elena Rostova", email: "elena.rostova@veridian.org" },
-      { name: "Jordan Chen", email: "jordan.chen@northstar.studio" },
+      { name: "Ahmed", email: "ahmed@northstar.studio" },
     ],
     lastSender: { name: "Elena Rostova", email: "elena.rostova@veridian.org" },
     messageCount: 2,
@@ -797,10 +797,10 @@ export const DEMO_THREADS: Thread[] = [
     folderId: "fld_pers_inbox",
     threadKey: "tokyo-itinerary",
     subject: "Re: Kyoto & Tokyo rail pass reservations",
-    snippet: "Bonjour Jordan! J'ai réservé les billets de Shinkansen pour mardi matin à 9h15. Tu préfères côté Mont Fuji?",
+    snippet: "Bonjour Ahmed! J'ai réservé les billets de Shinkansen pour mardi matin à 9h15. Tu préfères côté Mont Fuji?",
     participants: [
       { name: "Claire Moreau", email: "claire.moreau@atelier.demo" },
-      { name: "Jordan Chen", email: "jordan.personal@poolb.demo" },
+      { name: "Ahmed", email: "ahmed@poolb.app" },
     ],
     lastSender: { name: "Claire Moreau", email: "claire.moreau@atelier.demo" },
     messageCount: 2,
@@ -914,10 +914,10 @@ export const DEMO_THREADS: Thread[] = [
     subject: "Re: Startup latency & memory benchmarks (Poolb vs baseline)",
     snippet: "Cold startup is measuring at 218ms with 24 MB Rust core private bytes and 4.2ms FTS5 queries on 50k messages.",
     participants: [
-      { name: "Jordan Chen", email: "jordan.chen@northstar.studio" },
+      { name: "Ahmed", email: "ahmed@northstar.studio" },
       { name: "Maya Patel", email: "maya.patel@northstar.studio" },
     ],
-    lastSender: { name: "Jordan Chen", email: "jordan.chen@northstar.studio" },
+    lastSender: { name: "Ahmed", email: "ahmed@northstar.studio" },
     messageCount: 1,
     unreadCount: 0,
     isRead: true,
@@ -953,19 +953,19 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       references: [],
       threadKey: "q4-release-review",
       from: { name: "Liam Okafor", email: "liam.okafor@northstar.studio" },
-      to: [{ name: "Jordan Chen", email: "jordan.chen@northstar.studio" }],
+      to: [{ name: "Ahmed", email: "ahmed@northstar.studio" }],
       cc: [{ name: "Maya Patel", email: "maya.patel@northstar.studio" }],
       bcc: [],
       replyTo: [],
       subject: "Poolb v1.0 desktop launch checklist & visual sign-off",
       snippet: "Uploaded the release build metrics — binary sits at 19.4 MB stripped.",
       sanitizedHtml: `<div style="background:#ffffff;color:#111111;padding:20px;font-family:Inter,sans-serif;line-height:1.6;">
-        <p>Hey Jordan &amp; Maya,</p>
+        <p>Hey Ahmed &amp; Maya,</p>
         <p>I just finished running the release profile check on Windows 11. The stripped executable sits at <strong>19.4 MB</strong>, cold start to cached inbox is <strong>218 ms</strong>, and FTS5 searches across 50,000 synthetic messages return in under 5 ms.</p>
         <p>Can you both do a final UI sweep before we tag v1.0.0?</p>
         <p>Best,<br/>Liam</p>
       </div>`,
-      plainText: "Hey Jordan & Maya, I just finished running the release profile check...",
+      plainText: "Hey Ahmed & Maya, I just finished running the release profile check...",
       headers: { "Authentication-Results": "spf=pass dkim=pass dmarc=pass" },
       date: NOW - 5 * HOUR,
       internalDate: NOW - 5 * HOUR,
@@ -1008,17 +1008,17 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       threadKey: "q4-release-review",
       from: { name: "Maya Patel", email: "maya.patel@northstar.studio" },
       to: [
-        { name: "Jordan Chen", email: "jordan.chen@northstar.studio" },
+        { name: "Ahmed", email: "ahmed@northstar.studio" },
         { name: "Liam Okafor", email: "liam.okafor@northstar.studio" },
       ],
       cc: [],
       bcc: [],
       replyTo: [],
       subject: "Poolb v1.0 desktop launch checklist & visual sign-off",
-      snippet: "Hey Jordan — the new dark-mode OKLab email transform looks crisp across Gmail and Outlook newsletters.",
+      snippet: "Hey Ahmed — the new dark-mode OKLab email transform looks crisp across Gmail and Outlook newsletters.",
       sanitizedHtml: `<div style="background:#ffffff;color:#1b1b1f;padding:24px;font-family:Inter,sans-serif;line-height:1.65;">
         <h2 style="margin-top:0;font-size:18px;color:#0f172a;">Visual QA Sign-Off Complete</h2>
-        <p>Hey Jordan,</p>
+        <p>Hey Ahmed,</p>
         <p>The new dark-mode <strong>OKLab email transform</strong> looks crisp across all 40 test newsletters and enterprise Outlook HTML tables — zero white flash on open and brand badges keep their exact chroma.</p>
         <table style="width:100%;border-collapse:collapse;margin:16px 0;font-size:13px;background:#f8fafc;border:1px solid #e2e8f0;">
           <thead>
@@ -1049,7 +1049,7 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
         <p>Are we good to lock the release branch for Thursday at 10 AM?</p>
         <p style="margin-bottom:0;">Cheers,<br/><strong>Maya Patel</strong> · Design Engineering</p>
       </div>`,
-      plainText: "Hey Jordan, The new dark-mode OKLab email transform looks crisp across all 40 test newsletters. Are we good to lock the release branch for Thursday at 10 AM?",
+      plainText: "Hey Ahmed, The new dark-mode OKLab email transform looks crisp across all 40 test newsletters. Are we good to lock the release branch for Thursday at 10 AM?",
       headers: { "Authentication-Results": "spf=pass dkim=pass dmarc=pass" },
       date: NOW - 14 * MIN,
       internalDate: NOW - 14 * MIN,
@@ -1116,14 +1116,14 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       references: [],
       threadKey: "design-crit-invite",
       from: { name: "Liam Okafor", email: "liam.okafor@northstar.studio" },
-      to: [{ name: "Jordan Chen", email: "jordan.chen@northstar.studio" }],
+      to: [{ name: "Ahmed", email: "ahmed@northstar.studio" }],
       cc: [],
       bcc: [],
       replyTo: [],
       subject: "Invitation: Architecture & Motion Polish Sync — Thu 2:00 PM",
       snippet: "You've been invited to Architecture & Motion Polish Sync.",
       sanitizedHtml: `<div style="background:#fff;color:#111;padding:20px;font-family:Inter,sans-serif;line-height:1.6;">
-        <p>Hi Jordan,</p>
+        <p>Hi Ahmed,</p>
         <p>Let's review the rail spring overshoot, swipe settle threshold, and multi-select deck transitions together.</p>
         <p>Agenda:</p>
         <ul>
@@ -1170,7 +1170,7 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
         organizer: { name: "Liam Okafor", email: "liam.okafor@northstar.studio" },
         attendees: [
           { email: "liam.okafor@northstar.studio", name: "Liam Okafor", status: "accepted", isOrganizer: true, isOptional: false, isSelf: false },
-          { email: "jordan.chen@northstar.studio", name: "Jordan Chen", status: "needs_action", isOrganizer: false, isOptional: false, isSelf: true },
+          { email: "ahmed@northstar.studio", name: "Ahmed", status: "needs_action", isOrganizer: false, isOptional: false, isSelf: true },
         ],
         myRsvp: "needs_action",
         recurrenceSummary: null,
@@ -1192,14 +1192,14 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       references: [],
       threadKey: "harbor-partnership",
       from: { name: "Elena Rostova", email: "elena.rostova@veridian.org" },
-      to: [{ name: "Jordan Chen", email: "jordan.chen@northstar.studio" }],
+      to: [{ name: "Ahmed", email: "ahmed@northstar.studio" }],
       cc: [],
       bcc: [],
       replyTo: [],
       subject: "Re: Security audit report — Rust core + MCP loopback review",
       snippet: "All 32 XSS and SSRF test vectors passed cleanly.",
       sanitizedHtml: `<div style="background:#ffffff;color:#111827;padding:22px;font-family:Inter,sans-serif;line-height:1.65;">
-        <p>Hi Jordan,</p>
+        <p>Hi Ahmed,</p>
         <p>Our independent review of <strong>Poolb Mail</strong>'s security boundaries wrapped up this morning:</p>
         <ul>
           <li><strong>HTML Sanitizer (ammonia):</strong> 32/32 XSS, form-injection, and punycode mismatch vectors neutralized.</li>
@@ -1265,19 +1265,19 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       references: [],
       threadKey: "tokyo-itinerary",
       from: { name: "Claire Moreau", email: "claire.moreau@atelier.demo" },
-      to: [{ name: "Jordan Chen", email: "jordan.personal@poolb.demo" }],
+      to: [{ name: "Ahmed", email: "ahmed@poolb.app" }],
       cc: [],
       bcc: [],
       replyTo: [],
       subject: "Re: Kyoto & Tokyo rail pass reservations",
-      snippet: "Bonjour Jordan! J'ai réservé les billets de Shinkansen pour mardi matin à 9h15.",
+      snippet: "Bonjour Ahmed! J'ai réservé les billets de Shinkansen pour mardi matin à 9h15.",
       sanitizedHtml: `<div style="background:#ffffff;color:#1c1917;padding:22px;font-family:Inter,sans-serif;line-height:1.65;">
-        <p>Bonjour Jordan!</p>
+        <p>Bonjour Ahmed!</p>
         <p>J'ai réservé les billets de Shinkansen pour mardi matin à 9h15 au départ de Tokyo Station. Tu préfères les sièges côté Mont Fuji (sièges E) ou côté couloir ?</p>
         <p>J'ai aussi trouvé un petit café torréfacteur près de Gion pour notre arrivée à Kyoto.</p>
         <p>À très vite,<br/>Claire</p>
       </div>`,
-      plainText: "Bonjour Jordan! J'ai réservé les billets de Shinkansen pour mardi matin à 9h15 au départ de Tokyo Station. Tu préfères les sièges côté Mont Fuji ?",
+      plainText: "Bonjour Ahmed! J'ai réservé les billets de Shinkansen pour mardi matin à 9h15 au départ de Tokyo Station. Tu préfères les sièges côté Mont Fuji ?",
       headers: {},
       date: NOW - 3 * HOUR,
       internalDate: NOW - 3 * HOUR,
@@ -1321,7 +1321,7 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       references: [],
       threadKey: "cloud-invoice-oct",
       from: { name: "Harbor Cloud Billing", email: "billing@harborcloud.demo" },
-      to: [{ name: "Jordan Chen", email: "jordan.chen@northstar.studio" }],
+      to: [{ name: "Ahmed", email: "ahmed@northstar.studio" }],
       cc: [],
       bcc: [],
       replyTo: [],
@@ -1389,7 +1389,7 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       references: [],
       threadKey: "systems-digest-412",
       from: { name: "Systems Weekly", email: "digest@systemsweekly.demo" },
-      to: [{ name: "Jordan Chen", email: "jordan.personal@poolb.demo" }],
+      to: [{ name: "Ahmed", email: "ahmed@poolb.app" }],
       cc: [],
       bcc: [],
       replyTo: [],
@@ -1444,7 +1444,7 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       references: [],
       threadKey: "github-mention-44",
       from: { name: "GitForge Notifications", email: "notifications@gitforge.demo" },
-      to: [{ name: "Jordan Chen", email: "jordan.personal@poolb.demo" }],
+      to: [{ name: "Ahmed", email: "ahmed@poolb.app" }],
       cc: [],
       bcc: [],
       replyTo: [],
@@ -1497,7 +1497,7 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       inReplyTo: null,
       references: [],
       threadKey: "q4-metrics-sent",
-      from: { name: "Jordan Chen", email: "jordan.chen@northstar.studio" },
+      from: { name: "Ahmed", email: "ahmed@northstar.studio" },
       to: [{ name: "Maya Patel", email: "maya.patel@northstar.studio" }],
       cc: [],
       bcc: [],
@@ -1507,7 +1507,7 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       sanitizedHtml: `<div style="background:#ffffff;color:#111;padding:20px;font-family:Inter,sans-serif;line-height:1.6;">
         <p>Hi Maya,</p>
         <p>Cold startup is measuring at 218 ms with 24 MB Rust core private bytes and 4.2 ms FTS5 queries on 50k messages. Ready to include in the release notes.</p>
-        <p>— Jordan</p>
+        <p>— Ahmed</p>
       </div>`,
       plainText: "Cold startup is measuring at 218 ms with 24 MB Rust core private bytes.",
       headers: {},
@@ -1547,7 +1547,7 @@ export const DEMO_DRAFTS: Draft[] = [
     id: "dft_1",
     accountId: "acc_work",
     aliasId: null,
-    from: { name: "Jordan Chen", email: "jordan.chen@northstar.studio" },
+    from: { name: "Ahmed", email: "ahmed@northstar.studio" },
     to: [{ name: "Elena Rostova", email: "elena.rostova@veridian.org" }],
     cc: [],
     bcc: [],
@@ -1603,7 +1603,7 @@ export const DEMO_CALENDAR_EVENTS: CalendarEvent[] = [
     attendees: [
       { email: "maya.patel@northstar.studio", name: "Maya Patel", status: "accepted", isOrganizer: true, isOptional: false, isSelf: false },
       { email: "liam.okafor@northstar.studio", name: "Liam Okafor", status: "accepted", isOrganizer: false, isOptional: false, isSelf: false },
-      { email: "jordan.chen@northstar.studio", name: "Jordan Chen", status: "accepted", isOrganizer: false, isOptional: false, isSelf: true },
+      { email: "ahmed@northstar.studio", name: "Ahmed", status: "accepted", isOrganizer: false, isOptional: false, isSelf: true },
     ],
     organizer: { name: "Maya Patel", email: "maya.patel@northstar.studio" },
     myRsvp: "accepted",
@@ -1666,7 +1666,7 @@ export const DEMO_CALENDAR_EVENTS: CalendarEvent[] = [
     recurrenceMasterId: null,
     attendees: [
       { email: "liam.okafor@northstar.studio", name: "Liam Okafor", status: "accepted", isOrganizer: true, isOptional: false, isSelf: false },
-      { email: "jordan.chen@northstar.studio", name: "Jordan Chen", status: "needs_action", isOrganizer: false, isOptional: false, isSelf: true },
+      { email: "ahmed@northstar.studio", name: "Ahmed", status: "needs_action", isOrganizer: false, isOptional: false, isSelf: true },
     ],
     organizer: { name: "Liam Okafor", email: "liam.okafor@northstar.studio" },
     myRsvp: "needs_action",
@@ -1904,11 +1904,11 @@ export const DEMO_SIGNATURES: SavedSignature[] = [
     accountId: "acc_work",
     name: "Studio Formal",
     pieces: [
-      { kind: "text", value: "Jordan Chen · Staff Product Lead", href: null },
+      { kind: "text", value: "Ahmed · Staff Product Lead", href: null },
       { kind: "link", value: "northstar.studio", href: "https://northstar.studio" },
     ],
-    html: `<div style="font-size:13px;line-height:1.5;"><strong>Jordan Chen</strong> · Staff Product Lead<br/><a href="https://northstar.studio">northstar.studio</a></div>`,
-    plainText: "Jordan Chen · Staff Product Lead\nnorthstar.studio",
+    html: `<div style="font-size:13px;line-height:1.5;"><strong>Ahmed</strong> · Staff Product Lead<br/><a href="https://northstar.studio">northstar.studio</a></div>`,
+    plainText: "Ahmed · Staff Product Lead\nnorthstar.studio",
     includeSeparator: true,
     updatedAt: NOW - 10 * DAY,
   },
@@ -1916,9 +1916,9 @@ export const DEMO_SIGNATURES: SavedSignature[] = [
     id: "sig_personal",
     accountId: "acc_personal",
     name: "Casual",
-    pieces: [{ kind: "text", value: "Best,\nJordan", href: null }],
-    html: `<div style="font-size:13px;">Best,<br/>Jordan</div>`,
-    plainText: "Best,\nJordan",
+    pieces: [{ kind: "text", value: "Best,\nAhmed", href: null }],
+    html: `<div style="font-size:13px;">Best,<br/>Ahmed</div>`,
+    plainText: "Best,\nAhmed",
     includeSeparator: false,
     updatedAt: NOW - 15 * DAY,
   },
@@ -2103,13 +2103,13 @@ export const DEMO_LANGUAGE_PACKS: LanguagePack[] = [
 export const DEMO_WRITING_PROFILE: WritingStyleProfile = {
   totalSamples: 142,
   globalGreeting: "Hi <Name>,",
-  globalSignOff: "— Jordan",
+  globalSignOff: "— Ahmed",
   skipsGreeting: false,
   medianWordCount: 44,
   topRecipients: [
-    { email: "maya.patel@northstar.studio", name: "Maya Patel", sampleCount: 38, greeting: "Hey Maya,", signOff: "Cheers, Jordan", skipsGreeting: false, medianWordCount: 36 },
+    { email: "maya.patel@northstar.studio", name: "Maya Patel", sampleCount: 38, greeting: "Hey Maya,", signOff: "Cheers, Ahmed", skipsGreeting: false, medianWordCount: 36 },
     { email: "liam.okafor@northstar.studio", name: "Liam Okafor", sampleCount: 29, greeting: null, signOff: "— J", skipsGreeting: true, medianWordCount: 28 },
-    { email: "elena.rostova@veridian.org", name: "Elena Rostova", sampleCount: 11, greeting: "Hi Elena,", signOff: "Best regards, Jordan", skipsGreeting: false, medianWordCount: 62 },
+    { email: "elena.rostova@veridian.org", name: "Elena Rostova", sampleCount: 11, greeting: "Hi Elena,", signOff: "Best regards, Ahmed", skipsGreeting: false, medianWordCount: 62 },
   ],
   ignoredRecipients: [],
   lastIndexedAt: NOW - 4 * HOUR,
@@ -2153,8 +2153,8 @@ export const DEMO_STORAGE_STATS: StorageStats = {
   totalBytes: 60_570_000,
   totalMessages: 5240,
   perAccount: [
-    { accountId: "acc_work", email: "jordan.chen@northstar.studio", messageCount: 1428, bodyBytes: 8_300_000, attachmentBytes: 16_000_000 },
-    { accountId: "acc_personal", email: "jordan.personal@poolb.demo", messageCount: 3812, bodyBytes: 10_120_000, attachmentBytes: 26_150_000 },
+    { accountId: "acc_work", email: "ahmed@northstar.studio", messageCount: 1428, bodyBytes: 8_300_000, attachmentBytes: 16_000_000 },
+    { accountId: "acc_personal", email: "ahmed@poolb.app", messageCount: 3812, bodyBytes: 10_120_000, attachmentBytes: 26_150_000 },
   ],
 };
 

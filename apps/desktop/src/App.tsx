@@ -1,6 +1,7 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { Mail } from "lucide-react";
 import { useAppStore } from "./stores/useAppStore";
+import { isTauriRuntime, transport } from "./lib/transport";
 import { cn } from "./lib/cn";
 import { eventToCombo, isEditableTarget, resolveBindings } from "./lib/shortcuts";
 import { TitleBar } from "./components/TitleBar";
@@ -10,16 +11,39 @@ import { MessageList } from "./components/MessageList";
 import { MinimalHome } from "./components/MinimalHome";
 import { ReaderPane } from "./components/ReaderPane";
 import { AiChatView } from "./components/AiChatView";
-import { AccountSheet } from "./components/AccountSheet";
-import { ComposeModal } from "./components/ComposeModal";
-import { SearchPalette } from "./components/SearchPalette";
-import { OnboardingTour } from "./components/OnboardingTour";
 import { NotchHud, TrayPopup, UndoToastStack } from "./components/AuxWindows";
 import { SparkleIcon } from "./components/BrandMark";
 import { StartupSplash } from "./components/StartupSplash";
 import { UpdateBanner } from "./components/UpdateBanner";
-import { BookmarksPage, CalendarPage, ContactsPage, NotesPage } from "./views";
-import { SettingsWindow } from "./settings/SettingsWindow";
+
+// Lazy-load secondary views & modals so cold startup parses <35% of total JS bundle.
+const AccountSheet = lazy(() =>
+  import("./components/AccountSheet").then((m) => ({ default: m.AccountSheet }))
+);
+const ComposeModal = lazy(() =>
+  import("./components/ComposeModal").then((m) => ({ default: m.ComposeModal }))
+);
+const SearchPalette = lazy(() =>
+  import("./components/SearchPalette").then((m) => ({ default: m.SearchPalette }))
+);
+const OnboardingTour = lazy(() =>
+  import("./components/OnboardingTour").then((m) => ({ default: m.OnboardingTour }))
+);
+const CalendarPage = lazy(() =>
+  import("./views/CalendarPage").then((m) => ({ default: m.CalendarPage }))
+);
+const ContactsPage = lazy(() =>
+  import("./views/ContactsPage").then((m) => ({ default: m.ContactsPage }))
+);
+const NotesPage = lazy(() =>
+  import("./views/NotesPage").then((m) => ({ default: m.NotesPage }))
+);
+const BookmarksPage = lazy(() =>
+  import("./views/BookmarksPage").then((m) => ({ default: m.BookmarksPage }))
+);
+const SettingsWindow = lazy(() =>
+  import("./settings/SettingsWindow").then((m) => ({ default: m.SettingsWindow }))
+);
 
 function getWindowRoute(): "main" | "notch" | "tray" | "settings" {
   if (typeof window === "undefined") return "main";
@@ -73,6 +97,42 @@ export const App: React.FC = () => {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  // Globally route every external link (<a href="https://...">, mailto:) and window.open("https://...")
+  // in Tauri WebView2 to the user's real default browser so every external popup/link works reliably.
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+
+    const onDocumentClick = (e: MouseEvent) => {
+      if (e.defaultPrevented) return;
+      const target = e.target as HTMLElement | null;
+      const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+      if (!anchor) return;
+      const href = anchor.getAttribute("href")?.trim();
+      if (!href) return;
+      if (/^(https?:\/\/|mailto:)/i.test(href)) {
+        e.preventDefault();
+        e.stopPropagation();
+        void transport.openExternalUrl(href);
+      }
+    };
+
+    const nativeOpen = window.open.bind(window);
+    window.open = ((url?: string | URL, target?: string, features?: string) => {
+      const str = typeof url === "string" ? url : url instanceof URL ? url.toString() : "";
+      if (/^(https?:\/\/|mailto:)/i.test(str)) {
+        void transport.openExternalUrl(str);
+        return null;
+      }
+      return nativeOpen(url, target, features);
+    }) as typeof window.open;
+
+    document.addEventListener("click", onDocumentClick, true);
+    return () => {
+      document.removeEventListener("click", onDocumentClick, true);
+      window.open = nativeOpen;
+    };
+  }, []);
 
   // Silent non-blocking GitHub Releases update check ~4s after cold start
   useEffect(() => {
@@ -139,7 +199,13 @@ export const App: React.FC = () => {
         else if (state.modals.settingsOpen) state.closeSettings();
         else if (state.modals.addAccountOpen) state.closeAddAccount();
         else if (state.modals.composeOpen) state.closeCompose();
-        else if (state.modals.onboardingOpen) state.setOnboardingOpen(false);
+        else if (state.modals.onboardingOpen) {
+          void state.updateSettings((s) => ({
+            ...s,
+            general: { ...s.general, welcomeTourCompleted: true },
+          }));
+          state.setOnboardingOpen(false);
+        }
         else if (state.modals.alertsOpen) state.setAlertsOpen(false);
         else if (state.modals.helpOpen) state.setHelpOpen(false);
         else if (state.selectedThreadIds.length > 1) state.clearSelection();
@@ -319,7 +385,9 @@ export const App: React.FC = () => {
   if (windowRoute === "settings") {
     return (
       <div className="h-screen w-screen overflow-hidden">
-        <SettingsWindow standalone />
+        <Suspense fallback={null}>
+          <SettingsWindow standalone />
+        </Suspense>
       </div>
     );
   }
@@ -352,19 +420,27 @@ export const App: React.FC = () => {
         {/* Main View Router */}
         {activeView === "calendar" ? (
           <div key="calendar" className="animate-view-in flex min-w-0 flex-1 overflow-hidden rounded-[10px]">
-            <CalendarPage />
+            <Suspense fallback={null}>
+              <CalendarPage />
+            </Suspense>
           </div>
         ) : activeView === "contacts" ? (
           <div key="contacts" className="animate-view-in flex min-w-0 flex-1 overflow-hidden rounded-[10px]">
-            <ContactsPage />
+            <Suspense fallback={null}>
+              <ContactsPage />
+            </Suspense>
           </div>
         ) : activeView === "notes" ? (
           <div key="notes" className="animate-view-in flex min-w-0 flex-1 overflow-hidden rounded-[10px]">
-            <NotesPage />
+            <Suspense fallback={null}>
+              <NotesPage />
+            </Suspense>
           </div>
         ) : activeView === "bookmarks" ? (
           <div key="bookmarks" className="animate-view-in flex min-w-0 flex-1 overflow-hidden rounded-[10px]">
-            <BookmarksPage />
+            <Suspense fallback={null}>
+              <BookmarksPage />
+            </Suspense>
           </div>
         ) : (
           /* Mail Workspace supporting all 4 Layout Modes */
@@ -488,12 +564,14 @@ export const App: React.FC = () => {
         )}
       </div>
 
-      {/* Modals & Floating Overlays */}
+      {/* Modals & Floating Overlays (lazy-loaded on demand) */}
       <UpdateBanner />
-      <AccountSheet />
-      <ComposeModal />
-      <SearchPalette />
-      <OnboardingTour />
+      <Suspense fallback={null}>
+        {modals.addAccountOpen && <AccountSheet />}
+        {modals.composeOpen && <ComposeModal />}
+        {modals.searchPaletteOpen && <SearchPalette />}
+        {modals.onboardingOpen && <OnboardingTour />}
+      </Suspense>
       <UndoToastStack />
 
       {modals.settingsOpen && (
@@ -507,10 +585,12 @@ export const App: React.FC = () => {
             className="animate-modal-in h-[min(680px,88vh)] w-[min(900px,92vw)] overflow-hidden rounded-[16px]"
             style={{ boxShadow: "var(--shadow-modal)" }}
           >
-            <SettingsWindow
-              onClose={closeSettings}
-              initialSection={modals.settingsInitialSection}
-            />
+            <Suspense fallback={null}>
+              <SettingsWindow
+                onClose={closeSettings}
+                initialSection={modals.settingsInitialSection}
+              />
+            </Suspense>
           </div>
         </div>
       )}

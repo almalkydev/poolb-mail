@@ -11,12 +11,10 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.99"
 license = "MIT"
-authors = ["Poolb Mail Contributors"]
-repository = "https://github.com/almalkydev/poolb-mail"
 
 [workspace.dependencies]
 # Internal workspace crates
@@ -29,7 +27,6 @@ poolb-mcp = { path = "crates/poolb-mcp" }
 # Async runtime
 tokio = { version = "1.54.2", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "signal", "fs"] }
 tokio-util = { version = "0.7.20", features = ["rt", "io"] }
-tokio-stream = "0.1.19"
 futures-util = "0.3.34"
 async-trait = "0.1.92"
 
@@ -39,7 +36,6 @@ ring = "0.17.14"
 rustls-platform-verifier = "0.7.1"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["ring", "tls12", "logging"] }
 argon2 = "0.6.0"
-aes-gcm = "0.11.1"
 chacha20poly1305 = "0.11.0"
 subtle = "2.6.1"
 zeroize = { version = "1.9.2", features = ["derive"] }
@@ -54,22 +50,18 @@ regex = "1.13.2"
 rusqlite = { version = "0.44.0", features = ["bundled", "modern_sqlite", "vtab", "functions", "backup", "serialize", "blob", "limits"] }
 lz4_flex = "0.14.2"
 moka = { version = "0.12.16", features = ["sync", "future"] }
-lru = "0.19.2"
 dashmap = "6.2.1"
 arc-swap = "1.9.5"
 memchr = "2.8.4"
 aho-corasick = "1.1.5"
-nucleo-matcher = "0.3.1"
 
 # Mail protocols
 async-imap = { version = "0.12.0", default-features = false, features = ["runtime-tokio", "compress"] }
 lettre = { version = "0.11.26", default-features = false, features = ["builder", "smtp-transport", "pool", "tokio1", "tokio1-rustls-tls", "ring"] }
 mail-parser = "1.0.6"
 mail-builder = "2.0.2"
-mail-auth = "0.17.2"
 calcard = "0.3.14"
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls-no-provider", "http2", "json", "stream", "gzip", "brotli", "multipart", "system-proxy"] }
-oauth2 = "5.0.0"
 governor = "0.10.4"
 backoff = { version = "0.4.0", features = ["tokio"] }
 
@@ -81,41 +73,26 @@ url = { version = "2.5.9", features = ["serde"] }
 # Secrets & OS
 keyring = { version = "3.6.3", default-features = false, features = ["windows-native"] }
 windows = "0.62.2"
-winrt-notification = "0.5.1"
 dirs = "7.0.0"
 
 # MCP & HTTP
-rmcp = { version = "3.16.0", default-features = false, features = ["server", "client", "macros", "transport-io", "transport-streamable-http-server", "transport-streamable-http-client-reqwest", "reqwest-tls-no-provider", "schemars"] }
 axum = "0.8.9"
-tower-http = { version = "0.7.1", features = ["cors", "limit", "trace"] }
 
 # Desktop shell
 tauri = { version = "2.13.1", features = ["tray-icon", "image-png", "image-ico", "protocol-asset"] }
 tauri-build = "2.8.1"
 window-vibrancy = "0.8.1"
-tauri-plugin-notification = "2.8.1"
-tauri-plugin-global-shortcut = "2.4.1"
-tauri-plugin-autostart = "2.7.0"
-tauri-plugin-opener = "2.7.3"
-tauri-plugin-dialog = "2.9.0"
-tauri-plugin-clipboard-manager = "2.5.0"
-tauri-plugin-single-instance = "2.5.5"
-tauri-plugin-window-state = "2.5.1"
-tauri-plugin-deep-link = "2.6.3"
 
 # Core / CLI / Types
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 ts-rs = { version = "12.0.1", features = ["serde-json-impl", "chrono-impl", "uuid-impl", "no-serde-warnings"] }
 thiserror = "2.0.21"
-anyhow = "1.0.105"
 tracing = "0.1.45"
 tracing-subscriber = { version = "0.3.24", features = ["env-filter", "json"] }
 clap = { version = "4.6.10", features = ["derive"] }
 uuid = { version = "1.29.3", features = ["v4", "v7", "serde"] }
 chrono = { version = "0.4.46", features = ["serde"] }
-compact_str = { version = "0.10.0", features = ["serde"] }
-smallvec = { version = "1.16.7", features = ["serde"] }
 bytes = { version = "1.12.2", features = ["serde"] }
 
 [profile.dev]

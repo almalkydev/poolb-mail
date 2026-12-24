@@ -353,10 +353,19 @@ impl MailEngine {
         OAuthLoopbackServer::start(cfg).await
     }
 
-    /// Persists a new mail account and stores its normalized password in `SecretVault`.
+    /// Persists a new mail account (or updates an existing matching email on re-authentication)
+    /// and stores its normalized password in `SecretVault`.
     pub async fn add_account(&self, req: &AddAccountRequest) -> PoolbResult<MailAccount> {
         let detected = self.providers.detect_with_mx(&req.email).await;
-        let account_id = new_id();
+        let normalized_email = req.email.trim().to_string();
+        let existing = self
+            .stores
+            .accounts
+            .list_accounts()
+            .await?
+            .into_iter()
+            .find(|a| a.email.eq_ignore_ascii_case(&normalized_email));
+        let account_id = existing.as_ref().map(|a| a.id.clone()).unwrap_or_else(new_id);
 
         if let Some(ref raw_pw) = req.password
             && !raw_pw.is_empty()
@@ -371,46 +380,91 @@ impl MailEngine {
                 .await?;
         }
 
-        let account = MailAccount {
-            id: account_id,
-            provider: req.provider,
-            auth_mode: req.auth_mode,
-            email: req.email.trim().to_string(),
-            display_name: req.display_name.clone().unwrap_or_default(),
-            account_name: req
-                .account_name
-                .clone()
-                .unwrap_or_else(|| req.email.trim().to_string()),
-            username: req
-                .username
-                .clone()
-                .unwrap_or_else(|| req.email.trim().to_string()),
-            imap_host: req.imap_host.clone().unwrap_or(detected.imap_host),
-            imap_port: req.imap_port.unwrap_or(detected.imap_port),
-            imap_tls: req.imap_tls.unwrap_or(detected.imap_tls),
-            smtp_host: req.smtp_host.clone().unwrap_or(detected.smtp_host),
-            smtp_port: req.smtp_port.unwrap_or(detected.smtp_port),
-            smtp_tls: req.smtp_tls.unwrap_or(detected.smtp_tls),
-            use_graph: false,
-            oauth_client_id_override: req.oauth_client_id_override.clone(),
-            oauth_tenant_id_override: req.oauth_tenant_id_override.clone(),
-            color_index: 0,
-            avatar_url: None,
-            enabled: true,
-            sort_order: 0,
-            workspace_ids: Vec::new(),
-            signature_id: None,
-            reply_signature_id: None,
-            default_alias_id: None,
-            aliases: Vec::new(),
-            default_calendar_id: None,
-            notification_mode: Default::default(),
-            unread_count: 0,
-            sync_state: AccountSyncState {
-                status: SyncStatus::Idle,
-                ..AccountSyncState::default()
-            },
-            created_at: now_ms(),
+        let use_graph =
+            req.provider == MailProvider::Outlook && req.auth_mode == AuthMode::OAuth2Pkce;
+
+        let account = if let Some(mut prev) = existing {
+            prev.provider = req.provider;
+            prev.auth_mode = req.auth_mode;
+            prev.use_graph = use_graph;
+            if let Some(dn) = req.display_name.clone().filter(|s| !s.is_empty()) {
+                prev.display_name = dn;
+            }
+            if let Some(an) = req.account_name.clone().filter(|s| !s.is_empty()) {
+                prev.account_name = an;
+            }
+            if let Some(u) = req.username.clone().filter(|s| !s.is_empty()) {
+                prev.username = u;
+            }
+            if let Some(h) = req.imap_host.clone().filter(|s| !s.is_empty()) {
+                prev.imap_host = h;
+            }
+            if let Some(p) = req.imap_port {
+                prev.imap_port = p;
+            }
+            if let Some(t) = req.imap_tls {
+                prev.imap_tls = t;
+            }
+            if let Some(h) = req.smtp_host.clone().filter(|s| !s.is_empty()) {
+                prev.smtp_host = h;
+            }
+            if let Some(p) = req.smtp_port {
+                prev.smtp_port = p;
+            }
+            if let Some(t) = req.smtp_tls {
+                prev.smtp_tls = t;
+            }
+            if req.oauth_client_id_override.is_some() {
+                prev.oauth_client_id_override = req.oauth_client_id_override.clone();
+            }
+            if req.oauth_tenant_id_override.is_some() {
+                prev.oauth_tenant_id_override = req.oauth_tenant_id_override.clone();
+            }
+            prev.sync_state.status = SyncStatus::Idle;
+            prev.sync_state.last_error = None;
+            prev
+        } else {
+            MailAccount {
+                id: account_id,
+                provider: req.provider,
+                auth_mode: req.auth_mode,
+                email: normalized_email.clone(),
+                display_name: req.display_name.clone().unwrap_or_default(),
+                account_name: req
+                    .account_name
+                    .clone()
+                    .unwrap_or_else(|| normalized_email.clone()),
+                username: req
+                    .username
+                    .clone()
+                    .unwrap_or_else(|| normalized_email.clone()),
+                imap_host: req.imap_host.clone().unwrap_or(detected.imap_host),
+                imap_port: req.imap_port.unwrap_or(detected.imap_port),
+                imap_tls: req.imap_tls.unwrap_or(detected.imap_tls),
+                smtp_host: req.smtp_host.clone().unwrap_or(detected.smtp_host),
+                smtp_port: req.smtp_port.unwrap_or(detected.smtp_port),
+                smtp_tls: req.smtp_tls.unwrap_or(detected.smtp_tls),
+                use_graph,
+                oauth_client_id_override: req.oauth_client_id_override.clone(),
+                oauth_tenant_id_override: req.oauth_tenant_id_override.clone(),
+                color_index: 0,
+                avatar_url: None,
+                enabled: true,
+                sort_order: 0,
+                workspace_ids: Vec::new(),
+                signature_id: None,
+                reply_signature_id: None,
+                default_alias_id: None,
+                aliases: Vec::new(),
+                default_calendar_id: None,
+                notification_mode: Default::default(),
+                unread_count: 0,
+                sync_state: AccountSyncState {
+                    status: SyncStatus::Idle,
+                    ..AccountSyncState::default()
+                },
+                created_at: now_ms(),
+            }
         };
 
         self.stores.accounts.upsert_account(&account).await?;
@@ -484,20 +538,21 @@ impl MailEngine {
             }
         };
 
-        let imap_res = ImapClient::test_connection(
-            &account.imap_host,
-            account.imap_port,
-            account.imap_tls,
-            &imap_auth,
-        )
-        .await;
-        let smtp_res = SmtpSender::test_connection(
-            &account.smtp_host,
-            account.smtp_port,
-            account.smtp_tls,
-            &smtp_auth,
-        )
-        .await;
+        // Run IMAP and SMTP connectivity checks concurrently to cut sign-in wait time in half.
+        let (imap_res, smtp_res) = tokio::join!(
+            ImapClient::test_connection(
+                &account.imap_host,
+                account.imap_port,
+                account.imap_tls,
+                &imap_auth,
+            ),
+            SmtpSender::test_connection(
+                &account.smtp_host,
+                account.smtp_port,
+                account.smtp_tls,
+                &smtp_auth,
+            ),
+        );
 
         let graph_fallback = account.provider == MailProvider::Outlook
             && imap_res
@@ -507,9 +562,12 @@ impl MailEngine {
 
         let error = match (&imap_res, &smtp_res) {
             (Ok(_), Ok(true)) => None,
-            (Err(e), _) => Some(e.to_string()),
-            (_, Err(e)) => Some(e.to_string()),
-            (_, Ok(false)) => Some("SMTP server rejected connection test".to_string()),
+            (Err(e), _) => Some(friendly_connection_error(account.provider, "IMAP", &e.to_string())),
+            (_, Err(e)) => Some(friendly_connection_error(account.provider, "SMTP", &e.to_string())),
+            (_, Ok(false)) => Some(format!(
+                "{} SMTP rejected sign-in. Double-check your app password and server port.",
+                account.provider.display_name()
+            )),
         };
 
         TestAccountConnectionResponse {
@@ -657,4 +715,43 @@ impl MailEngine {
         self.events
             .emit(AppEvent::AccountSyncStatus { account_id, state });
     }
+}
+
+/// Translates raw IMAP/SMTP network or auth failures into actionable plain-English hints.
+fn friendly_connection_error(provider: MailProvider, proto: &str, raw: &str) -> String {
+    let lower = raw.to_ascii_lowercase();
+    if lower.contains("application-specific password")
+        || lower.contains("app password")
+        || lower.contains("authenticationfailed")
+        || lower.contains("invalid credentials")
+        || lower.contains("535")
+        || lower.contains("login failed")
+        || lower.contains("authentication failed")
+    {
+        return match provider {
+            MailProvider::Gmail => "Google rejected sign-in. Make sure 2-Step Verification is enabled and paste a 16-character Google App Password (not your regular password).".to_string(),
+            MailProvider::ICloud => "iCloud rejected sign-in. Generate an app-specific password at account.apple.com and paste it with hyphens included.".to_string(),
+            MailProvider::Outlook => "Microsoft rejected sign-in. For personal Outlook/Hotmail accounts, use Sign in with Microsoft (OAuth2) or verify IMAP + app password access.".to_string(),
+            MailProvider::Yahoo | MailProvider::Aol => format!("{} rejected sign-in. Generate an App Password in your account security settings instead of your normal password.", provider.display_name()),
+            MailProvider::Fastmail => "Fastmail rejected sign-in. Create an App Password with IMAP + SMTP access in Settings -> Privacy & Security -> Integrations.".to_string(),
+            MailProvider::Zoho => "Zoho rejected sign-in. Enable IMAP access in Zoho Mail settings and use an App-Specific Password if 2FA is active.".to_string(),
+            MailProvider::Other => format!("{proto} rejected these credentials. Double-check your username, password, and server settings."),
+        };
+    }
+    if lower.contains("timed out") || lower.contains("timeout") {
+        return format!(
+            "{proto} server timed out. Check your internet connection or try port 993 (IMAP) / 465 or 587 (SMTP)."
+        );
+    }
+    if lower.contains("connection refused") || lower.contains("failed to lookup") || lower.contains("dns") {
+        return format!(
+            "Could not reach the {proto} server. Verify the server hostname and port."
+        );
+    }
+    if lower.contains("tls") || lower.contains("certificate") || lower.contains("handshake") {
+        return format!(
+            "TLS handshake failed on {proto}. Verify whether this server uses Implicit TLS (993/465) or STARTTLS (143/587)."
+        );
+    }
+    format!("{proto} connection failed: {raw}")
 }
