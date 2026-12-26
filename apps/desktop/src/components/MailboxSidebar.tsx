@@ -122,6 +122,24 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
         <button
           type="button"
           onClick={() => openCompose()}
+          onContextMenu={(e) =>
+            openContextMenu(e, [
+              { kind: "header", id: "hdr-compose-btn", label: "Compose" },
+              {
+                id: "cmp-new",
+                label: "New Email",
+                icon: <SquarePen size={13.5} />,
+                shortcut: "Ctrl+N",
+                onSelect: () => openCompose(),
+              },
+              {
+                id: "cmp-drafts",
+                label: "Open Drafts",
+                icon: <FileText size={13.5} />,
+                onSelect: () => selectMailbox("drafts"),
+              },
+            ])
+          }
           className="flex h-[40px] flex-1 items-center justify-between rounded-[20px] px-3.5 text-[13.5px] font-semibold transition-all active:scale-[0.98] hover:opacity-90"
           style={{
             backgroundColor: "var(--compose-bg)",
@@ -150,6 +168,33 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
           <button
             type="button"
             onClick={() => setRightPaneMode(rightPaneMode === "ai" ? "reader" : "ai")}
+            onContextMenu={(e) =>
+              openContextMenu(e, [
+                { kind: "header", id: "hdr-ai-btn", label: "Ask AI" },
+                {
+                  id: "ai-toggle",
+                  label: rightPaneMode === "ai" ? "Switch to Reader" : "Open Ask AI",
+                  icon: <SparkleIcon size={13.5} />,
+                  shortcut: "Ctrl+J",
+                  onSelect: () => setRightPaneMode(rightPaneMode === "ai" ? "reader" : "ai"),
+                },
+                {
+                  id: "ai-new-chat",
+                  label: "New AI Chat",
+                  icon: <Plus size={13.5} />,
+                  onSelect: () => {
+                    setRightPaneMode("ai");
+                    useAppStore.getState().newAiSession();
+                  },
+                },
+                {
+                  id: "ai-settings",
+                  label: "AI Provider Settings…",
+                  icon: <Settings size={13.5} />,
+                  onSelect: () => openSettings("ai_providers"),
+                },
+              ])
+            }
             title="Ask AI (Ctrl+J)"
             className={cn(
               "inline-flex h-[40px] w-[40px] shrink-0 items-center justify-center rounded-full transition-all active:scale-95",

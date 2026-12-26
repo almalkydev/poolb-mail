@@ -1499,8 +1499,8 @@ impl Default for AboutInfo {
             version: env!("CARGO_PKG_VERSION").to_string(),
             target_os: std::env::consts::OS.to_string(),
             license: "MIT".to_string(),
-            website_url: "https://poolb.app".to_string(),
-            repository_url: "https://github.com/poolb-mail/poolb-mail".to_string(),
+            website_url: "https://poolb.email".to_string(),
+            repository_url: "https://github.com/almalkydev/poolb-mail".to_string(),
         }
     }
 }

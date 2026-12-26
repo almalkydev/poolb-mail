@@ -387,10 +387,10 @@ export function createDefaultSettings(): AppSettings {
 
 export const DEMO_ABOUT: AboutInfo = {
   appName: "Poolb Mail",
-  version: "1.0.0",
+  version: "1.0.2",
   targetOs: "windows",
   license: "MIT",
-  websiteUrl: "https://poolb.app",
+  websiteUrl: "https://poolb.email",
   repositoryUrl: "https://github.com/almalkydev/poolb-mail",
 };
 
@@ -592,10 +592,10 @@ export const DEMO_ACCOUNTS: MailAccount[] = [
     id: "acc_personal",
     provider: "gmail",
     authMode: "o_auth2_pkce",
-    email: "ahmed@poolb.app",
+    email: "ahmed@poolb.email",
     displayName: "Ahmed",
     accountName: "Personal Gmail",
-    username: "ahmed@poolb.app",
+    username: "ahmed@poolb.email",
     imapHost: "imap.gmail.com",
     imapPort: 993,
     imapTls: "implicit_tls",
@@ -800,7 +800,7 @@ export const DEMO_THREADS: Thread[] = [
     snippet: "Bonjour Ahmed! J'ai réservé les billets de Shinkansen pour mardi matin à 9h15. Tu préfères côté Mont Fuji?",
     participants: [
       { name: "Claire Moreau", email: "claire.moreau@atelier.demo" },
-      { name: "Ahmed", email: "ahmed@poolb.app" },
+      { name: "Ahmed", email: "ahmed@poolb.email" },
     ],
     lastSender: { name: "Claire Moreau", email: "claire.moreau@atelier.demo" },
     messageCount: 2,
@@ -1265,7 +1265,7 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       references: [],
       threadKey: "tokyo-itinerary",
       from: { name: "Claire Moreau", email: "claire.moreau@atelier.demo" },
-      to: [{ name: "Ahmed", email: "ahmed@poolb.app" }],
+      to: [{ name: "Ahmed", email: "ahmed@poolb.email" }],
       cc: [],
       bcc: [],
       replyTo: [],
@@ -1389,7 +1389,7 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       references: [],
       threadKey: "systems-digest-412",
       from: { name: "Systems Weekly", email: "digest@systemsweekly.demo" },
-      to: [{ name: "Ahmed", email: "ahmed@poolb.app" }],
+      to: [{ name: "Ahmed", email: "ahmed@poolb.email" }],
       cc: [],
       bcc: [],
       replyTo: [],
@@ -1444,7 +1444,7 @@ export const DEMO_MESSAGES: Record<string, Message[]> = {
       references: [],
       threadKey: "github-mention-44",
       from: { name: "GitForge Notifications", email: "notifications@gitforge.demo" },
-      to: [{ name: "Ahmed", email: "ahmed@poolb.app" }],
+      to: [{ name: "Ahmed", email: "ahmed@poolb.email" }],
       cc: [],
       bcc: [],
       replyTo: [],
@@ -2154,7 +2154,7 @@ export const DEMO_STORAGE_STATS: StorageStats = {
   totalMessages: 5240,
   perAccount: [
     { accountId: "acc_work", email: "ahmed@northstar.studio", messageCount: 1428, bodyBytes: 8_300_000, attachmentBytes: 16_000_000 },
-    { accountId: "acc_personal", email: "ahmed@poolb.app", messageCount: 3812, bodyBytes: 10_120_000, attachmentBytes: 26_150_000 },
+    { accountId: "acc_personal", email: "ahmed@poolb.email", messageCount: 3812, bodyBytes: 10_120_000, attachmentBytes: 26_150_000 },
   ],
 };
 

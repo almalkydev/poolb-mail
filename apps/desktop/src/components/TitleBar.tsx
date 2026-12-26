@@ -21,6 +21,7 @@ import { cn } from "../lib/cn";
 import { formatRelativeTime, formatSyncAgo } from "../lib/format";
 import { isTauriRuntime } from "../lib/transport";
 import { PoolbLockup } from "./BrandMark";
+import { openContextMenu } from "./ContextMenu";
 
 export const TitleBar: React.FC = () => {
   const settings = useAppStore((s) => s.settings);
@@ -79,6 +80,34 @@ export const TitleBar: React.FC = () => {
             setActiveView("mail");
             setActiveWorkspace(null);
           }}
+          onContextMenu={(e) =>
+            openContextMenu(e, [
+              { kind: "header", id: "hdr-brand", label: "Poolb Mail" },
+              {
+                id: "brand-home",
+                label: "All Accounts Inbox",
+                icon: <Inbox size={13.5} />,
+                onSelect: () => {
+                  setActiveView("mail");
+                  setActiveWorkspace(null);
+                },
+              },
+              {
+                id: "brand-sync",
+                label: "Sync All Accounts",
+                icon: <RefreshCw size={13.5} />,
+                onSelect: () => void syncNow(),
+              },
+              { kind: "separator", id: "sep-brand" },
+              {
+                id: "brand-settings",
+                label: "Settings",
+                icon: <Settings size={13.5} />,
+                shortcut: "Ctrl+,",
+                onSelect: () => openSettings(),
+              },
+            ])
+          }
           title="poolb — Back to All Accounts"
           className="press-scale inline-flex h-[28px] items-center rounded-[7px] px-1.5 text-[var(--text-primary)] hover:bg-[var(--fill-hover)] transition-colors"
         >
@@ -94,6 +123,23 @@ export const TitleBar: React.FC = () => {
         <button
           type="button"
           onClick={toggleSidebar}
+          onContextMenu={(e) =>
+            openContextMenu(e, [
+              { kind: "header", id: "hdr-sidebar-btn", label: "Sidebar" },
+              {
+                id: "sb-toggle",
+                label: "Toggle Sidebar",
+                icon: <PanelLeft size={13.5} />,
+                onSelect: toggleSidebar,
+              },
+              {
+                id: "sb-layout",
+                label: "Layout Settings…",
+                icon: <Settings size={13.5} />,
+                onSelect: () => openSettings("layout"),
+              },
+            ])
+          }
           title="Toggle Sidebar"
           className="inline-flex h-[28px] w-[30px] items-center justify-center rounded-[7px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors"
         >
@@ -140,6 +186,23 @@ export const TitleBar: React.FC = () => {
         <button
           type="button"
           onClick={() => void syncNow()}
+          onContextMenu={(e) =>
+            openContextMenu(e, [
+              { kind: "header", id: "hdr-sync", label: "Mail Sync" },
+              {
+                id: "sync-now",
+                label: "Sync All Accounts Now",
+                icon: <RefreshCw size={13.5} />,
+                onSelect: () => void syncNow(),
+              },
+              {
+                id: "sync-settings",
+                label: "Account & Sync Settings…",
+                icon: <Settings size={13.5} />,
+                onSelect: () => openSettings("accounts"),
+              },
+            ])
+          }
           title="Sync all accounts (Ctrl+Shift+N)"
           className="inline-flex items-center gap-1.5 rounded-full px-2 py-1 text-[11.5px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors"
         >
@@ -159,6 +222,30 @@ export const TitleBar: React.FC = () => {
         <button
           type="button"
           onClick={() => setActiveWorkspace(null)}
+          onContextMenu={(e) =>
+            openContextMenu(e, [
+              { kind: "header", id: "hdr-all-acc", label: "All Accounts" },
+              {
+                id: "ws-all-open",
+                label: "Show All Accounts",
+                icon: <Inbox size={13.5} />,
+                onSelect: () => setActiveWorkspace(null),
+              },
+              {
+                id: "ws-all-read",
+                label: "Mark All as Read",
+                icon: <CheckCheck size={13.5} />,
+                disabled: totalUnread === 0,
+                onSelect: () => void markAllAsRead(),
+              },
+              {
+                id: "ws-manage",
+                label: "Manage Workspaces…",
+                icon: <Settings size={13.5} />,
+                onSelect: () => openSettings("workspaces"),
+              },
+            ])
+          }
           className={cn(
             "inline-flex h-[26px] items-center gap-1.5 rounded-full px-3 text-[12px] font-medium transition-all duration-200",
             activeWorkspaceId === null
@@ -168,8 +255,8 @@ export const TitleBar: React.FC = () => {
         >
           <span>All Accounts</span>
           {settings.workspaces.allAccountsShowUnread && totalUnread > 0 && (
-            <span className="rounded-full bg-[var(--fill-pill)] px-1.5 py-0.2 text-[10.5px] font-semibold tabular-nums text-[var(--text-secondary)]">
-              {totalUnread}
+            <span className="rounded-full bg-[var(--fill-pill)] px-1.5 py-0.2 text-[10.5px] font-semibold leading-none tabular-nums text-[var(--text-secondary)]">
+              {totalUnread > 999 ? "999+" : totalUnread}
             </span>
           )}
         </button>
@@ -184,6 +271,23 @@ export const TitleBar: React.FC = () => {
               key={ws.id}
               type="button"
               onClick={() => setActiveWorkspace(ws.id)}
+              onContextMenu={(e) =>
+                openContextMenu(e, [
+                  { kind: "header", id: `hdr-ws-${ws.id}`, label: ws.name },
+                  {
+                    id: `ws-open-${ws.id}`,
+                    label: `Switch to ${ws.name}`,
+                    icon: <Inbox size={13.5} />,
+                    onSelect: () => setActiveWorkspace(ws.id),
+                  },
+                  {
+                    id: `ws-cfg-${ws.id}`,
+                    label: "Manage Workspaces…",
+                    icon: <Settings size={13.5} />,
+                    onSelect: () => openSettings("workspaces"),
+                  },
+                ])
+              }
               className={cn(
                 "inline-flex h-[26px] items-center gap-1.5 rounded-full px-2.5 text-[12px] font-medium transition-all duration-200",
                 active
@@ -194,8 +298,8 @@ export const TitleBar: React.FC = () => {
               <span className="text-[12px] leading-none">{ws.icon}</span>
               <span>{ws.name}</span>
               {ws.showUnreadCount && unread > 0 && (
-                <span className="rounded-full bg-[var(--fill-pill)] px-1.5 text-[10.5px] font-semibold tabular-nums text-[var(--text-secondary)]">
-                  {unread}
+                <span className="rounded-full bg-[var(--fill-pill)] px-1.5 text-[10.5px] font-semibold leading-none tabular-nums text-[var(--text-secondary)]">
+                  {unread > 999 ? "999+" : unread}
                 </span>
               )}
             </button>
@@ -215,6 +319,33 @@ export const TitleBar: React.FC = () => {
               setHelpOpen(false);
               if (next) markAlertsRead();
             }}
+            onContextMenu={(e) =>
+              openContextMenu(e, [
+                { kind: "header", id: "hdr-bell", label: "Notifications" },
+                {
+                  id: "bell-open",
+                  label: alertsOpen ? "Hide Notifications" : "View Notifications",
+                  icon: <Bell size={13.5} />,
+                  onSelect: () => {
+                    setAlertsOpen(!alertsOpen);
+                    setHelpOpen(false);
+                  },
+                },
+                {
+                  id: "bell-mark-read",
+                  label: "Mark All as Read",
+                  icon: <CheckCheck size={13.5} />,
+                  disabled: totalUnread === 0 && alerts.length === 0,
+                  onSelect: () => void markAllAsRead(),
+                },
+                {
+                  id: "bell-settings",
+                  label: "Notification Settings…",
+                  icon: <Settings size={13.5} />,
+                  onSelect: () => openSettings("notifications"),
+                },
+              ])
+            }
             title="Notifications & Alerts"
             className={cn(
               "relative inline-flex h-[28px] w-[28px] items-center justify-center rounded-[7px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors",

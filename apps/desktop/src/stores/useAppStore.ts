@@ -500,16 +500,11 @@ export const useAppStore = create<AppState>((set, get) => ({
       });
     }
 
-    // Load inbox threads immediately so the first visible screen is populated right away.
-    await get().refreshThreads();
-
-    // Phase 2 (Deferred Idle Hydration): hydrate AI provider catalog (CLI PATH probes + vault),
-    // chat sessions, drafts, calendar, contacts, notes, bookmarks, and updater status after the
-    // startup splash finishes painting so laptop CPUs/GPUs stay completely hitch-free.
-    const hydrateSecondary = () => {
+    // Phase 2A (Immediate Local SQLite Hydration): load Drafts, Calendar, Contacts, Notes, and
+    // Bookmarks right away in parallel with inbox threads so every secondary tab is pre-populated
+    // on fresh start without waiting for slow AI CLI PATH probes.
+    const hydrateLocalViews = () => {
       void Promise.allSettled([
-        transport.listAiProviders(),
-        transport.listAiSessions(),
         transport.listDrafts(),
         transport.listCalendars(),
         transport.listContacts(),
@@ -520,18 +515,31 @@ export const useAppStore = create<AppState>((set, get) => ({
           endMs: now + 60 * 86_400_000,
           calendarIds: null,
         }),
-        transport.updaterGetStatus(),
       ]).then((results) => {
-        const [pRes, sRes, dRes, cRes, coRes, nRes, bRes, evRes, upRes] = results;
+        const [dRes, cRes, coRes, nRes, bRes, evRes] = results;
         set((st) => ({
-          aiProviders: pRes.status === "fulfilled" ? pRes.value : st.aiProviders,
-          aiSessions: sRes.status === "fulfilled" ? sRes.value : st.aiSessions,
           drafts: dRes.status === "fulfilled" ? dRes.value : st.drafts,
           calendars: cRes.status === "fulfilled" ? cRes.value : st.calendars,
           contacts: coRes.status === "fulfilled" ? coRes.value : st.contacts,
           notes: nRes.status === "fulfilled" ? nRes.value : st.notes,
           bookmarks: bRes.status === "fulfilled" ? bRes.value : st.bookmarks,
           calendarEvents: evRes.status === "fulfilled" ? evRes.value : st.calendarEvents,
+        }));
+      });
+    };
+
+    // Phase 2B (Deferred Background Probes): AI CLI PATH checks, chat sessions, and updater status
+    // run independently so they never block Mail or secondary tabs.
+    const hydrateBackgroundServices = () => {
+      void Promise.allSettled([
+        transport.listAiProviders(),
+        transport.listAiSessions(),
+        transport.updaterGetStatus(),
+      ]).then((results) => {
+        const [pRes, sRes, upRes] = results;
+        set((st) => ({
+          aiProviders: pRes.status === "fulfilled" ? pRes.value : st.aiProviders,
+          aiSessions: sRes.status === "fulfilled" ? sRes.value : st.aiSessions,
           updateState:
             upRes.status === "fulfilled"
               ? {
@@ -546,10 +554,15 @@ export const useAppStore = create<AppState>((set, get) => ({
     };
 
     if (typeof window !== "undefined") {
-      window.setTimeout(hydrateSecondary, 350);
+      window.setTimeout(hydrateLocalViews, 30);
+      window.setTimeout(hydrateBackgroundServices, 300);
     } else {
-      hydrateSecondary();
+      hydrateLocalViews();
+      hydrateBackgroundServices();
     }
+
+    // Load inbox threads immediately so the first visible screen is populated right away.
+    await get().refreshThreads();
   },
 
   updateSettings: async (updater) => {

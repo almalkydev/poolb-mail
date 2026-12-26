@@ -1878,7 +1878,7 @@ pub async fn send_test_notification(state: S<'_>) -> CmdResult<()> {
         message_id: String::new(),
         title: "Poolb Mail Test Notification".into(),
         body: "Interactive notifications and the tracker shield are active.".into(),
-        sender_email: "notifications@poolb.app".into(),
+        sender_email: "notifications@poolb.email".into(),
         actions: vec![NotchAction::Archive, NotchAction::MarkRead, NotchAction::Delete],
     });
     Ok(())

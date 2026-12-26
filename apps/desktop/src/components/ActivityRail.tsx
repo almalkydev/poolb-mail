@@ -2,10 +2,14 @@ import React, { useState } from "react";
 import {
   Bookmark,
   Calendar,
+  CheckCheck,
   Clock,
   Inbox,
   Plus,
+  RefreshCw,
   Settings,
+  Sparkles,
+  SquarePen,
   Star,
   StickyNote,
   Timer,
@@ -15,6 +19,7 @@ import { useAppStore, type ActiveView } from "../stores/useAppStore";
 import { cn } from "../lib/cn";
 import { AVATAR_PALETTE, getInitials } from "../lib/format";
 import { ProviderBadge } from "./BrandMark";
+import { openContextMenu, type ContextMenuItem } from "./ContextMenu";
 
 export const ActivityRail: React.FC = () => {
   const settings = useAppStore((s) => s.settings);
@@ -32,8 +37,11 @@ export const ActivityRail: React.FC = () => {
   const setActiveAccount = useAppStore((s) => s.setActiveAccount);
   const selectMailbox = useAppStore((s) => s.selectMailbox);
   const openAddAccount = useAppStore((s) => s.openAddAccount);
+  const openCompose = useAppStore((s) => s.openCompose);
   const openSettings = useAppStore((s) => s.openSettings);
   const setOnboardingOpen = useAppStore((s) => s.setOnboardingOpen);
+  const markAllAsRead = useAppStore((s) => s.markAllAsRead);
+  const syncNow = useAppStore((s) => s.syncNow);
 
   const [draggedAccountId, setDraggedAccountId] = useState<string | null>(null);
 
@@ -129,14 +137,69 @@ export const ActivityRail: React.FC = () => {
       style={{ backgroundColor: "var(--surface-frame)" }}
     >
       {/* Top View Shortcuts */}
-      <div className="flex w-full flex-col items-center gap-1.5">
+      <div className="flex w-full flex-col items-center gap-1.5 pt-1">
         {navItems.map((item) => {
           const Icon = item.icon;
+          const buildNavContextItems = (): ContextMenuItem[] => {
+            if (item.key === "inbox") {
+              return [
+                { kind: "header", id: "hdr-rail-inbox", label: "All Inboxes" },
+                {
+                  id: "rail-open-inbox",
+                  label: "Open All Inboxes",
+                  icon: <Inbox size={13.5} />,
+                  onSelect: item.onClick,
+                },
+                {
+                  id: "rail-mark-all-read",
+                  label: "Mark All as Read",
+                  icon: <CheckCheck size={13.5} />,
+                  disabled: totalUnread === 0,
+                  onSelect: () => void markAllAsRead(),
+                },
+                {
+                  id: "rail-sync-all",
+                  label: "Sync All Accounts",
+                  icon: <RefreshCw size={13.5} />,
+                  onSelect: () => void syncNow(),
+                },
+                { kind: "separator", id: "sep-rail-inb" },
+                {
+                  id: "rail-compose",
+                  label: "New Email",
+                  icon: <SquarePen size={13.5} />,
+                  shortcut: "Ctrl+N",
+                  onSelect: () => openCompose(),
+                },
+              ];
+            }
+            return [
+              { kind: "header", id: `hdr-rail-${item.key}`, label: item.label },
+              {
+                id: `rail-open-${item.key}`,
+                label: `Open ${item.label}`,
+                icon: <Icon size={13.5} />,
+                onSelect: item.onClick,
+              },
+              {
+                id: `rail-sidebar-cfg-${item.key}`,
+                label: "Customize Rail Shortcuts…",
+                icon: <Settings size={13.5} />,
+                onSelect: () => openSettings("sidebar"),
+              },
+            ];
+          };
           return (
             <button
               key={item.key}
               type="button"
               onClick={item.onClick}
+              onContextMenu={(e) =>
+                openContextMenu(e, buildNavContextItems(), {
+                  anchor: "element",
+                  placement: "right-start",
+                })
+              }
               title={item.label}
               data-active={item.active}
               className={cn(
@@ -157,7 +220,10 @@ export const ActivityRail: React.FC = () => {
               >
                 <Icon size={18} strokeWidth={1.75} />
                 {item.badge !== undefined && (
-                  <span className="absolute -right-1 -top-1 flex h-[16px] min-w-[16px] items-center justify-center rounded-full bg-[var(--palette-red)] px-1 text-[10px] font-bold text-white tabular-nums">
+                  <span
+                    className="pointer-events-none absolute -right-1.5 -top-1.5 z-10 inline-flex h-[16px] min-w-[16px] items-center justify-center rounded-full bg-[var(--palette-red)] px-1 text-[10px] font-bold leading-none text-white tabular-nums ring-2"
+                    style={{ ["--tw-ring-color" as string]: "var(--surface-frame)" }}
+                  >
                     {item.badge > 99 ? "99+" : item.badge}
                   </span>
                 )}
@@ -173,8 +239,8 @@ export const ActivityRail: React.FC = () => {
         style={{ backgroundColor: "var(--border-separator)" }}
       />
 
-      {/* Account Tiles (scrollable if many) */}
-      <div className="flex w-full flex-1 flex-col items-center gap-2 overflow-y-auto py-0.5">
+      {/* Account Tiles (generous py-2 headroom so top unread badges never clip) */}
+      <div className="flex w-full flex-1 flex-col items-center gap-2.5 overflow-y-auto px-1 py-2">
         {visibleAccounts.map((acc) => {
           const active = activeView === "mail" && activeAccountId === acc.id;
           const color = AVATAR_PALETTE[acc.colorIndex % AVATAR_PALETTE.length];
@@ -186,6 +252,47 @@ export const ActivityRail: React.FC = () => {
               onDragStart={() => setDraggedAccountId(acc.id)}
               onDragEnd={() => setDraggedAccountId(null)}
               onClick={() => setActiveAccount(active ? null : acc.id)}
+              onContextMenu={(e) =>
+                openContextMenu(
+                  e,
+                  [
+                    { kind: "header", id: `hdr-acc-${acc.id}`, label: acc.email },
+                    {
+                      id: `acc-open-${acc.id}`,
+                      label: active ? "Show All Accounts" : `Focus ${acc.accountName || acc.email}`,
+                      icon: <Inbox size={13.5} />,
+                      onSelect: () => setActiveAccount(active ? null : acc.id),
+                    },
+                    {
+                      id: `acc-mark-read-${acc.id}`,
+                      label: "Mark Account as Read",
+                      icon: <CheckCheck size={13.5} />,
+                      disabled: acc.unreadCount === 0,
+                      onSelect: () => void markAllAsRead({ accountId: acc.id }),
+                    },
+                    {
+                      id: `acc-sync-${acc.id}`,
+                      label: "Sync Account Now",
+                      icon: <RefreshCw size={13.5} />,
+                      onSelect: () => void syncNow(acc.id),
+                    },
+                    { kind: "separator", id: `sep-acc-${acc.id}` },
+                    {
+                      id: `acc-compose-${acc.id}`,
+                      label: "Compose from Account",
+                      icon: <SquarePen size={13.5} />,
+                      onSelect: () => openCompose({ accountId: acc.id }),
+                    },
+                    {
+                      id: `acc-settings-${acc.id}`,
+                      label: "Manage Account…",
+                      icon: <Settings size={13.5} />,
+                      onSelect: () => openSettings("accounts"),
+                    },
+                  ],
+                  { anchor: "element", placement: "right-start" }
+                )
+              }
               title={`${acc.accountName} (${acc.email})`}
               data-active={active}
               className={cn(
@@ -211,8 +318,11 @@ export const ActivityRail: React.FC = () => {
                   <ProviderBadge provider={acc.provider} size={14} />
                 </span>
                 {settings.appearance.showRailUnreadBadges && acc.unreadCount > 0 && (
-                  <span className="absolute -right-1.5 -top-1.5 inline-flex h-[16px] min-w-[16px] items-center justify-center rounded-full bg-[var(--palette-red)] px-1 text-[10px] font-bold leading-none text-white tabular-nums">
-                    {acc.unreadCount}
+                  <span
+                    className="pointer-events-none absolute -right-1.5 -top-1.5 z-10 inline-flex h-[16px] min-w-[16px] items-center justify-center rounded-full bg-[var(--palette-red)] px-1 text-[10px] font-bold leading-none text-white tabular-nums ring-2"
+                    style={{ ["--tw-ring-color" as string]: "var(--surface-frame)" }}
+                  >
+                    {acc.unreadCount > 99 ? "99+" : acc.unreadCount}
                   </span>
                 )}
               </div>
@@ -224,6 +334,27 @@ export const ActivityRail: React.FC = () => {
           <button
             type="button"
             onClick={() => openAddAccount()}
+            onContextMenu={(e) =>
+              openContextMenu(
+                e,
+                [
+                  { kind: "header", id: "hdr-add-acc", label: "Accounts" },
+                  {
+                    id: "add-acc-now",
+                    label: "Add Email Account…",
+                    icon: <Plus size={13.5} />,
+                    onSelect: () => openAddAccount(),
+                  },
+                  {
+                    id: "manage-accs",
+                    label: "Manage Accounts…",
+                    icon: <Settings size={13.5} />,
+                    onSelect: () => openSettings("accounts"),
+                  },
+                ],
+                { anchor: "element", placement: "right-start" }
+              )
+            }
             title="Add Account"
             className="press-scale mt-0.5 inline-flex h-[36px] w-[36px] items-center justify-center rounded-[9px] bg-[var(--fill-hover)] text-[var(--text-secondary)] hover:bg-[var(--fill-selected)] hover:text-[var(--text-primary)] transition-colors"
           >
@@ -238,6 +369,33 @@ export const ActivityRail: React.FC = () => {
           <button
             type="button"
             onClick={() => (updateAvailable ? openSettings("software_update") : setOnboardingOpen(true))}
+            onContextMenu={(e) =>
+              openContextMenu(
+                e,
+                [
+                  { kind: "header", id: "hdr-ver", label: `Poolb Mail v${versionLabel}` },
+                  {
+                    id: "ver-updates",
+                    label: "Check for Updates…",
+                    icon: <RefreshCw size={13.5} />,
+                    onSelect: () => openSettings("software_update"),
+                  },
+                  {
+                    id: "ver-tour",
+                    label: "Welcome Tour",
+                    icon: <Sparkles size={13.5} />,
+                    onSelect: () => setOnboardingOpen(true),
+                  },
+                  {
+                    id: "ver-about",
+                    label: "About Poolb Mail",
+                    icon: <Settings size={13.5} />,
+                    onSelect: () => openSettings("about"),
+                  },
+                ],
+                { anchor: "element", placement: "right-start" }
+              )
+            }
             title={
               updateAvailable
                 ? `Poolb Mail v${versionLabel} — Update available (click to review)`
@@ -258,6 +416,34 @@ export const ActivityRail: React.FC = () => {
         <button
           type="button"
           onClick={() => openSettings()}
+          onContextMenu={(e) =>
+            openContextMenu(
+              e,
+              [
+                { kind: "header", id: "hdr-settings", label: "Settings" },
+                {
+                  id: "set-general",
+                  label: "Open Settings",
+                  icon: <Settings size={13.5} />,
+                  shortcut: "Ctrl+,",
+                  onSelect: () => openSettings(),
+                },
+                {
+                  id: "set-updates",
+                  label: "Software Update",
+                  icon: <RefreshCw size={13.5} />,
+                  onSelect: () => openSettings("software_update"),
+                },
+                {
+                  id: "set-accounts",
+                  label: "Accounts",
+                  icon: <Users size={13.5} />,
+                  onSelect: () => openSettings("accounts"),
+                },
+              ],
+              { anchor: "element", placement: "right-start" }
+            )
+          }
           title="Settings (Ctrl+,)"
           className="press-scale inline-flex h-[36px] w-[36px] items-center justify-center rounded-[9px] text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] transition-colors"
         >

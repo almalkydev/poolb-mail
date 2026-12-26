@@ -28,25 +28,66 @@ export type ContextMenuItem =
       label: string;
     };
 
+export interface ContextMenuOptions {
+  /**
+   * "auto" anchors to compact buttons/pills/tabs (`width <= 360 && height <= 82`)
+   * and falls back to cursor coordinates for large cards/bodies.
+   */
+  anchor?: "auto" | "element" | "cursor";
+  placement?: "auto" | "bottom-start" | "bottom-end" | "right-start" | "left-start";
+}
+
+interface AnchorRect {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
+  width: number;
+  height: number;
+}
+
 interface ContextMenuState {
+  id: number;
   x: number;
   y: number;
+  anchorRect?: AnchorRect;
+  placement: "auto" | "bottom-start" | "bottom-end" | "right-start" | "left-start";
   items: ContextMenuItem[];
 }
 
 type Listener = (state: ContextMenuState | null) => void;
 const listeners = new Set<Listener>();
 let currentState: ContextMenuState | null = null;
+let activeAnchorEl: HTMLElement | null = null;
+let menuSeq = 0;
 
-function publish(next: ContextMenuState | null) {
+function clearActiveAnchor() {
+  if (activeAnchorEl) {
+    activeAnchorEl.removeAttribute("data-context-active");
+    activeAnchorEl = null;
+  }
+}
+
+function publish(next: ContextMenuState | null, anchorEl?: HTMLElement | null) {
+  clearActiveAnchor();
+  if (next && anchorEl && anchorEl.isConnected) {
+    activeAnchorEl = anchorEl;
+    activeAnchorEl.setAttribute("data-context-active", "true");
+  }
   currentState = next;
   listeners.forEach((fn) => fn(next));
 }
 
-/** Opens the universal Poolb context menu at a mouse event's viewport position. */
+/**
+ * Opens the universal Poolb context menu.
+ * Automatically aligns cleanly to clicked buttons, pills, tabs, and rail icons
+ * instead of floating at arbitrary cursor coordinates, while keeping cursor-quadrant
+ * positioning for large cards and email bodies.
+ */
 export function openContextMenu(
   e: React.MouseEvent | MouseEvent,
-  items: ContextMenuItem[]
+  items: ContextMenuItem[],
+  options?: ContextMenuOptions
 ) {
   e.preventDefault();
   e.stopPropagation();
@@ -54,7 +95,46 @@ export function openContextMenu(
     publish(null);
     return;
   }
-  publish({ x: e.clientX, y: e.clientY, items });
+
+  const anchorMode = options?.anchor ?? "auto";
+  const placement = options?.placement ?? "auto";
+  const currentEl = (e.currentTarget as HTMLElement | null) ?? null;
+
+  let anchorRect: AnchorRect | undefined;
+  let highlightEl: HTMLElement | null = null;
+
+  if (anchorMode !== "cursor" && currentEl && typeof currentEl.getBoundingClientRect === "function") {
+    const r = currentEl.getBoundingClientRect();
+    const isCompactButton =
+      r.width > 0 &&
+      r.height > 0 &&
+      r.width <= 360 &&
+      r.height <= 82;
+
+    if (anchorMode === "element" || isCompactButton) {
+      anchorRect = {
+        left: r.left,
+        top: r.top,
+        right: r.right,
+        bottom: r.bottom,
+        width: r.width,
+        height: r.height,
+      };
+      highlightEl = currentEl;
+    }
+  }
+
+  publish(
+    {
+      id: ++menuSeq,
+      x: e.clientX,
+      y: e.clientY,
+      anchorRect,
+      placement,
+      items,
+    },
+    highlightEl
+  );
 }
 
 /** Opens the universal Poolb context menu at explicit viewport coordinates (e.g. from an iframe). */
@@ -63,12 +143,12 @@ export function openContextMenuAt(x: number, y: number, items: ContextMenuItem[]
     publish(null);
     return;
   }
-  publish({ x, y, items });
+  publish({ id: ++menuSeq, x, y, placement: "auto", items });
 }
 
 /** Closes any open context menu immediately. */
 export function closeContextMenu() {
-  if (currentState !== null) {
+  if (currentState !== null || activeAnchorEl !== null) {
     publish(null);
   }
 }
@@ -198,13 +278,19 @@ export function handleGlobalFallbackContextMenu(e: MouseEvent) {
 /** Root portal-like renderer for the active universal Poolb Context Menu. */
 export const GlobalContextMenu: React.FC = () => {
   const [menu, setMenu] = useState<ContextMenuState | null>(currentState);
-  const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
+  const [pos, setPos] = useState<{
+    left: number;
+    top: number;
+    origin: string;
+    menuId: number;
+  }>({ left: -9999, top: -9999, origin: "top left", menuId: -1 });
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
     listeners.add(setMenu);
     return () => {
       listeners.delete(setMenu);
+      clearActiveAnchor();
     };
   }, []);
 
@@ -217,10 +303,78 @@ export const GlobalContextMenu: React.FC = () => {
     const w = rect?.width ?? 216;
     const h = rect?.height ?? 240;
     const pad = 8;
+    const gap = 6;
 
-    const left = Math.max(pad, Math.min(menu.x, vw - w - pad));
-    const top = Math.max(pad, Math.min(menu.y, vh - h - pad));
-    setPos({ left, top });
+    let left = menu.x;
+    let top = menu.y;
+    let origin = "top left";
+
+    if (menu.anchorRect) {
+      const a = menu.anchorRect;
+      const effectivePlacement =
+        menu.placement !== "auto"
+          ? menu.placement
+          : a.left < 96 && a.width <= 76
+            ? "right-start"
+            : a.right > vw - Math.max(w + pad, 240)
+              ? "bottom-end"
+              : "bottom-start";
+
+      if (effectivePlacement === "right-start") {
+        if (a.right + gap + w <= vw - pad) {
+          left = a.right + gap;
+          origin = "top left";
+        } else {
+          left = Math.max(pad, a.left - w - gap);
+          origin = "top right";
+        }
+        if (a.top + h <= vh - pad) {
+          top = a.top;
+        } else {
+          top = Math.max(pad, Math.min(vh - h - pad, a.bottom - h));
+          origin = origin.replace("top", "bottom");
+        }
+      } else if (effectivePlacement === "left-start") {
+        if (a.left - gap - w >= pad) {
+          left = a.left - gap - w;
+          origin = "top right";
+        } else {
+          left = Math.min(vw - w - pad, a.right + gap);
+          origin = "top left";
+        }
+        top = Math.max(pad, Math.min(vh - h - pad, a.top));
+      } else {
+        // bottom-start or bottom-end: neatly aligned to button edge, flipping above if near bottom
+        const alignRight =
+          effectivePlacement === "bottom-end" || a.left + w > vw - pad;
+        left = alignRight
+          ? Math.max(pad, Math.min(vw - w - pad, a.right - w))
+          : Math.max(pad, Math.min(vw - w - pad, a.left));
+
+        const fitsBelow = a.bottom + gap + h <= vh - pad;
+        const fitsAbove = a.top - gap - h >= pad;
+        if (fitsBelow || !fitsAbove) {
+          top = Math.max(pad, Math.min(vh - h - pad, a.bottom + gap));
+          origin = alignRight ? "top right" : "top left";
+        } else {
+          top = Math.max(pad, a.top - gap - h);
+          origin = alignRight ? "bottom right" : "bottom left";
+        }
+      }
+    } else {
+      // Large cards / reader body / text selection: crisp cursor-quadrant flipping
+      const flipLeft = menu.x + w > vw - pad && menu.x - w >= pad;
+      const flipUp = menu.y + h > vh - pad && menu.y - h >= pad;
+      left = flipLeft
+        ? Math.max(pad, menu.x - w)
+        : Math.max(pad, Math.min(menu.x, vw - w - pad));
+      top = flipUp
+        ? Math.max(pad, menu.y - h)
+        : Math.max(pad, Math.min(menu.y, vh - h - pad));
+      origin = `${flipUp ? "bottom" : "top"} ${flipLeft ? "right" : "left"}`;
+    }
+
+    setPos({ left, top, origin, menuId: menu.id });
   }, [menu]);
 
   useEffect(() => {
@@ -252,8 +406,11 @@ export const GlobalContextMenu: React.FC = () => {
 
   if (!menu) return null;
 
+  const ready = pos.menuId === menu.id;
+
   return (
     <div
+      key={menu.id}
       ref={menuRef}
       role="menu"
       onContextMenu={(e) => {
@@ -263,10 +420,15 @@ export const GlobalContextMenu: React.FC = () => {
       style={{
         left: pos.left,
         top: pos.top,
+        transformOrigin: pos.origin,
+        visibility: ready ? "visible" : "hidden",
         backgroundColor: "var(--surface-popover)",
         boxShadow: "var(--shadow-popover)",
       }}
-      className="animate-popover-in fixed z-[200] min-w-[208px] max-w-[260px] rounded-[12px] border border-[var(--border-strong)] p-1 select-none"
+      className={cn(
+        "fixed z-[200] min-w-[208px] max-w-[260px] rounded-[12px] border border-[var(--border-strong)] p-1 select-none",
+        ready && "animate-context-in"
+      )}
     >
       {menu.items.map((item) => {
         if (item.kind === "separator") {

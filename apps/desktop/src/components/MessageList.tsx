@@ -42,7 +42,7 @@ const INBOX_TABS: Array<{
   kind: InboxTabKind;
   label: string;
   color: string;
-  icon: React.ComponentType<{ size?: number; strokeWidth?: number }>;
+  icon: React.ComponentType<{ size?: number; strokeWidth?: number; className?: string }>;
 }> = [
   { kind: "primary", label: "Primary", color: "#0A84FF", icon: User },
   { kind: "updates", label: "Updates", color: "#BF5AF2", icon: Bell },
@@ -331,6 +331,30 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
             <button
               type="button"
               onClick={() => setFilters({ unreadOnly: !filters.unreadOnly })}
+              onContextMenu={(e) =>
+                openContextMenu(e, [
+                  { kind: "header", id: "hdr-flt", label: "Inbox Filters" },
+                  {
+                    id: "flt-unread",
+                    label: filters.unreadOnly ? "Show All Messages" : "Only Unread Messages",
+                    icon: <ListFilter size={13.5} />,
+                    onSelect: () => setFilters({ unreadOnly: !filters.unreadOnly }),
+                  },
+                  {
+                    id: "flt-clear",
+                    label: "Clear All Filters",
+                    icon: <X size={13.5} />,
+                    disabled: !filters.unreadOnly && !filters.withAttachments && !filters.starredOnly && !filters.searchQuery,
+                    onSelect: () =>
+                      setFilters({
+                        unreadOnly: false,
+                        withAttachments: false,
+                        starredOnly: false,
+                        searchQuery: "",
+                      }),
+                  },
+                ])
+              }
               title="Filter Unread"
               className={cn(
                 "inline-flex h-[30px] w-[30px] items-center justify-center rounded-full transition-colors",
@@ -344,6 +368,17 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
             <button
               type="button"
               onClick={() => setFilters({ withAttachments: !filters.withAttachments })}
+              onContextMenu={(e) =>
+                openContextMenu(e, [
+                  { kind: "header", id: "hdr-att", label: "Attachments Filter" },
+                  {
+                    id: "flt-att",
+                    label: filters.withAttachments ? "Show Messages Without Attachments" : "Only With Attachments",
+                    icon: <Paperclip size={13.5} />,
+                    onSelect: () => setFilters({ withAttachments: !filters.withAttachments }),
+                  },
+                ])
+              }
               title="Filter Has Attachments"
               className={cn(
                 "inline-flex h-[30px] w-[30px] items-center justify-center rounded-full transition-colors",
@@ -357,6 +392,17 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
             <button
               type="button"
               onClick={() => setFilters({ starredOnly: !filters.starredOnly })}
+              onContextMenu={(e) =>
+                openContextMenu(e, [
+                  { kind: "header", id: "hdr-star", label: "Starred Filter" },
+                  {
+                    id: "flt-star",
+                    label: filters.starredOnly ? "Show Unstarred Too" : "Only Starred Messages",
+                    icon: <Star size={13.5} />,
+                    onSelect: () => setFilters({ starredOnly: !filters.starredOnly }),
+                  },
+                ])
+              }
               title="Filter Starred"
               className={cn(
                 "inline-flex h-[30px] w-[30px] items-center justify-center rounded-full transition-colors",
@@ -371,15 +417,32 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
         </div>
       </div>
 
-      {/* Inbox Category Pill Tabs (exact screenshot 1 Primary blue pill + icon pills) */}
+      {/* Inbox Category Pill Tabs (overflow-visible + pt-2 ensures unread ping badges are never clipped) */}
       {showInboxTabs && (
-        <div className="flex shrink-0 items-center gap-1.5 px-3 pb-2 overflow-x-auto">
+        <div className="flex shrink-0 items-center gap-1.5 px-3 pt-2 pb-2 overflow-visible">
           {settings.appearance.inboxTabsShowAllTab && (
             <button
               type="button"
               onClick={() => setInboxTab("all")}
+              onContextMenu={(e) =>
+                openContextMenu(e, [
+                  { kind: "header", id: "hdr-tab-all", label: "All Mail Tab" },
+                  {
+                    id: "tab-all-open",
+                    label: "View All Categories",
+                    icon: <Inbox size={13.5} />,
+                    onSelect: () => setInboxTab("all"),
+                  },
+                  {
+                    id: "tab-all-mark-read",
+                    label: "Mark All as Read",
+                    icon: <CheckCheck size={13.5} />,
+                    onSelect: () => void markAllAsRead(),
+                  },
+                ])
+              }
               className={cn(
-                "inline-flex h-[30px] items-center gap-1.5 rounded-[15px] px-3 text-[12px] font-semibold transition-all shrink-0",
+                "inline-flex h-[30px] items-center justify-center gap-1 rounded-[15px] px-2.5 text-[12px] font-semibold transition-all shrink-0",
                 inboxTab === "all"
                   ? "bg-[var(--fill-selected)] text-[var(--text-primary)]"
                   : "bg-[var(--fill-pill)] text-[var(--text-secondary)] hover:bg-[var(--fill-pill-hover)]"
@@ -403,6 +466,33 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
                 key={tab.kind}
                 type="button"
                 onClick={() => setInboxTab(tab.kind)}
+                onContextMenu={(e) =>
+                  openContextMenu(e, [
+                    { kind: "header", id: `hdr-tab-${tab.kind}`, label: `${tab.label} Tab` },
+                    {
+                      id: `tab-open-${tab.kind}`,
+                      label: `Open ${tab.label}`,
+                      icon: <Icon size={13.5} />,
+                      onSelect: () => setInboxTab(tab.kind),
+                    },
+                    {
+                      id: `tab-unread-${tab.kind}`,
+                      label: `Show Unread in ${tab.label}`,
+                      icon: <ListFilter size={13.5} />,
+                      onSelect: () => {
+                        setInboxTab(tab.kind);
+                        setFilters({ unreadOnly: true });
+                      },
+                    },
+                    { kind: "separator", id: `sep-tab-${tab.kind}` },
+                    {
+                      id: `tab-cfg-${tab.kind}`,
+                      label: "Customize Inbox Tabs…",
+                      icon: <Inbox size={13.5} />,
+                      onSelect: () => useAppStore.getState().openSettings("inbox_tabs"),
+                    },
+                  ])
+                }
                 title={tabUnread > 0 ? `${tab.label} · ${tabUnread} unread` : tab.label}
                 aria-label={tabUnread > 0 ? `${tab.label} (${tabUnread} unread)` : tab.label}
                 style={
@@ -411,25 +501,31 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
                     : undefined
                 }
                 className={cn(
-                  "relative inline-flex h-[30px] items-center justify-center gap-1.5 rounded-[15px] text-[12.5px] font-semibold transition-all duration-200 shrink-0",
+                  "relative inline-flex h-[30px] items-center justify-center gap-1.5 rounded-[15px] text-[12.5px] font-semibold transition-all duration-200",
                   active
                     ? tab.kind === "primary"
-                      ? "inbox-tab-primary-active flex-1 px-4"
-                      : "flex-1 px-3.5"
-                    : "w-[38px] bg-[var(--fill-pill)] text-[var(--text-secondary)] hover:bg-[var(--fill-pill-hover)] hover:text-[var(--text-primary)]"
+                      ? "inbox-tab-primary-active flex-1 min-w-0 px-3"
+                      : "flex-1 min-w-0 px-3"
+                    : cn(
+                        "shrink-0 bg-[var(--fill-pill)] text-[var(--text-secondary)] hover:bg-[var(--fill-pill-hover)] hover:text-[var(--text-primary)]",
+                        settings.appearance.inboxTabsShowAllTab ? "w-[34px]" : "w-[36px]"
+                      )
                 )}
               >
-                <Icon size={14} strokeWidth={1.9} />
-                {active && <span>{tab.label}</span>}
+                <Icon size={14} strokeWidth={1.9} className="shrink-0" />
+                {active && <span className="truncate">{tab.label}</span>}
                 {tabUnread > 0 && active && (
-                  <span className="inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-full bg-black/25 px-1 text-[10px] font-bold tabular-nums text-white">
+                  <span className="inline-flex h-[17px] min-w-[17px] shrink-0 items-center justify-center rounded-full bg-black/25 px-1 text-[10px] font-bold leading-none tabular-nums text-white">
                     {tabUnread > 99 ? "99+" : tabUnread}
                   </span>
                 )}
                 {tabUnread > 0 && !active && (
                   <span
-                    className="absolute -right-0.5 -top-0.5 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-[#FF453A] px-1 text-[9.5px] font-bold leading-none text-white tabular-nums ring-2"
-                    style={{ boxShadow: "0 1px 4px rgba(255,69,58,0.45)", ["--tw-ring-color" as string]: "var(--surface-list)" }}
+                    className="pointer-events-none absolute -right-1 -top-1.5 z-10 inline-flex h-[16px] min-w-[16px] items-center justify-center rounded-full bg-[#FF453A] px-1 text-[10px] font-bold leading-none text-white tabular-nums ring-2"
+                    style={{
+                      boxShadow: "0 1px 4px rgba(255,69,58,0.45)",
+                      ["--tw-ring-color" as string]: "var(--surface-list)",
+                    }}
                   >
                     {tabUnread > 99 ? "99+" : tabUnread}
                   </span>

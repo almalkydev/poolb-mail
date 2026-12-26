@@ -710,10 +710,10 @@ body,
   animation: poolb-pane-in 440ms var(--spring-ease) backwards;
 }
 
-/* Primary View Cross-Fade (compositor-only opacity, zero full-viewport scale re-raster) */
+/* Primary View Cross-Fade (ultra-crisp compositor opacity with zero dark flash) */
 @keyframes poolb-view-in {
   from {
-    opacity: 0.01;
+    opacity: 0.88;
   }
   to {
     opacity: 1;
@@ -721,7 +721,7 @@ body,
 }
 
 .animate-view-in {
-  animation: poolb-view-in 130ms var(--ease-quad-out) backwards;
+  animation: poolb-view-in 75ms var(--ease-quad-out) backwards;
 }
 
 /* Settings Section Transition */
@@ -771,6 +771,26 @@ body,
 .animate-popover-in {
   transform-origin: top right;
   animation: poolb-popover-in 200ms var(--ease-intro) backwards;
+}
+
+@keyframes poolb-context-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+.animate-context-in {
+  animation: poolb-context-in 130ms var(--ease-intro) backwards;
+}
+
+[data-context-active="true"] {
+  outline: 1.5px solid rgba(var(--accent-rgb), 0.72);
+  outline-offset: 1px;
 }
 
 /* Ambient Sync Indicator Pulse (GPU opacity/transform only) */

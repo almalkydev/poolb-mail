@@ -16,8 +16,13 @@ import { SparkleIcon } from "./components/BrandMark";
 import { StartupSplash } from "./components/StartupSplash";
 import { UpdateBanner } from "./components/UpdateBanner";
 import { GlobalContextMenu, handleGlobalFallbackContextMenu } from "./components/ContextMenu";
+import { CalendarPage } from "./views/CalendarPage";
+import { ContactsPage } from "./views/ContactsPage";
+import { NotesPage } from "./views/NotesPage";
+import { BookmarksPage } from "./views/BookmarksPage";
 
-// Lazy-load secondary views & modals so cold startup parses <35% of total JS bundle.
+// Lazy-load on-demand modals & Settings window; primary nav tabs are statically bundled
+// and pre-warmed so switching Mail <-> Calendar <-> Contacts <-> Notes <-> Bookmarks is instant.
 const AccountSheet = lazy(() =>
   import("./components/AccountSheet").then((m) => ({ default: m.AccountSheet }))
 );
@@ -29,23 +34,6 @@ const SearchPalette = lazy(() =>
 );
 const OnboardingTour = lazy(() =>
   import("./components/OnboardingTour").then((m) => ({ default: m.OnboardingTour }))
-);
-const preloadCalendarPage = () => import("./views/CalendarPage");
-const preloadContactsPage = () => import("./views/ContactsPage");
-const preloadNotesPage = () => import("./views/NotesPage");
-const preloadBookmarksPage = () => import("./views/BookmarksPage");
-
-const CalendarPage = lazy(() =>
-  preloadCalendarPage().then((m) => ({ default: m.CalendarPage }))
-);
-const ContactsPage = lazy(() =>
-  preloadContactsPage().then((m) => ({ default: m.ContactsPage }))
-);
-const NotesPage = lazy(() =>
-  preloadNotesPage().then((m) => ({ default: m.NotesPage }))
-);
-const BookmarksPage = lazy(() =>
-  preloadBookmarksPage().then((m) => ({ default: m.BookmarksPage }))
 );
 const SettingsWindow = lazy(() =>
   import("./settings/SettingsWindow").then((m) => ({ default: m.SettingsWindow }))
@@ -101,17 +89,24 @@ export const App: React.FC = () => {
     });
   }, [activeView]);
 
-  // Silently preload secondary view chunks during idle (~1.2s after cold start) so even the
-  // very first click onto Notes, Calendar, Contacts, or Bookmarks opens instantaneously.
+  // Stagger-mount hidden secondary views right after cold init (while splash finishes)
+  // so even the very first switch to Calendar, Contacts, Notes, or Bookmarks is 0ms instant.
   useEffect(() => {
     if (windowRoute !== "main" || !initialized) return;
-    const timer = window.setTimeout(() => {
-      void preloadCalendarPage();
-      void preloadNotesPage();
-      void preloadContactsPage();
-      void preloadBookmarksPage();
-    }, 1200);
-    return () => window.clearTimeout(timer);
+    const views: ActiveView[] = ["calendar", "notes", "contacts", "bookmarks"];
+    const timers = views.map((view, idx) =>
+      window.setTimeout(() => {
+        setMountedViews((prev) => {
+          if (prev.has(view)) return prev;
+          const next = new Set(prev);
+          next.add(view);
+          return next;
+        });
+      }, 60 + idx * 70)
+    );
+    return () => {
+      timers.forEach((t) => window.clearTimeout(t));
+    };
   }, [windowRoute, initialized]);
 
   useEffect(() => {
@@ -459,56 +454,48 @@ export const App: React.FC = () => {
           <ActivityRail />
         </div>
 
-        {/* Keep-Alive View Router: instant <5ms transitions without tearing down DOM or scroll */}
-        {mountedViews.has("calendar") && (
+        {/* Keep-Alive View Router: instant 0ms transitions without Suspense blank flashes */}
+        {(activeView === "calendar" || mountedViews.has("calendar")) && (
           <div
             className={cn(
               "min-w-0 flex-1 overflow-hidden rounded-[10px]",
               activeView === "calendar" ? "animate-view-in flex" : "hidden"
             )}
           >
-            <Suspense fallback={null}>
-              <CalendarPage />
-            </Suspense>
+            <CalendarPage />
           </div>
         )}
 
-        {mountedViews.has("contacts") && (
+        {(activeView === "contacts" || mountedViews.has("contacts")) && (
           <div
             className={cn(
               "min-w-0 flex-1 overflow-hidden rounded-[10px]",
               activeView === "contacts" ? "animate-view-in flex" : "hidden"
             )}
           >
-            <Suspense fallback={null}>
-              <ContactsPage />
-            </Suspense>
+            <ContactsPage />
           </div>
         )}
 
-        {mountedViews.has("notes") && (
+        {(activeView === "notes" || mountedViews.has("notes")) && (
           <div
             className={cn(
               "min-w-0 flex-1 overflow-hidden rounded-[10px]",
               activeView === "notes" ? "animate-view-in flex" : "hidden"
             )}
           >
-            <Suspense fallback={null}>
-              <NotesPage />
-            </Suspense>
+            <NotesPage />
           </div>
         )}
 
-        {mountedViews.has("bookmarks") && (
+        {(activeView === "bookmarks" || mountedViews.has("bookmarks")) && (
           <div
             className={cn(
               "min-w-0 flex-1 overflow-hidden rounded-[10px]",
               activeView === "bookmarks" ? "animate-view-in flex" : "hidden"
             )}
           >
-            <Suspense fallback={null}>
-              <BookmarksPage />
-            </Suspense>
+            <BookmarksPage />
           </div>
         )}
 

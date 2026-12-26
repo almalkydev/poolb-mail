@@ -1823,7 +1823,7 @@ class MockTransport implements PoolbTransport {
         messageId: "msg_1b",
         title: "Poolb Mail Test Notification",
         body: "Interactive notifications and tracker shield are active.",
-        senderEmail: "notifications@poolb.app",
+        senderEmail: "notifications@poolb.email",
         actions: ["archive", "mark_read", "delete"],
       },
     });
@@ -1836,7 +1836,7 @@ class MockTransport implements PoolbTransport {
     await delay(420);
     const channel: UpdateChannel = opts?.channel ?? this.settings.updates.channel ?? "stable";
     const isBeta = channel === "beta" || Boolean(opts?.includePrerelease);
-    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.1";
+    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.2";
     const assetName = `Poolb-Mail-${latestVersion}-x64-setup.exe`;
     const result: UpdateCheckResult = {
       status: "update_available",
