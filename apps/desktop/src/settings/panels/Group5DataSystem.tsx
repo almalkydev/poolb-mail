@@ -1155,17 +1155,13 @@ export const SoftwareUpdatePanel: React.FC = () => {
   const [notesExpanded, setNotesExpanded] = useState(true);
 
   const currentVersion = updateState.currentVersion || about.version;
-  const { slug: repoSlug, url: repoUrl } = normalizeGithubRepoUrl(updateState.repo);
-  const releasesUrl = `${repoUrl}/releases`;
   const lastCheck = updateState.lastCheck;
   const progress = updateState.progress;
 
-  const verifiedBadge =
-    lastCheck?.verifiedSource === "signed_manifest"
-      ? { label: "Signed Manifest", tone: "green" as const }
-      : lastCheck?.verifiedSource === "github_sha256"
-      ? { label: "GitHub SHA-256", tone: "blue" as const }
-      : { label: "GitHub Release", tone: "gray" as const };
+  const channelBadge =
+    upd.channel === "beta"
+      ? { label: "Beta", tone: "blue" as const }
+      : { label: "Stable", tone: "green" as const };
 
   const checkNow = async () => {
     const res = await checkForUpdates({
@@ -1178,7 +1174,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
     } else if (res.status === "up_to_date") {
       showToast(`Poolb Mail v${res.currentVersion || currentVersion} is up to date`, "success");
     } else {
-      showToast(res.error ?? "Unable to check GitHub Releases right now", "warning");
+      showToast(res.error ?? "Unable to check for updates right now", "warning");
     }
   };
 
@@ -1191,7 +1187,6 @@ export const SoftwareUpdatePanel: React.FC = () => {
     }
   };
 
-  const releaseHref = lastCheck?.releaseUrl || releasesUrl;
   const hasNotes = Boolean(lastCheck?.releaseNotes && lastCheck.releaseNotes.trim().length > 0);
   const pct = progress ? Math.max(0, Math.min(100, Math.round(progress.percent))) : 0;
 
@@ -1205,10 +1200,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
         visible={settings.appearance.showsSettingsHeader}
       />
 
-      <SettingsGroup
-        title="Current Version & Source"
-        footnote="Self-updating via GitHub Releases — no external server required."
-      >
+      <SettingsGroup title="Version & Branch">
         <SettingsRow
           iconTint={lastCheck?.status === "update_available" ? "blue" : lastCheck?.status === "error" ? "orange" : "green"}
           icon={
@@ -1223,7 +1215,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
           title={
             <span style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
               <span>{`Poolb Mail v${currentVersion}`}</span>
-              <StatusBadge tone={verifiedBadge.tone}>{verifiedBadge.label}</StatusBadge>
+              <StatusBadge tone={channelBadge.tone}>{channelBadge.label}</StatusBadge>
             </span>
           }
           description={`Last checked: ${formatRelativeTime(
@@ -1244,52 +1236,23 @@ export const SoftwareUpdatePanel: React.FC = () => {
           }
         />
         <SettingsRow
-          title="GitHub Repository"
-          description={repoSlug}
-          right={
-            <a
-              href={repoUrl}
-              target="_blank"
-              rel="noreferrer"
-              className="press-scale"
-              style={{
-                display: "inline-flex",
-                alignItems: "center",
-                gap: 6,
-                height: 26,
-                padding: "0 10px",
-                borderRadius: 8,
-                border: "1px solid var(--border-separator, rgba(255,255,255,0.09))",
-                background: "var(--fill-pill, rgba(255,255,255,0.09))",
-                color: "var(--text-primary)",
-                fontSize: 12,
-                fontWeight: 500,
-                textDecoration: "none",
-              }}
-            >
-              <span>View Repo</span>
-              <ExternalLink size={12} />
-            </a>
-          }
-        />
-        <SettingsRow
-          title="Update Channel"
-          description="Beta includes pre-release builds published on GitHub."
+          title="Update Branch"
+          description="Choose between stable releases or early beta builds."
           right={
             <SettingsSelect<UpdateChannel>
-              ariaLabel="Update channel"
-              width={176}
+              ariaLabel="Update branch"
+              width={168}
               value={upd.channel}
               options={[
                 { value: "stable", label: "Stable" },
-                { value: "beta", label: "Beta / Pre-release" },
+                { value: "beta", label: "Beta" },
               ]}
               onChange={(channel) => {
                 patchSettings("updates", { channel });
                 showToast(
                   channel === "beta"
-                    ? "Switched to Beta / Pre-release channel"
-                    : "Switched to Stable release channel",
+                    ? "Switched to Beta branch"
+                    : "Switched to Stable branch",
                   "info"
                 );
               }}
@@ -1315,44 +1278,18 @@ export const SoftwareUpdatePanel: React.FC = () => {
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span style={{ fontSize: 14.5, fontWeight: 700 }}>
-                      {`Update v${lastCheck.latestVersion ?? "latest"} available!`}
+                      {`Update v${lastCheck.latestVersion ?? "latest"} available`}
                     </span>
-                    <StatusBadge tone={verifiedBadge.tone}>{verifiedBadge.label}</StatusBadge>
+                    <StatusBadge tone="green">Verified</StatusBadge>
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                    {lastCheck.releaseName ? `${lastCheck.releaseName} · ` : ""}
-                    {lastCheck.assetName ? lastCheck.assetName : "Installer ready"}
-                    {lastCheck.assetSize ? ` (${formatBytes(lastCheck.assetSize)})` : ""}
+                    {lastCheck.assetSize ? `${formatBytes(lastCheck.assetSize)}` : "Update ready"}
                     {lastCheck.publishedAt
-                      ? ` · Published ${new Date(lastCheck.publishedAt).toLocaleDateString()}`
+                      ? ` · Released ${new Date(lastCheck.publishedAt).toLocaleDateString()}`
                       : ""}
                   </div>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <a
-                    href={releaseHref}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="press-scale"
-                    style={{
-                      display: "inline-flex",
-                      alignItems: "center",
-                      gap: 5,
-                      height: 30,
-                      padding: "0 11px",
-                      borderRadius: 8,
-                      border: "1px solid var(--border-separator, rgba(255,255,255,0.09))",
-                      background: "var(--fill-pill, rgba(255,255,255,0.09))",
-                      color: "var(--text-primary)",
-                      fontSize: 12,
-                      fontWeight: 500,
-                      textDecoration: "none",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    <span>Open Release on GitHub</span>
-                    <ExternalLink size={12} />
-                  </a>
                   <SettingsButton
                     variant="accent"
                     disabled={updateState.installing || !lastCheck.downloadUrl}
@@ -1391,7 +1328,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
                     <span style={{ fontWeight: 500 }}>
                       {progress.message ||
                         (progress.stage === "verifying"
-                          ? "Verifying SHA-256 checksum…"
+                          ? "Verifying update package…"
                           : progress.stage === "launching"
                           ? "Launching installer…"
                           : progress.stage === "done"
@@ -1470,67 +1407,29 @@ export const SoftwareUpdatePanel: React.FC = () => {
           )}
 
           {lastCheck.status === "up_to_date" && (
-            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                <Check size={16} color="#30D158" />
-                <div>
-                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>Up to date</div>
-                  <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                    {`Poolb Mail v${currentVersion} is the latest ${upd.channel === "beta" ? "beta" : "stable"} release.`}
-                  </div>
+            <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
+              <Check size={16} color="#30D158" />
+              <div>
+                <div style={{ fontSize: 13.5, fontWeight: 600 }}>Up to date</div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
+                  {`Poolb Mail v${currentVersion} is the latest ${upd.channel === "beta" ? "beta" : "stable"} release.`}
                 </div>
               </div>
-              <a
-                href={releasesUrl}
-                target="_blank"
-                rel="noreferrer"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                  fontSize: 12,
-                  color: "var(--accent, #0A84FF)",
-                  textDecoration: "none",
-                }}
-              >
-                <span>GitHub Releases</span>
-                <ExternalLink size={12} />
-              </a>
             </div>
           )}
 
           {lastCheck.status === "error" && (
-            <div style={{ display: "flex", alignItems: "flex-start", justifyContent: "space-between", gap: 12, flexWrap: "wrap" }}>
-              <div style={{ display: "flex", alignItems: "flex-start", gap: 10, minWidth: 0, flex: 1 }}>
-                <AlertCircle size={16} color="#FF9F0A" style={{ flexShrink: 0, marginTop: 2 }} />
-                <div>
-                  <div style={{ fontSize: 13.5, fontWeight: 600 }}>
-                    Could not reach a release update yet
-                  </div>
-                  <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}>
-                    {lastCheck.error ||
-                      "No published GitHub release was found for this channel, or you may be offline."}
-                  </div>
+            <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
+              <AlertCircle size={16} color="#FF9F0A" style={{ flexShrink: 0, marginTop: 2 }} />
+              <div>
+                <div style={{ fontSize: 13.5, fontWeight: 600 }}>
+                  Unable to check for updates
+                </div>
+                <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.45 }}>
+                  {lastCheck.error ||
+                    "No update is available for this branch right now, or you may be offline."}
                 </div>
               </div>
-              <a
-                href={releasesUrl}
-                target="_blank"
-                rel="noreferrer"
-                style={{
-                  display: "inline-flex",
-                  alignItems: "center",
-                  gap: 5,
-                  fontSize: 12,
-                  fontWeight: 500,
-                  color: "var(--accent, #0A84FF)",
-                  textDecoration: "none",
-                  whiteSpace: "nowrap",
-                }}
-              >
-                <span>Open GitHub Releases</span>
-                <ExternalLink size={12} />
-              </a>
             </div>
           )}
         </SettingsCard>
@@ -1538,11 +1437,11 @@ export const SoftwareUpdatePanel: React.FC = () => {
 
       <SettingsGroup title="Automatic Updates">
         <SettingsRow
-          title="Auto-check on startup"
-          description="Quietly checks GitHub Releases shortly after Poolb Mail launches."
+          title="Check automatically"
+          description="Quietly checks for new updates shortly after Poolb Mail launches."
           right={
             <SettingsToggle
-              ariaLabel="Auto-check on startup"
+              ariaLabel="Check automatically"
               checked={upd.checkAutomatically}
               onChange={(checkAutomatically) =>
                 patchSettings("updates", { checkAutomatically })
@@ -1552,7 +1451,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
         />
         <SettingsRow
           title="Download and install automatically"
-          description="Verifies SHA-256 digest and prepares updates cleanly for relaunch."
+          description="Verifies and prepares updates cleanly for relaunch."
           right={
             <SettingsToggle
               ariaLabel="Download and install automatically"

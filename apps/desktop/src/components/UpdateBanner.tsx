@@ -2,7 +2,6 @@ import React, { useState } from "react";
 import {
   ArrowDownCircle,
   CheckCircle2,
-  ExternalLink,
   FileText,
   Loader2,
   ShieldCheck,
@@ -13,9 +12,7 @@ import { cn } from "../lib/cn";
 import { formatBytes } from "../lib/format";
 
 function verifiedLabel(source: "signed_manifest" | "github_sha256" | "github_unsigned" | null) {
-  if (source === "signed_manifest") return "Signed manifest";
-  if (source === "github_sha256") return "SHA-256 verified";
-  if (source === "github_unsigned") return "GitHub release";
+  if (source === "signed_manifest" || source === "github_sha256") return "Verified";
   return null;
 }
 
@@ -67,9 +64,6 @@ export const UpdateBanner: React.FC = () => {
     progress?.stage === "launching";
   const badgeText = verifiedLabel(check.verifiedSource);
   const pct = Math.max(0, Math.min(100, progress?.percent ?? 0));
-
-  const releaseUrl =
-    check.releaseUrl || `https://github.com/${check.repo || updateState.repo}/releases`;
 
   return (
     <aside
@@ -187,7 +181,7 @@ export const UpdateBanner: React.FC = () => {
                   ? `${formatBytes(progress.downloadedBytes)}${
                       progress.totalBytes ? ` / ${formatBytes(progress.totalBytes)}` : ""
                     }`
-                  : "Connecting to GitHub Releases…"}
+                  : "Connecting…"}
               </span>
               <span>{Math.round(pct)}%</span>
             </div>
@@ -223,16 +217,7 @@ export const UpdateBanner: React.FC = () => {
               }
               return <p key={i}>{renderInlineMarkdown(trimmed)}</p>;
             })}
-            <div className="mt-2 flex items-center justify-between border-t border-[var(--border-separator)] pt-2">
-              <a
-                href={releaseUrl}
-                target="_blank"
-                rel="noreferrer"
-                className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--accent)] hover:underline"
-              >
-                <ExternalLink size={11} />
-                View on GitHub
-              </a>
+            <div className="mt-2 flex items-center justify-end border-t border-[var(--border-separator)] pt-2">
               <button
                 type="button"
                 onClick={() => openSettings("software_update")}
