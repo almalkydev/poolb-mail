@@ -1899,6 +1899,63 @@ pub async fn toggle_notch_hud(app: AppHandle) -> CmdResult<bool> {
 }
 
 #[tauri::command]
+pub async fn hide_notch_hud(app: AppHandle) -> CmdResult<()> {
+    windows::hide_notch(&app).map_err(CmdError::from)
+}
+
+#[tauri::command]
+pub async fn resize_notch_hud(app: AppHandle, width: f64, height: f64) -> CmdResult<()> {
+    windows::resize_notch(&app, width, height).map_err(CmdError::from)
+}
+
+#[tauri::command]
+pub async fn preview_notch_hud(
+    app: AppHandle,
+    state: S<'_>,
+    title: Option<String>,
+    subtitle: Option<String>,
+    otp_code: Option<String>,
+) -> CmdResult<()> {
+    let settings = state.db.load_settings().await?;
+    let actions: Vec<NotchAction> = settings
+        .notch_actions
+        .action_slots
+        .into_iter()
+        .filter(|a| *a != NotchAction::None)
+        .collect();
+    windows::show_notch(&app).map_err(CmdError::from)?;
+    state.bus.emit(AppEvent::NotchEvent {
+        id: new_id(),
+        title: title.unwrap_or_else(|| "Alex Rivera".into()),
+        subtitle: subtitle.unwrap_or_else(|| "Q3 Release Checklist — ready for sign-off?".into()),
+        otp_code,
+        message_id: None,
+        actions,
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn notch_open_main(
+    app: AppHandle,
+    thread_id: Option<String>,
+    ai_prompt: Option<String>,
+) -> CmdResult<()> {
+    use tauri::Emitter;
+    windows::show_main(&app);
+    if thread_id.is_some() || ai_prompt.is_some() {
+        let _ = app.emit(
+            "poolb://notch-handoff",
+            serde_json::json!({
+                "threadId": thread_id,
+                "aiPrompt": ai_prompt,
+            }),
+        );
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub async fn show_tray_popup(app: AppHandle) -> CmdResult<()> {
     windows::show_tray_popup(&app).map_err(CmdError::from)
 }

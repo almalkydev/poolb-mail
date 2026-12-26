@@ -2001,23 +2001,30 @@ export const NotchActionsPanel: React.FC = () => {
           <SettingsButton
             size="sm"
             onClick={() => {
-              useAppStore.getState().handleBackendEvent({
-                event: "notch_event",
-                payload: {
-                  id: `preview-${Date.now()}`,
-                  title: "Alex Rivera",
-                  subtitle: "Q3 Release Checklist — ready for sign-off?",
-                  otpCode: null,
-                  messageId: null,
-                  actions: notch.actionSlots.filter((a) => a !== "none"),
-                },
-              });
               if (isTauriRuntime()) {
                 void import("@tauri-apps/api/core")
-                  .then(({ invoke }) => invoke("toggle_notch_hud"))
+                  .then(({ invoke }) =>
+                    invoke("preview_notch_hud", {
+                      title: "Alex Rivera",
+                      subtitle: "Q3 Release Checklist — ready for sign-off?",
+                      otpCode: null,
+                    })
+                  )
                   .catch(() => {});
+              } else {
+                useAppStore.getState().handleBackendEvent({
+                  event: "notch_event",
+                  payload: {
+                    id: `preview-${Date.now()}`,
+                    title: "Alex Rivera",
+                    subtitle: "Q3 Release Checklist — ready for sign-off?",
+                    otpCode: null,
+                    messageId: null,
+                    actions: notch.actionSlots.filter((a) => a !== "none"),
+                  },
+                });
               }
-              showToast("Notch HUD preview triggered", "info");
+              showToast("Notch HUD preview shown at top of screen", "info");
             }}
           >
             Show Preview

@@ -124,6 +124,42 @@ export const App: React.FC = () => {
     void bootstrap();
   }, [bootstrap]);
 
+  // Listen for handoffs from the floating Windows Notch HUD / Tray Popup (open email or Quick Ask AI)
+  useEffect(() => {
+    if (windowRoute !== "main" || !isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ threadId?: string | null; aiPrompt?: string | null }>(
+          "poolb://notch-handoff",
+          (ev) => {
+            const st = useAppStore.getState();
+            const { threadId, aiPrompt } = ev.payload ?? {};
+            if (aiPrompt && aiPrompt.trim()) {
+              st.setActiveView("mail");
+              st.setRightPaneMode("ai");
+              void st.sendAiPrompt(aiPrompt.trim());
+            } else if (threadId) {
+              const found = st.unreadInboxThreads.find((t) => t.id === threadId);
+              if (found) {
+                void st.jumpToUnreadThread(found);
+              } else {
+                st.setActiveView("mail");
+                void st.openThread(threadId);
+              }
+            }
+          }
+        )
+      )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [windowRoute]);
+
   // Global universal Poolb context menu: completely suppresses Edge WebView2's browser menu
   // ("Back / Refresh / Save as / Print / More tools") and opens clean Poolb menus ONLY on
   // real actionable items, text selections, or editable inputs.

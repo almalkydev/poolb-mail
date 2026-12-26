@@ -257,6 +257,17 @@ body,
   -moz-osx-font-smoothing: grayscale;
 }
 
+/* Floating transparent auxiliary windows (Windows WebView2 Notch HUD & Tray Popup) */
+html[data-window="notch"],
+html[data-window="notch"] body,
+html[data-window="notch"] #root,
+html[data-window="tray"],
+html[data-window="tray"] body,
+html[data-window="tray"] #root {
+  background: transparent !important;
+  background-color: transparent !important;
+}
+
 /* Frameless Window Drag Regions */
 .titlebar-drag {
   -webkit-app-region: drag;

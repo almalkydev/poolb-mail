@@ -1,8 +1,34 @@
-import React, { useEffect, useState } from "react";
-import { Archive, CheckCheck, Clock, Mail, Sparkles, SquarePen, Undo2, X } from "lucide-react";
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  Archive,
+  ArrowUpRight,
+  Check,
+  CheckCheck,
+  Clock,
+  Copy,
+  Mail,
+  MailOpen,
+  Send,
+  Sparkles,
+  SquarePen,
+  Trash2,
+  Undo2,
+  X,
+} from "lucide-react";
 import { useAppStore } from "../stores/useAppStore";
 import { formatRelativeTime } from "../lib/format";
+import { isTauriRuntime } from "../lib/transport";
 import { PoolbLogo, PoolbWordmark, SparkleIcon } from "./BrandMark";
+
+async function invokeTauriSafe(cmd: string, args?: Record<string, unknown>) {
+  if (!isTauriRuntime()) return;
+  try {
+    const { invoke } = await import("@tauri-apps/api/core");
+    await invoke(cmd, args);
+  } catch {
+    /* ignore outside Tauri */
+  }
+}
 
 /** Live Undo / Action Toast Snackbar Stack with countdown timer. */
 export const UndoToastStack: React.FC = () => {
@@ -65,58 +91,236 @@ export const UndoToastStack: React.FC = () => {
   );
 };
 
-/** Auxiliary Route `?window=notch`: Top-center translucent Notch Actions HUD. */
+/** Auxiliary Route `?window=notch`: Top-center truly transparent floating Notch HUD for Windows. */
 export const NotchHud: React.FC = () => {
+  const unreadInboxThreads = useAppStore((s) => s.unreadInboxThreads);
   const threads = useAppStore((s) => s.threads);
+  const notchState = useAppStore((s) => s.notchState);
   const runBatchAction = useAppStore((s) => s.runBatchAction);
+  const setNotchExpanded = useAppStore((s) => s.setNotchExpanded);
+
   const [expanded, setExpanded] = useState(false);
+  const [inputFocused, setInputFocused] = useState(false);
   const [aiQuery, setAiQuery] = useState("");
-  const unread = threads.filter((t) => !t.isRead);
+  const [copiedOtp, setCopiedOtp] = useState(false);
+
+  const cardRef = useRef<HTMLDivElement | null>(null);
+  const collapseTimerRef = useRef<number | null>(null);
+  const lastSentSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+
+  const unread = unreadInboxThreads.length > 0 ? unreadInboxThreads : threads.filter((t) => !t.isRead);
   const top = unread[0];
+  const activeEvent = notchState.activeEvent;
+
+  // Auto-expand briefly when a live Notch event / preview arrives
+  useEffect(() => {
+    if (!activeEvent) return;
+    setExpanded(true);
+    const timer = window.setTimeout(() => {
+      if (!inputFocused) {
+        setExpanded(false);
+        setNotchExpanded(false);
+      }
+    }, 6500);
+    return () => window.clearTimeout(timer);
+  }, [activeEvent?.id]);
+
+  // Dynamically size the native Windows WebView2 window tightly around the pill or expanded card
+  // so there is ZERO black background, ZERO click-blocking dead area, and ZERO bottom clipping.
+  const syncWindowSize = useCallback(() => {
+    const el = cardRef.current;
+    const targetW = expanded
+      ? 392
+      : unread.length > 0
+        ? 188
+        : 152;
+    const measuredH = el ? Math.ceil(el.getBoundingClientRect().height) : 0;
+    const targetH = expanded
+      ? Math.max(176, measuredH + 26)
+      : Math.max(50, measuredH + 16);
+
+    if (
+      Math.abs(lastSentSizeRef.current.w - targetW) >= 2 ||
+      Math.abs(lastSentSizeRef.current.h - targetH) >= 2
+    ) {
+      lastSentSizeRef.current = { w: targetW, h: targetH };
+      void invokeTauriSafe("resize_notch_hud", { width: targetW, height: targetH });
+    }
+  }, [expanded, unread.length]);
+
+  useLayoutEffect(() => {
+    syncWindowSize();
+    const raf = window.requestAnimationFrame(syncWindowSize);
+    return () => window.cancelAnimationFrame(raf);
+  }, [syncWindowSize, expanded, Boolean(top), Boolean(activeEvent), activeEvent?.id, activeEvent?.otpCode]);
+
+  const clearCollapseTimer = () => {
+    if (collapseTimerRef.current !== null) {
+      window.clearTimeout(collapseTimerRef.current);
+      collapseTimerRef.current = null;
+    }
+  };
+
+  const handleMouseEnter = () => {
+    clearCollapseTimer();
+    setExpanded(true);
+  };
+
+  const handleMouseLeave = () => {
+    clearCollapseTimer();
+    if (inputFocused) return;
+    collapseTimerRef.current = window.setTimeout(() => {
+      setExpanded(false);
+    }, 220);
+  };
+
+  const handleAiSubmit = (e: React.FormEvent) => {
+    e.preventDefault();
+    const q = aiQuery.trim();
+    if (!q) return;
+    setAiQuery("");
+    setInputFocused(false);
+    setExpanded(false);
+    void invokeTauriSafe("notch_open_main", { aiPrompt: q });
+  };
+
+  const handleCopyOtp = (code: string) => {
+    void navigator.clipboard?.writeText(code);
+    setCopiedOtp(true);
+    window.setTimeout(() => setCopiedOtp(false), 1800);
+  };
 
   return (
-    <div className="flex h-screen w-screen items-start justify-center bg-transparent pt-2">
+    <div className="flex h-screen w-screen items-start justify-center bg-transparent pt-1.5 select-none">
       <div
-        onMouseEnter={() => setExpanded(true)}
-        onMouseLeave={() => setExpanded(false)}
+        ref={cardRef}
+        onMouseEnter={handleMouseEnter}
+        onMouseLeave={handleMouseLeave}
+        onClick={() => {
+          if (!expanded) {
+            clearCollapseTimer();
+            setExpanded(true);
+          }
+        }}
         style={{
-          backgroundColor: "rgba(18, 18, 20, 0.92)",
-          backdropFilter: "blur(18px)",
-          boxShadow: "0 12px 36px rgba(0,0,0,0.55), 0 0 0 1px rgba(255,255,255,0.12)",
-          transition: "all 280ms var(--ease-spring-smooth)",
+          backgroundColor: "rgba(18, 18, 22, 0.94)",
+          boxShadow: "0 8px 24px rgba(0,0,0,0.52), 0 0 0 1px rgba(255,255,255,0.13)",
+          transition: "width 220ms var(--ease-spring-smooth), border-radius 220ms var(--ease-spring-smooth)",
         }}
         className={
           expanded
-            ? "w-[360px] rounded-[20px] p-3.5 text-white"
-            : "flex h-[34px] items-center gap-2 rounded-full px-3.5 text-white cursor-pointer"
+            ? "w-[366px] rounded-[20px] p-3.5 text-white"
+            : "inline-flex h-[34px] items-center gap-2 rounded-full px-3.5 text-white cursor-pointer"
         }
       >
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <PoolbLogo size={20} variant="app-icon" />
+          <div className="flex items-center gap-2 min-w-0">
+            <PoolbLogo size={19} variant="app-icon" />
             {unread.length > 0 ? (
-              <span className="text-[12px] font-semibold">{`${unread.length} unread`}</span>
+              <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold whitespace-nowrap">
+                <span>{unread.length > 99 ? "99+" : unread.length} unread</span>
+                <span className="h-1.5 w-1.5 rounded-full bg-[#FF453A]" />
+              </span>
             ) : (
-              <PoolbWordmark size={14} color="#FFFFFF" />
+              <PoolbWordmark size={13.5} color="#FFFFFF" />
             )}
           </div>
           {expanded && (
-            <span className="text-[11px] text-white/50">Notch HUD</span>
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void invokeTauriSafe("notch_open_main");
+                }}
+                title="Open Poolb Mail"
+                className="inline-flex h-[22px] items-center gap-1 rounded-full bg-white/10 px-2 text-[10.5px] font-medium text-white/80 hover:bg-white/20 hover:text-white transition-colors"
+              >
+                <span>Open</span>
+                <ArrowUpRight size={11} />
+              </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  setExpanded(false);
+                  void invokeTauriSafe("hide_notch_hud");
+                }}
+                title="Hide Notch HUD"
+                className="inline-flex h-[22px] w-[22px] items-center justify-center rounded-full bg-white/8 text-white/60 hover:bg-white/20 hover:text-white transition-colors"
+              >
+                <X size={11.5} />
+              </button>
+            </div>
           )}
         </div>
 
         {expanded && (
-          <div className="mt-3 space-y-2.5">
-            {top ? (
-              <div className="rounded-[12px] bg-white/8 p-2.5">
-                <div className="flex items-center justify-between text-[12px] font-semibold">
-                  <span className="truncate">{top.lastSender.name ?? top.lastSender.email}</span>
-                  <span className="text-[10.5px] text-white/50">
-                    {formatRelativeTime(top.lastMessageAt)}
+          <div className="mt-2.5 space-y-2.5">
+            {activeEvent ? (
+              <div className="rounded-[12px] bg-white/[0.07] p-2.5 border border-white/[0.08]">
+                <div className="flex items-center justify-between gap-2 text-[12px] font-semibold">
+                  <span className="truncate">{activeEvent.title}</span>
+                  <span className="shrink-0 rounded-full bg-[#3E62FF]/25 px-1.5 py-0.5 text-[9.5px] font-semibold text-[#8EA6FF]">
+                    Live
                   </span>
                 </div>
-                <div className="mt-0.5 truncate text-[12px] text-white/80">{top.subject}</div>
+                <div className="mt-0.5 truncate text-[11.5px] text-white/75">
+                  {activeEvent.subtitle}
+                </div>
+                <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                  {activeEvent.otpCode && (
+                    <button
+                      type="button"
+                      onClick={() => handleCopyOtp(activeEvent.otpCode!)}
+                      className="inline-flex items-center gap-1 rounded-full bg-[#3E62FF] px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90"
+                    >
+                      {copiedOtp ? <Check size={11} /> : <Copy size={11} />}
+                      <span>{copiedOtp ? "Copied" : `Copy ${activeEvent.otpCode}`}</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      useAppStore.setState((s) => ({
+                        notchState: { ...s.notchState, activeEvent: null },
+                      }));
+                    }}
+                    className="inline-flex items-center gap-1 rounded-full bg-white/12 px-2.5 py-1 text-[11px] font-medium hover:bg-white/20"
+                  >
+                    <Check size={11} /> Dismiss
+                  </button>
+                </div>
+              </div>
+            ) : top ? (
+              <div className="rounded-[12px] bg-white/[0.07] p-2.5 border border-white/[0.08]">
+                <button
+                  type="button"
+                  onClick={() =>
+                    void invokeTauriSafe("notch_open_main", { threadId: top.id })
+                  }
+                  className="block w-full text-left group"
+                >
+                  <div className="flex items-center justify-between gap-2 text-[12px] font-semibold">
+                    <span className="truncate group-hover:text-[#8EA6FF] transition-colors">
+                      {top.lastSender.name ?? top.lastSender.email}
+                    </span>
+                    <span className="shrink-0 text-[10.5px] text-white/50 tabular-nums">
+                      {formatRelativeTime(top.lastMessageAt)}
+                    </span>
+                  </div>
+                  <div className="mt-0.5 truncate text-[11.5px] text-white/80">
+                    {top.subject || "(No subject)"}
+                  </div>
+                </button>
                 <div className="mt-2 flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => void runBatchAction("mark_read", [top.id])}
+                    className="inline-flex items-center gap-1 rounded-full bg-white/12 px-2.5 py-1 text-[11px] font-medium hover:bg-white/20"
+                  >
+                    <MailOpen size={11} /> Read
+                  </button>
                   <button
                     type="button"
                     onClick={() => void runBatchAction("archive", [top.id])}
@@ -131,24 +335,51 @@ export const NotchHud: React.FC = () => {
                   >
                     <Clock size={11} /> Snooze
                   </button>
+                  <button
+                    type="button"
+                    onClick={() => void runBatchAction("trash", [top.id])}
+                    title="Move to Trash"
+                    className="ml-auto inline-flex h-[24px] w-[24px] items-center justify-center rounded-full bg-white/10 text-white/65 hover:bg-[#FF453A]/30 hover:text-[#FF7A70]"
+                  >
+                    <Trash2 size={11} />
+                  </button>
                 </div>
               </div>
             ) : (
-              <div className="py-3 text-center text-[12px] text-white/55">
-                All caught up! Drop files here to compose.
+              <div className="py-2 text-center text-[12px] text-white/60">
+                All caught up — no unread emails.
               </div>
             )}
 
-            <div className="flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5">
-              <SparkleIcon size={12} className="text-[#BF5AF2]" />
+            <form
+              onSubmit={handleAiSubmit}
+              className="flex items-center gap-1.5 rounded-full bg-white/10 px-3 py-1.5 focus-within:ring-1 focus-within:ring-[#3E62FF]/70"
+            >
+              <SparkleIcon size={12} className="shrink-0 text-[#BF5AF2]" />
               <input
                 type="text"
                 value={aiQuery}
+                onFocus={() => {
+                  clearCollapseTimer();
+                  setInputFocused(true);
+                }}
+                onBlur={() => {
+                  setInputFocused(false);
+                }}
                 onChange={(e) => setAiQuery(e.target.value)}
                 placeholder="Quick Ask AI…"
-                className="flex-1 bg-transparent text-[12px] text-white placeholder:text-white/40 focus:outline-none"
+                className="min-w-0 flex-1 bg-transparent text-[12px] text-white placeholder:text-white/45 focus:outline-none"
               />
-            </div>
+              {aiQuery.trim().length > 0 && (
+                <button
+                  type="submit"
+                  title="Ask Poolb AI"
+                  className="inline-flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-full bg-[#3E62FF] text-white hover:opacity-90"
+                >
+                  <Send size={10} />
+                </button>
+              )}
+            </form>
           </div>
         )}
       </div>
@@ -158,25 +389,29 @@ export const NotchHud: React.FC = () => {
 
 /** Auxiliary Route `?window=tray`: Compact System Tray / Menu Bar unread popup. */
 export const TrayPopup: React.FC = () => {
+  const unreadInboxThreads = useAppStore((s) => s.unreadInboxThreads);
   const threads = useAppStore((s) => s.threads);
-  const openThread = useAppStore((s) => s.openThread);
   const markAllAsRead = useAppStore((s) => s.markAllAsRead);
-  const unread = threads.filter((t) => !t.isRead);
+  const unread = unreadInboxThreads.length > 0 ? unreadInboxThreads : threads.filter((t) => !t.isRead);
   const waiting = unread.filter((t) => t.category === "primary");
   const fyi = unread.filter((t) => t.category !== "primary");
 
   return (
-    <div
-      className="flex h-screen w-screen flex-col overflow-hidden p-3 text-[var(--text-primary)]"
-      style={{ backgroundColor: "var(--surface-popover)" }}
-    >
+    <div className="h-screen w-screen bg-transparent p-1.5">
+      <div
+        className="flex h-full w-full flex-col overflow-hidden rounded-[14px] border border-[var(--border-strong)] p-3 text-[var(--text-primary)]"
+        style={{
+          backgroundColor: "var(--surface-popover)",
+          boxShadow: "0 12px 32px rgba(0,0,0,0.48)",
+        }}
+      >
       <div className="flex items-center justify-between pb-2.5 border-b border-[var(--border-separator)]">
         <div className="flex items-center gap-2">
           <PoolbLogo size={22} variant="app-icon" />
           <PoolbWordmark size={15} />
           {unread.length > 0 && (
             <span className="rounded-full bg-[var(--palette-red)] px-1.5 text-[10.5px] font-bold text-white">
-              {unread.length}
+              {unread.length > 99 ? "99+" : unread.length}
             </span>
           )}
         </div>
@@ -193,7 +428,7 @@ export const TrayPopup: React.FC = () => {
           )}
           <button
             type="button"
-            onClick={() => window.open("/", "_blank")}
+            onClick={() => void invokeTauriSafe("notch_open_main")}
             className="inline-flex items-center gap-1 rounded-full bg-[var(--fill-pill)] px-2.5 py-1 text-[11.5px] font-medium hover:bg-[var(--fill-pill-hover)]"
           >
             <SquarePen size={12} /> Open
@@ -212,7 +447,7 @@ export const TrayPopup: React.FC = () => {
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => void openThread(t.id)}
+                  onClick={() => void invokeTauriSafe("notch_open_main", { threadId: t.id })}
                   className="flex w-full flex-col rounded-[9px] p-2 text-left hover:bg-[var(--fill-hover)]"
                 >
                   <div className="flex items-center justify-between gap-2 text-[12.5px] font-semibold">
@@ -238,7 +473,7 @@ export const TrayPopup: React.FC = () => {
                 <button
                   key={t.id}
                   type="button"
-                  onClick={() => void openThread(t.id)}
+                  onClick={() => void invokeTauriSafe("notch_open_main", { threadId: t.id })}
                   className="flex w-full flex-col rounded-[9px] p-2 text-left hover:bg-[var(--fill-hover)]"
                 >
                   <span className="truncate text-[12px] font-medium">{t.subject}</span>
@@ -264,6 +499,7 @@ export const TrayPopup: React.FC = () => {
           <Sparkles size={12} className="text-[var(--palette-purple)]" /> Ready
         </span>
         <span>↑/↓ navigate · Enter open</span>
+      </div>
       </div>
     </div>
   );
