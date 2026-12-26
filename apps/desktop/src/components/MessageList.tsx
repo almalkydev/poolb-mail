@@ -13,6 +13,7 @@ import {
   Megaphone,
   Paperclip,
   Search,
+  SquarePen,
   Star,
   Trash2,
   User,
@@ -70,11 +71,15 @@ interface MessageListProps {
 export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = false }) => {
   const settings = useAppStore((s) => s.settings);
   const threads = useAppStore((s) => s.threads);
+  const drafts = useAppStore((s) => s.drafts);
   const loadingThreads = useAppStore((s) => s.loadingThreads);
   const accounts = useAppStore((s) => s.accounts);
+  const workspaces = useAppStore((s) => s.workspaces);
   const folders = useAppStore((s) => s.folders);
   const labels = useAppStore((s) => s.labels);
 
+  const activeWorkspaceId = useAppStore((s) => s.activeWorkspaceId);
+  const activeAccountId = useAppStore((s) => s.activeAccountId);
   const activeMailboxRole = useAppStore((s) => s.activeMailboxRole);
   const activeFolderId = useAppStore((s) => s.activeFolderId);
   const activeLabelKey = useAppStore((s) => s.activeLabelKey);
@@ -88,12 +93,46 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
   const toggleThreadSelection = useAppStore((s) => s.toggleThreadSelection);
   const runBatchAction = useAppStore((s) => s.runBatchAction);
   const markAllAsRead = useAppStore((s) => s.markAllAsRead);
+  const openCompose = useAppStore((s) => s.openCompose);
+  const deleteDraft = useAppStore((s) => s.deleteDraft);
+  const pushToast = useAppStore((s) => s.pushToast);
   const alerts = useAppStore((s) => s.alerts);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [swipedId, setSwipedId] = useState<string | null>(null);
   const [swipeOffset, setSwipeOffset] = useState<number>(0);
   const settleTimerRef = useRef<number | null>(null);
+
+  const isDraftsView =
+    activeMailboxRole === "drafts" && !activeFolderId && !activeLabelKey;
+
+  const visibleDrafts = useMemo(() => {
+    if (!isDraftsView) return [];
+    const ws = activeWorkspaceId
+      ? workspaces.find((w) => w.id === activeWorkspaceId)
+      : null;
+    const q = filters.searchQuery.trim().toLowerCase();
+    return drafts
+      .filter((d) => {
+        if (activeAccountId && d.accountId !== activeAccountId) return false;
+        if (ws && ws.accountIds.length > 0 && !ws.accountIds.includes(d.accountId)) {
+          return false;
+        }
+        if (q) {
+          const hay = [
+            d.subject,
+            d.plainBody,
+            ...d.to.map((r) => `${r.name ?? ""} ${r.email}`),
+            ...d.cc.map((r) => `${r.name ?? ""} ${r.email}`),
+          ]
+            .join(" ")
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .sort((a, b) => b.updatedAt - a.updatedAt);
+  }, [isDraftsView, drafts, activeAccountId, activeWorkspaceId, workspaces, filters.searchQuery]);
 
   const showInboxTabs =
     settings.appearance.inboxTabsEnabled &&
@@ -251,9 +290,14 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
             {heading}
           </h1>
           <p className="text-[11.5px] text-[var(--text-secondary)] tabular-nums">
-            {threads.length === 0
-              ? "0 messages"
-              : `${threads.length} ${threads.length === 1 ? "message" : "messages"}${unreadCount > 0 ? ` · ${unreadCount} unread` : ""}`}
+            {isDraftsView
+              ? (() => {
+                  const total = visibleDrafts.length + threads.length;
+                  return total === 0 ? "0 drafts" : `${total} ${total === 1 ? "draft" : "drafts"}`;
+                })()
+              : threads.length === 0
+                ? "0 messages"
+                : `${threads.length} ${threads.length === 1 ? "message" : "messages"}${unreadCount > 0 ? ` · ${unreadCount} unread` : ""}`}
           </p>
         </div>
 
@@ -396,8 +440,114 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
         </div>
       </div>
 
+      {/* Local Saved Drafts Section (shown when viewing Drafts mailbox) */}
+      {isDraftsView && visibleDrafts.length > 0 && (
+        <div
+          className={cn(
+            "px-2 pb-2 space-y-1",
+            threads.length === 0 ? "flex-1 overflow-y-auto" : "shrink-0 max-h-[55%] overflow-y-auto border-b border-[var(--border-separator)] mb-1"
+          )}
+        >
+          {visibleDrafts.map((draft) => {
+            const acc = accountsById[draft.accountId];
+            const accColor = acc ? AVATAR_PALETTE[acc.colorIndex % AVATAR_PALETTE.length] : "#3E62FF";
+            const recipientsLabel =
+              draft.to.length > 0
+                ? draft.to.map((r) => r.name || r.email).join(", ")
+                : "(No recipient)";
+            const snippet = draft.plainBody.trim().replace(/\s+/g, " ");
+            return (
+              <div
+                key={draft.id}
+                role="button"
+                tabIndex={0}
+                onClick={() =>
+                  openCompose({
+                    draftId: draft.id,
+                    accountId: draft.accountId,
+                    to: draft.to,
+                    cc: draft.cc,
+                    bcc: draft.bcc,
+                    subject: draft.subject,
+                    body: draft.plainBody,
+                    signatureId: draft.signatureId,
+                    replyToMessageId: draft.replyToMessageId ?? undefined,
+                    replyMode: draft.replyMode ?? undefined,
+                  })
+                }
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    openCompose({
+                      draftId: draft.id,
+                      accountId: draft.accountId,
+                      to: draft.to,
+                      cc: draft.cc,
+                      bcc: draft.bcc,
+                      subject: draft.subject,
+                      body: draft.plainBody,
+                      signatureId: draft.signatureId,
+                      replyToMessageId: draft.replyToMessageId ?? undefined,
+                      replyMode: draft.replyMode ?? undefined,
+                    });
+                  }
+                }}
+                className="group relative flex cursor-pointer flex-col gap-1 rounded-[10px] border border-transparent bg-[var(--surface-settings-card)]/65 px-3 py-2.5 text-left transition-colors hover:border-[var(--border-separator)] hover:bg-[var(--fill-hover)]"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex min-w-0 items-center gap-1.5">
+                    <span
+                      className="h-2 w-2 shrink-0 rounded-full"
+                      style={{ backgroundColor: accColor }}
+                    />
+                    <span className="shrink-0 rounded-[5px] bg-[var(--palette-red)]/15 px-1.5 py-0.5 text-[10px] font-semibold text-[var(--palette-red)]">
+                      Draft
+                    </span>
+                    <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                      {recipientsLabel}
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <span className="text-[11px] text-[var(--text-tertiary)] tabular-nums">
+                      {formatRelativeTime(draft.updatedAt)}
+                    </span>
+                    <button
+                      type="button"
+                      title="Delete draft"
+                      aria-label="Delete draft"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        void deleteDraft(draft.id).then(() => {
+                          pushToast({
+                            label: "Draft deleted",
+                            kind: "delete",
+                            undoToken: null,
+                            expiresAt: Date.now() + 2500,
+                          });
+                        });
+                      }}
+                      className="inline-flex h-[22px] w-[22px] items-center justify-center rounded-full text-[var(--text-tertiary)] opacity-0 transition-all group-hover:opacity-100 hover:bg-[var(--palette-red)]/15 hover:text-[var(--palette-red)]"
+                    >
+                      <Trash2 size={12.5} />
+                    </button>
+                  </div>
+                </div>
+                <div className="truncate text-[12.5px] font-medium text-[var(--text-primary)]/90">
+                  {draft.subject.trim() || "(No subject)"}
+                </div>
+                {snippet && (
+                  <p className="line-clamp-2 text-[11.5px] leading-snug text-[var(--text-secondary)]">
+                    {snippet}
+                  </p>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
+
       {/* Virtualized Thread List or Empty State */}
-      {loadingThreads && threads.length === 0 ? (
+      {loadingThreads && threads.length === 0 && visibleDrafts.length === 0 ? (
         <div className="flex-1 space-y-3 p-3">
           {[0, 1, 2, 3, 4].map((i) => (
             <div key={i} className="space-y-2 rounded-[10px] p-2">
@@ -406,19 +556,36 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
             </div>
           ))}
         </div>
-      ) : threads.length === 0 ? (
+      ) : threads.length === 0 && visibleDrafts.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center px-6 text-center select-none">
           <Inbox size={40} strokeWidth={1.4} className="mb-3 text-[var(--text-primary)] opacity-25" />
           <p className="text-[15px] font-semibold text-[var(--text-primary)]">
-            {showInboxTabs ? `Nothing in ${INBOX_TABS.find((t) => t.kind === inboxTab)?.label ?? "Inbox"}` : "No Messages"}
+            {isDraftsView
+              ? "No Drafts"
+              : showInboxTabs
+                ? `Nothing in ${INBOX_TABS.find((t) => t.kind === inboxTab)?.label ?? "Inbox"}`
+                : "No Messages"}
           </p>
           <p className="mt-1 text-[12.5px] text-[var(--text-secondary)]">
-            {showInboxTabs
-              ? `No ${INBOX_TABS.find((t) => t.kind === inboxTab)?.label ?? ""} mail in ${heading} right now.`
-              : `${heading} is empty.`}
+            {isDraftsView
+              ? "Drafts you start or close before sending appear here."
+              : showInboxTabs
+                ? `No ${INBOX_TABS.find((t) => t.kind === inboxTab)?.label ?? ""} mail in ${heading} right now.`
+                : `${heading} is empty.`}
           </p>
+          {isDraftsView && (
+            <button
+              type="button"
+              onClick={() => openCompose()}
+              style={{ backgroundColor: "var(--compose-bg)", color: "var(--compose-ink)" }}
+              className="press-scale mt-4 inline-flex h-[32px] items-center gap-1.5 rounded-full px-4 text-[12.5px] font-semibold hover:opacity-90"
+            >
+              <SquarePen size={13.5} />
+              <span>New Draft</span>
+            </button>
+          )}
         </div>
-      ) : (
+      ) : threads.length === 0 ? null : (
         <div ref={scrollRef} className="flex-1 overflow-y-auto px-1.5 pb-2">
           <div
             style={{

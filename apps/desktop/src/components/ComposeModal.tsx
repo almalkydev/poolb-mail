@@ -20,7 +20,7 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import type { EmailAddress, EmailTemplate, RewriteStyle, SavedSignature } from "../lib/bindings";
+import type { Draft, EmailAddress, EmailTemplate, RewriteStyle, SavedSignature } from "../lib/bindings";
 import { useAppStore } from "../stores/useAppStore";
 import { cn } from "../lib/cn";
 import { extractErrorMessage, transport } from "../lib/transport";
@@ -66,6 +66,8 @@ export const ComposeModal: React.FC = () => {
 
   const closeCompose = useAppStore((s) => s.closeCompose);
   const sendMail = useAppStore((s) => s.sendMail);
+  const saveDraftStore = useAppStore((s) => s.saveDraft);
+  const deleteDraftStore = useAppStore((s) => s.deleteDraft);
   const pushToast = useAppStore((s) => s.pushToast);
 
   const [accountId, setAccountId] = useState("");
@@ -93,32 +95,49 @@ export const ComposeModal: React.FC = () => {
   const [selectedSigId, setSelectedSigId] = useState<string | null>(null);
   const [attachments, setAttachments] = useState<Array<{ id: string; filename: string; sizeBytes: number }>>([]);
   const [sending, setSending] = useState(false);
-  const [savedLabel, setSavedLabel] = useState("Draft saved");
+  const [savedLabel, setSavedLabel] = useState("New draft");
 
   const bodyRef = useRef<HTMLTextAreaElement>(null);
   const wasOpenRef = useRef(false);
   const aiReqSeqRef = useRef(0);
+  const draftIdRef = useRef<string | null>(null);
+  const createdAtRef = useRef<number>(Date.now());
+  const hasPersistedDraftRef = useRef(false);
+  const discardedOrSentRef = useRef(false);
+  const autoSaveTimerRef = useRef<number | null>(null);
 
   // Only initialize draft fields on open transition (false -> true) so background account
   // sync updates NEVER reset or wipe the user's in-progress email or AI generation!
   useEffect(() => {
     if (!open) {
       wasOpenRef.current = false;
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
       return;
     }
     if (wasOpenRef.current) return;
     wasOpenRef.current = true;
+    discardedOrSentRef.current = false;
 
     const defAcc =
       init?.accountId ??
       settings.composing.defaultAccountId ??
       accounts[0]?.id ??
       "";
+    draftIdRef.current = init?.draftId ?? null;
+    hasPersistedDraftRef.current = Boolean(init?.draftId);
+    createdAtRef.current = Date.now();
+
     setAccountId(defAcc);
     setToList(init?.to ?? []);
+    setToInput("");
     setCcList(init?.cc ?? []);
-    setBccList([]);
-    setShowCcBcc((init?.cc?.length ?? 0) > 0);
+    setCcInput("");
+    setBccList(init?.bcc ?? []);
+    setBccInput("");
+    setShowCcBcc(((init?.cc?.length ?? 0) + (init?.bcc?.length ?? 0)) > 0);
     setSubject(init?.subject ?? "");
     setBody(init?.body ?? "");
     setPrevBody(null);
@@ -128,17 +147,206 @@ export const ComposeModal: React.FC = () => {
     setAiStatusText(null);
     setShowEmojiPicker(false);
     setShowScheduleMenu(false);
-    setSavedLabel("Draft saved");
+    setSavedLabel(init?.draftId ? "Draft saved" : "New draft");
 
     Promise.all([transport.listTemplates(), transport.listSignatures()])
       .then(([tpls, sigs]) => {
         setTemplates(tpls);
         setSignatures(sigs);
-        const match = sigs.find((s) => s.accountId === defAcc);
-        setSelectedSigId(match?.id ?? null);
+        if (init?.signatureId !== undefined) {
+          setSelectedSigId(init.signatureId);
+        } else {
+          const match = sigs.find((s) => s.accountId === defAcc);
+          setSelectedSigId(match?.id ?? null);
+        }
       })
       .catch(() => {});
   }, [open, init, accounts, settings.composing.defaultAccountId]);
+
+  const buildDraftPayload = (): Draft | null => {
+    const finalTo = [...toList];
+    if (toInput.trim()) finalTo.push({ name: null, email: toInput.trim() });
+    const finalCc = [...ccList];
+    if (ccInput.trim()) finalCc.push({ name: null, email: ccInput.trim() });
+    const finalBcc = [...bccList];
+    if (bccInput.trim()) finalBcc.push({ name: null, email: bccInput.trim() });
+
+    const hasContent =
+      finalTo.length > 0 ||
+      finalCc.length > 0 ||
+      finalBcc.length > 0 ||
+      subject.trim().length > 0 ||
+      body.trim().length > 0 ||
+      attachments.length > 0;
+    if (!hasContent) return null;
+
+    if (!draftIdRef.current) {
+      draftIdRef.current =
+        typeof crypto !== "undefined" && "randomUUID" in crypto
+          ? `draft_${crypto.randomUUID()}`
+          : `draft_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    }
+    const now = Date.now();
+    const acc = accounts.find((a) => a.id === accountId) ?? accounts[0];
+    return {
+      id: draftIdRef.current,
+      accountId: accountId || acc?.id || "acc_work",
+      aliasId: null,
+      from: acc ? { name: acc.displayName || null, email: acc.email } : null,
+      to: finalTo,
+      cc: finalCc,
+      bcc: finalBcc,
+      subject,
+      htmlBody: body.trim()
+        ? `<p>${body
+            .replace(/&/g, "&amp;")
+            .replace(/</g, "&lt;")
+            .replace(/>/g, "&gt;")
+            .replace(/\n/g, "<br/>")}</p>`
+        : "",
+      plainBody: body,
+      quoteHtml: null,
+      quoteText: null,
+      inReplyTo: null,
+      references: [],
+      replyToMessageId: init?.replyToMessageId ?? null,
+      replyMode: init?.replyMode ?? null,
+      attachments: attachments.map((a) => ({
+        id: a.id,
+        filename: a.filename,
+        contentType: "application/octet-stream",
+        sizeBytes: a.sizeBytes,
+        filePath: null,
+        blobHash: null,
+      })),
+      signatureId: selectedSigId,
+      remoteUid: null,
+      createdAt: createdAtRef.current,
+      updatedAt: now,
+    };
+  };
+
+  const persistDraftNow = async (silent = true): Promise<boolean> => {
+    if (discardedOrSentRef.current) return false;
+    const payload = buildDraftPayload();
+    if (!payload) return false;
+    setSavedLabel("Saving…");
+    try {
+      await saveDraftStore(payload);
+      hasPersistedDraftRef.current = true;
+      setSavedLabel("Draft saved");
+      if (!silent) {
+        pushToast({
+          label: "Draft saved",
+          kind: "move",
+          undoToken: null,
+          expiresAt: Date.now() + 2500,
+        });
+      }
+      return true;
+    } catch {
+      setSavedLabel("Save failed");
+      return false;
+    }
+  };
+
+  // Debounced auto-save (800ms) while editing so drafts are never lost
+  useEffect(() => {
+    if (!open || !wasOpenRef.current || discardedOrSentRef.current || sending) return;
+    const hasContent =
+      toList.length > 0 ||
+      toInput.trim().length > 0 ||
+      ccList.length > 0 ||
+      ccInput.trim().length > 0 ||
+      bccList.length > 0 ||
+      bccInput.trim().length > 0 ||
+      subject.trim().length > 0 ||
+      body.trim().length > 0 ||
+      attachments.length > 0;
+    if (!hasContent) return;
+
+    setSavedLabel("Unsaved changes…");
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+    }
+    autoSaveTimerRef.current = window.setTimeout(() => {
+      void persistDraftNow(true);
+    }, 800);
+
+    return () => {
+      if (autoSaveTimerRef.current !== null) {
+        window.clearTimeout(autoSaveTimerRef.current);
+        autoSaveTimerRef.current = null;
+      }
+    };
+  }, [
+    open,
+    accountId,
+    toList,
+    toInput,
+    ccList,
+    ccInput,
+    bccList,
+    bccInput,
+    subject,
+    body,
+    selectedSigId,
+    attachments,
+    sending,
+  ]);
+
+  const handleCloseAndSaveDraft = async () => {
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    const saved = await persistDraftNow(true);
+    if (saved) {
+      pushToast({
+        label: "Saved to Drafts",
+        kind: "move",
+        undoToken: null,
+        expiresAt: Date.now() + 2600,
+      });
+    }
+    closeCompose();
+  };
+
+  const handleDiscardDraft = async () => {
+    discardedOrSentRef.current = true;
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
+    if (draftIdRef.current && hasPersistedDraftRef.current) {
+      try {
+        await deleteDraftStore(draftIdRef.current);
+      } catch {
+        /* ignore */
+      }
+      pushToast({
+        label: "Draft discarded",
+        kind: "delete",
+        undoToken: null,
+        expiresAt: Date.now() + 2500,
+      });
+    }
+    closeCompose();
+  };
+
+  // Escape key saves non-empty draft cleanly before closing
+  useEffect(() => {
+    if (!open) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        void handleCloseAndSaveDraft();
+      }
+    };
+    window.addEventListener("keydown", onEsc, true);
+    return () => window.removeEventListener("keydown", onEsc, true);
+  }, [open, accountId, toList, toInput, ccList, ccInput, bccList, bccInput, subject, body, selectedSigId, attachments]);
 
   if (!open) return null;
 
@@ -273,6 +481,11 @@ export const ComposeModal: React.FC = () => {
     }
 
     setSending(true);
+    discardedOrSentRef.current = true;
+    if (autoSaveTimerRef.current !== null) {
+      window.clearTimeout(autoSaveTimerRef.current);
+      autoSaveTimerRef.current = null;
+    }
     try {
       const sig = signatures.find((s) => s.id === selectedSigId);
       const sep = settings.composing.signatureSeparatorDashes ? "\n\n-- \n" : "\n\n";
@@ -282,7 +495,7 @@ export const ComposeModal: React.FC = () => {
       await sendMail({
         accountId: accountId || accounts[0]?.id || "acc_work",
         aliasId: null,
-        draftId: init?.draftId ?? null,
+        draftId: draftIdRef.current ?? init?.draftId ?? null,
         to: finalTo,
         cc: ccList,
         bcc: bccList,
@@ -304,6 +517,14 @@ export const ComposeModal: React.FC = () => {
         undoDelaySecs: null,
       });
       closeCompose();
+    } catch (err) {
+      discardedOrSentRef.current = false;
+      pushToast({
+        label: `Send failed: ${extractErrorMessage(err)}`,
+        kind: "send",
+        undoToken: null,
+        expiresAt: Date.now() + 5000,
+      });
     } finally {
       setSending(false);
     }
@@ -321,7 +542,7 @@ export const ComposeModal: React.FC = () => {
     <div
       className="fixed inset-0 z-50 flex items-center justify-center p-4"
       style={{ backgroundColor: "var(--scrim-modal)" }}
-      onClick={closeCompose}
+      onClick={() => void handleCloseAndSaveDraft()}
     >
       <div
         role="dialog"
@@ -336,13 +557,21 @@ export const ComposeModal: React.FC = () => {
       >
         {/* Top Titlebar (36px) */}
         <div className="flex h-[38px] shrink-0 items-center justify-between border-b border-[var(--border-separator)] px-4">
-          <span className="text-[11.5px] text-[var(--text-tertiary)]">{savedLabel}</span>
+          <button
+            type="button"
+            onClick={() => void persistDraftNow(false)}
+            title="Save draft now"
+            className="text-[11.5px] text-[var(--text-tertiary)] hover:text-[var(--text-primary)] transition-colors"
+          >
+            {savedLabel}
+          </button>
           <span className="max-w-[340px] truncate text-[13px] font-semibold text-[var(--text-primary)]">
             {subject.trim() || "New Message"}
           </span>
           <button
             type="button"
-            onClick={closeCompose}
+            onClick={() => void handleCloseAndSaveDraft()}
+            title="Save draft and close"
             className="inline-flex h-[26px] w-[26px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
           >
             <X size={14} />
@@ -856,7 +1085,7 @@ export const ComposeModal: React.FC = () => {
 
             <button
               type="button"
-              onClick={closeCompose}
+              onClick={() => void handleDiscardDraft()}
               title="Discard Draft"
               className="inline-flex h-[32px] w-[32px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--palette-red)]"
             >

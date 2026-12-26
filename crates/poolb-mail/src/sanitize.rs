@@ -230,13 +230,15 @@ impl HtmlSanitizer {
         builder.add_tag_attributes("img", ["src", "alt", "width", "height", "align", "border"]);
         builder.add_tag_attributes("a", ["href", "title", "hreflang"]);
 
-        // Strict URL scheme allowlist: http, https, mailto, tel, cid (NO javascript:, vbscript:, data:).
+        // Strict URL scheme allowlist: http, https, mailto, tel, cid, plus strictly filtered
+        // raster data:image/* inside <img src> only (data: on links or SVG is rejected below).
         let mut schemes = HashSet::new();
         schemes.insert("http");
         schemes.insert("https");
         schemes.insert("mailto");
         schemes.insert("tel");
         schemes.insert("cid");
+        schemes.insert("data");
         builder.url_schemes(schemes);
 
         // Enforce noopener noreferrer nofollow on every anchor.
@@ -303,6 +305,12 @@ impl HtmlSanitizer {
                 }
                 return Some(Cow::Borrowed(value));
             }
+            if elem.eq_ignore_ascii_case("img") && attr.eq_ignore_ascii_case("src") {
+                let lower = value.trim().to_ascii_lowercase();
+                if lower.starts_with("data:") && !is_safe_data_image_uri(&lower) {
+                    return None;
+                }
+            }
             if elem.eq_ignore_ascii_case("a") && attr.eq_ignore_ascii_case("href") {
                 let trimmed = value.trim();
                 let lower = trimmed.to_ascii_lowercase();
@@ -348,7 +356,12 @@ impl HtmlSanitizer {
                     return replace_img_src(tag, &rewritten, false);
                 }
 
-                // Only http(s) remote images remain; drop any data:/other unexpected schemes.
+                // Safe inline raster data:image/(png|jpeg|jpg|gif|webp);base64,... (never SVG!)
+                if is_safe_data_image_uri(&src_lower) {
+                    return tag.to_string();
+                }
+
+                // Only http(s) remote images remain; drop any other unexpected schemes.
                 if !src_lower.starts_with("http://") && !src_lower.starts_with("https://") {
                     return String::new();
                 }
@@ -487,6 +500,17 @@ fn escape_attr_value(raw: &str) -> String {
         .replace('"', "&quot;")
         .replace('<', "&lt;")
         .replace('>', "&gt;")
+}
+
+fn is_safe_data_image_uri(lower: &str) -> bool {
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "data:image/png;base64,",
+        "data:image/jpeg;base64,",
+        "data:image/jpg;base64,",
+        "data:image/gif;base64,",
+        "data:image/webp;base64,",
+    ];
+    ALLOWED_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 fn percent_encode_url(raw: &str) -> String {

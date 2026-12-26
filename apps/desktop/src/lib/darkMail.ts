@@ -154,6 +154,20 @@ export interface BuildEmailDocOptions {
   allowRemoteImages: boolean;
 }
 
+function decodeProxyTarget(raw: string): string | null {
+  try {
+    const clean = raw.replace(/&amp;/g, "&");
+    const u = new URL(clean.startsWith("http") ? clean : `http://poolb-proxy.localhost/${clean.replace(/^poolb-proxy:\/\//i, "")}`);
+    const target = u.searchParams.get("url");
+    if (target && /^https?:\/\//i.test(target)) {
+      return target;
+    }
+  } catch {
+    /* ignore malformed URL */
+  }
+  return null;
+}
+
 /**
  * Produces a complete, self-contained `srcdoc` HTML string for the sandboxed iframe.
  */
@@ -163,31 +177,41 @@ export function buildSandboxedEmailDocument(opts: BuildEmailDocOptions): string 
 
   const isTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
-  // WebView2 reaches custom protocols cleanly via http://<scheme>.localhost/... inside srcdoc iframes.
+  // Fallback rewrite for any un-inlined CID images
   if (isTauri) {
     body = body.replace(
       /\bsrc="poolb-cid:\/\/([^"]+)"/gi,
       'src="http://poolb-cid.localhost/$1"'
     );
-    body = body.replace(
-      /\bsrc="poolb-proxy:\/\/([^"]+)"/gi,
-      'src="http://poolb-proxy.localhost/$1"'
-    );
   }
 
   if (allowRemoteImages) {
+    // Load tracker-stripped remote images directly with no-referrer inside the zero-JS sandboxed iframe.
+    // This avoids WebView2 Private Network Access blocks on *.localhost from opaque null-origin srcdoc
+    // iframes and works reliably with Cloudflare/CDN-fronted email assets.
     body = body.replace(
       /data-poolb-remote-src="([^"]+)"/gi,
       (_match, rawUrl: string) => {
         const cleanUrl = rawUrl.replace(/&amp;/g, "&");
-        if (isTauri) {
-          return `src="http://poolb-proxy.localhost/fetch?url=${encodeURIComponent(cleanUrl)}"`;
+        return `src="${cleanUrl.replace(/"/g, "&quot;")}" referrerpolicy="no-referrer"`;
+      }
+    );
+    body = body.replace(
+      /\bsrc="((?:poolb-proxy:\/\/|http:\/\/poolb-proxy\.localhost\/)[^"]+)"/gi,
+      (match, rawProxy: string) => {
+        const target = decodeProxyTarget(rawProxy);
+        if (target) {
+          return `src="${target.replace(/"/g, "&quot;")}" referrerpolicy="no-referrer"`;
         }
-        return `src="${rawUrl}"`;
+        return match;
       }
     );
   } else {
-    // When user disabled remote images in Settings -> Security, also suppress any pre-proxied remote img src.
+    // When user disabled remote images in Settings -> Security, suppress every remote image URL.
+    body = body.replace(
+      /\bsrc="(https?:\/\/(?!poolb-cid\.localhost)[^"]+)"/gi,
+      'data-poolb-remote-src="$1"'
+    );
     body = body.replace(
       /\bsrc="(?:poolb-proxy:\/\/|http:\/\/poolb-proxy\.localhost\/)([^"]+)"/gi,
       'data-poolb-blocked-proxy="$1"'

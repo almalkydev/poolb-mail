@@ -87,11 +87,13 @@ export interface ComposeDraftInit {
   accountId?: string;
   to?: EmailAddress[];
   cc?: EmailAddress[];
+  bcc?: EmailAddress[];
   subject?: string;
   body?: string;
   replyToMessageId?: string;
   replyMode?: ReplyMode;
   draftId?: string;
+  signatureId?: string | null;
 }
 
 export interface AddAccountInit {
@@ -221,6 +223,9 @@ export interface AppState {
     opts?: { targetFolderId?: string | null; labelKey?: string | null; snoozeUntil?: number | null; toastLabel?: string }
   ) => Promise<void>;
   markAllAsRead: (opts?: { accountId?: string | null; folderId?: string | null }) => Promise<void>;
+  refreshDrafts: () => Promise<void>;
+  saveDraft: (draft: Draft) => Promise<Draft>;
+  deleteDraft: (draftId: string) => Promise<void>;
   sendMail: (req: SendMessageRequest) => Promise<void>;
   triggerUndo: (toastId?: string) => Promise<void>;
   dismissToast: (toastId: string) => void;
@@ -568,6 +573,9 @@ export const useAppStore = create<AppState>((set, get) => ({
       activeAccountId: accountId !== undefined ? accountId : s.activeAccountId,
       selectedThreadIds: [],
     }));
+    if (role === "drafts") {
+      void get().refreshDrafts();
+    }
     void get().refreshThreads();
   },
 
@@ -817,6 +825,28 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
+  refreshDrafts: async () => {
+    const drafts = await transport.listDrafts();
+    drafts.sort((a, b) => b.updatedAt - a.updatedAt);
+    set({ drafts });
+  },
+
+  saveDraft: async (draft) => {
+    const saved = await transport.saveDraft(draft);
+    set((s) => {
+      const next = [saved, ...s.drafts.filter((d) => d.id !== saved.id)].sort(
+        (a, b) => b.updatedAt - a.updatedAt
+      );
+      return { drafts: next };
+    });
+    return saved;
+  },
+
+  deleteDraft: async (draftId) => {
+    await transport.deleteDraft(draftId);
+    set((s) => ({ drafts: s.drafts.filter((d) => d.id !== draftId) }));
+  },
+
   sendMail: async (req) => {
     const res = await transport.sendMessage(req);
     get().pushToast({
@@ -826,6 +856,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       expiresAt: res.outboxEntry.undoUntil ?? Date.now() + 5000,
     });
     const drafts = await transport.listDrafts();
+    drafts.sort((a, b) => b.updatedAt - a.updatedAt);
     set({ drafts });
     await get().refreshThreads();
   },
@@ -1024,7 +1055,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           : [updated, ...st.aiSessions],
       };
     });
-    await get().refreshThreads();
+    await Promise.all([get().refreshThreads(), get().refreshDrafts()]);
   },
 
   refreshCalendar: async (startMs, endMs) => {

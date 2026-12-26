@@ -501,6 +501,72 @@ pub async fn list_threads(state: S<'_>, query: ThreadListQuery) -> CmdResult<Pag
     Ok(state.db.list_threads(&query).await?)
 }
 
+fn is_safe_raster_image_mime(mime: &str) -> bool {
+    let base = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    matches!(
+        base.as_str(),
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/bmp" | "image/x-icon"
+    )
+}
+
+/// Replaces `poolb-cid://` / `http://poolb-cid.localhost/` / `cid:` references in a message's
+/// sanitized HTML with inline `data:<mime>;base64,...` URIs read from the local CAS blob store.
+/// This ensures inline email logos and screenshots render 100% reliably inside sandboxed
+/// `<iframe sandbox="allow-popups ..." srcdoc>` on Windows WebView2 without opaque-origin
+/// Private Network Access blocks.
+fn inline_message_cids(state: &AppState, msg: &mut Message) {
+    use base64::Engine as _;
+    const MAX_INLINE_BYTES: usize = 5 * 1024 * 1024;
+
+    if msg.inline_cids.is_empty() {
+        return;
+    }
+    let Some(mut html) = msg.sanitized_html.take() else {
+        return;
+    };
+
+    for cid_ref in &msg.inline_cids {
+        if !is_safe_raster_image_mime(&cid_ref.content_type) {
+            continue;
+        }
+        let clean_cid = cid_ref.content_id.trim_matches(|c| c == '<' || c == '>');
+        if clean_cid.is_empty() {
+            continue;
+        }
+        let Ok(Some(bytes)) = state.db.cas().get(&cid_ref.blob_hash) else {
+            continue;
+        };
+        if bytes.is_empty() || bytes.len() > MAX_INLINE_BYTES {
+            continue;
+        }
+        let mime = cid_ref
+            .content_type
+            .split(';')
+            .next()
+            .unwrap_or("image/png")
+            .trim();
+        let data_uri = format!(
+            "data:{mime};base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bytes)
+        );
+
+        let candidates = [
+            format!("poolb-cid://{}/{clean_cid}", msg.id),
+            format!("http://poolb-cid.localhost/{}/{clean_cid}", msg.id),
+            format!("poolb-cid://msg/{clean_cid}"),
+            format!("http://poolb-cid.localhost/msg/{clean_cid}"),
+            format!("cid:{clean_cid}"),
+        ];
+        for needle in &candidates {
+            if html.contains(needle) {
+                html = html.replace(needle, &data_uri);
+            }
+        }
+    }
+
+    msg.sanitized_html = Some(html);
+}
+
 #[tauri::command]
 pub async fn get_thread_detail(state: S<'_>, thread_id: String) -> CmdResult<ThreadDetailResponse> {
     let thread = state
@@ -508,7 +574,10 @@ pub async fn get_thread_detail(state: S<'_>, thread_id: String) -> CmdResult<Thr
         .get_thread(&thread_id)
         .await?
         .ok_or_else(|| PoolbError::NotFound(format!("thread {thread_id}")))?;
-    let messages = state.db.get_thread_messages(&thread_id).await?;
+    let mut messages = state.db.get_thread_messages(&thread_id).await?;
+    for msg in &mut messages {
+        inline_message_cids(&state, msg);
+    }
     Ok(ThreadDetailResponse { thread, messages })
 }
 

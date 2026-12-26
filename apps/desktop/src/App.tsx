@@ -198,7 +198,7 @@ export const App: React.FC = () => {
         if (state.modals.searchPaletteOpen) state.setSearchPaletteOpen(false);
         else if (state.modals.settingsOpen) state.closeSettings();
         else if (state.modals.addAccountOpen) state.closeAddAccount();
-        else if (state.modals.composeOpen) state.closeCompose();
+        else if (state.modals.composeOpen) return;
         else if (state.modals.onboardingOpen) {
           void state.updateSettings((s) => ({
             ...s,

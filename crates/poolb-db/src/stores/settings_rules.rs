@@ -21,6 +21,7 @@ use crate::codec::{
 pub const MAX_RULE_UNDO_LOG_ENTRIES: usize = 200;
 
 const APP_SETTINGS_KV_KEY: &str = "app_settings";
+const REMOTE_IMAGES_DEFAULT_MIGRATED_KEY: &str = "migrated_remote_images_default_v1";
 
 // ============================================================================
 // SettingsStore
@@ -30,10 +31,21 @@ const APP_SETTINGS_KV_KEY: &str = "app_settings";
 impl SettingsStore for PoolbDb {
     async fn load_settings(&self) -> PoolbResult<AppSettings> {
         let raw = self.get_kv(APP_SETTINGS_KV_KEY).await?;
-        match raw {
-            Some(json) => from_json::<AppSettings>(&json),
-            None => Ok(AppSettings::default()),
+        let mut settings = match raw {
+            Some(json) => from_json::<AppSettings>(&json)?,
+            None => AppSettings::default(),
+        };
+        // One-time upgrade for existing v0.1.0 databases that persisted `alwaysLoadRemoteImages: false`
+        // before remote images became enabled by default. Once migrated, explicit user toggles to false
+        // are preserved permanently.
+        if self.get_kv(REMOTE_IMAGES_DEFAULT_MIGRATED_KEY).await?.is_none() {
+            if !settings.security.always_load_remote_images {
+                settings.security.always_load_remote_images = true;
+                let _ = self.save_settings(&settings).await;
+            }
+            let _ = self.set_kv(REMOTE_IMAGES_DEFAULT_MIGRATED_KEY, "1").await;
         }
+        Ok(settings)
     }
 
     async fn save_settings(&self, settings: &AppSettings) -> PoolbResult<()> {
