@@ -1,4 +1,4 @@
-import type { LabelColor } from "./bindings";
+import type { LabelColor, MailCategory, Thread } from "./bindings";
 
 export const AVATAR_PALETTE = [
   "#0A84FF",
@@ -25,6 +25,31 @@ export const LABEL_COLOR_HEX: Record<LabelColor, string> = {
   rose: "#E33D6B",
   slate: "#7C8594",
 };
+
+const CATEGORY_TO_BUILTIN_LABEL: Partial<Record<MailCategory, string>> = {
+  updates: "cat:updates",
+  receipts: "cat:receipts",
+  promotions: "cat:promotions",
+  security: "cat:security",
+  social: "cat:social",
+  newsletters: "cat:newsletters",
+  waiting_for_reply: "followup",
+};
+
+/** Returns explicit thread labels plus the built-in category label for non-primary emails. */
+export function getThreadEffectiveLabelKeys(
+  thread: Pick<Thread, "labelKeys" | "category" | "followUpAt">
+): string[] {
+  const out = [...thread.labelKeys];
+  const catLbl = CATEGORY_TO_BUILTIN_LABEL[thread.category];
+  if (catLbl && !out.includes(catLbl)) {
+    out.push(catLbl);
+  }
+  if (thread.followUpAt && !out.includes("followup")) {
+    out.push("followup");
+  }
+  return out;
+}
 
 export function hashColor(input: string): string {
   let h = 2166136261;

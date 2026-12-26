@@ -1,29 +1,24 @@
-## Poolb Mail v1.0.2 — Instant Tab Switching, Unread Indicators, Button-Aligned Menus & Cleaner Emails
+## Poolb Mail v1.0.3 — Working Labels & Updates View, Fixed Windows Notch HUD & Updater Polish
 
-Poolb Mail v1.0.2 focuses on speed, visual clarity, and everyday polish across the desktop client.
+Poolb Mail v1.0.3 fixes sidebar Labels (`Updates`, `Receipts`, `Promotions`, `Security`, `Social`, `Newsletters`, and `Waiting for Reply`), overhauls the floating Windows Notch HUD, and polishes release notes formatting.
 
 ### What's New & Fixed
 
-- **Instant Tab Switching on Fresh Starts**
-  - Statically bundled and pre-warmed Calendar, Contacts, Notes, and Bookmarks views while splitting fast local SQLite hydration from background AI CLI probes, eliminating the blank screen delay when switching tabs right after launch.
-  - Switched primary views to keep-alive toggling with a crisp compositor fade so scroll positions and editor state stay intact across switches, while pausing idle Calendar timers when hidden.
+- **Working Sidebar Labels (`Updates`, `Receipts`, `Promotions`, `Security`, `Social`, `Newsletters`, `Waiting for Reply`)**
+  - Fixed sidebar Label views showing `0 messages / is empty`: clicking **Updates** or any built-in Label now matches both explicitly labeled threads and offline-classified emails across all synced accounts (excluding Trash and Junk).
+  - Searching inside a Label view now finds matching emails accurately.
+  - Newly synced IMAP/Gmail and Microsoft Graph emails now automatically attach their matching built-in category label key, and toggling a built-in label from the Reader Label Picker or message chip stays bidirectionally in sync with Inbox category tabs.
+  - Inline colored label pills and Label Picker checkmarks now appear immediately on both existing and newly synced emails.
 
-- **Clear Unread Location Indicators & Unclipped Ping Badges**
-  - Added crisp red unread count badges to inactive Inbox category tabs (`Primary`, `Updates`, `Promotions`, `Social`) and inline pill counts on active tabs so unread messages outside Primary are never hidden.
-  - Upgraded the TitleBar **Notifications** popover to list each unread email with sender, subject, relative time, and its category tab badge—clicking any item jumps straight to that tab and opens the message.
-  - Fixed top/side clipping on unread ping numbers in both the Inbox category tab bar and the left Activity Rail, and capped high counts cleanly to `99+`.
+- **Fixed Windows Notch HUD (True Transparency, Dynamic Sizing & Live Interactions)**
+  - Removed the solid black rectangle behind the floating Notch HUD and Tray Popup on Windows WebView2 by setting true `Color(0, 0, 0, 0)` transparency, `shadow(false)`, and transparent auxiliary window backgrounds.
+  - Added dynamic native window sizing and DPI-aware top-center positioning so the collapsed pill stays compact without blocking browser tabs underneath, and the expanded card fits completely with zero bottom clipping.
+  - Added working **Open**, **Hide (`X`)**, **Read / Archive / Snooze / Trash**, **Copy OTP**, **Quick Ask AI** handoff into the main window, and a working **Settings > Notch Actions > Show Preview** trigger.
 
-- **Button-Aligned Universal Context Menus**
-  - Context menus now anchor cleanly to the exact button, tab, sidebar row, or rail icon you right-click (with smart viewport edge flipping and subtle active-button highlighting) while suppressing Edge WebView2's native browser menu everywhere and staying quiet on blank background areas.
-  - Added tailored right-click actions across the Activity Rail, TitleBar, Mailbox Sidebar, Inbox category tabs and filters, Mail rows, Drafts, Reader, Ask AI bubbles, Notes, Calendar, Contacts, and Bookmarks.
-
-- **Compact Email Reading View**
-  - Trimmed trailing empty whitespace and excessive spacer padding inside HTML emails and switched the sandboxed email frame to auto-size cleanly to real content height.
-
-- **Updated Web Domain (`poolb.email`)**
-  - Updated the app website and notification domain references from `poolb.app` to `poolb.email`.
+- **Cleaner Release Notes & Auto-Updater Hardening**
+  - Fixed UTF-8 encoding when generating `latest.json` release manifests and added defensive BOM stripping and `github-releases.githubusercontent.com` host allowlisting in the auto-updater.
 
 ### Downloads
-- **`Poolb-Mail-1.0.2-x64-setup.exe`** — Windows 10/11 (x64) installer
+- **`Poolb-Mail-1.0.3-x64-setup.exe`** — Windows 10/11 (x64) installer
 - **`poolb.exe`** — Optional command-line client
 - **`SHA256SUMS.txt`** & **`latest.json`** — Verification checksums and auto-updater manifest

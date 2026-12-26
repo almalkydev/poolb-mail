@@ -46,6 +46,7 @@ import {
   formatBytes,
   formatRelativeTime,
   getInitials,
+  getThreadEffectiveLabelKeys,
   hashColor,
   LABEL_COLOR_HEX,
 } from "../lib/format";
@@ -621,7 +622,8 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                 style={{ backgroundColor: "var(--surface-popover)", boxShadow: "var(--shadow-popover)" }}
               >
                 {labels.map((lbl) => {
-                  const active = activeThread.labelKeys.includes(lbl.key);
+                  const effectiveLabels = getThreadEffectiveLabelKeys(activeThread);
+                  const active = effectiveLabels.includes(lbl.key);
                   const hex = LABEL_COLOR_HEX[lbl.color] ?? "#2973EB";
                   return (
                     <button
@@ -728,7 +730,7 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                   {account.accountName}
                 </span>
               )}
-              {activeThread.labelKeys.map((lk) => {
+              {getThreadEffectiveLabelKeys(activeThread).map((lk) => {
                 const lbl = labelsByKey[lk];
                 if (!lbl) return null;
                 const hex = LABEL_COLOR_HEX[lbl.color] ?? "#2973EB";

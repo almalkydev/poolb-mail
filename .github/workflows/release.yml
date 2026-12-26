@@ -146,7 +146,8 @@ jobs:
             "$setupHash *$($stagedSetup.Name)",
             "$cliHash *$($stagedCli.Name)"
           ) -join "`n"
-          Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Value ($sums + "`n") -NoNewline -Encoding UTF8
+          $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
+          [System.IO.File]::WriteAllText((Join-Path $outDir "SHA256SUMS.txt"), ($sums + "`n"), $utf8NoBom)
 
           $downloadUrl = "https://github.com/$env:GITHUB_REPO/releases/download/$env:RELEASE_TAG/$($stagedSetup.Name)"
           $releaseUrl = "https://github.com/$env:GITHUB_REPO/releases/tag/$env:RELEASE_TAG"
@@ -160,7 +161,7 @@ jobs:
 
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
           $releaseNotesText = if (Test-Path "RELEASE_NOTES.md") {
-            (Get-Content -Raw "RELEASE_NOTES.md").Trim()
+            [System.IO.File]::ReadAllText((Resolve-Path "RELEASE_NOTES.md").Path, [System.Text.Encoding]::UTF8).Trim()
           } else {
             "Poolb Mail $env:RELEASE_TAG — see release page for full changelog and SHA-256 verification."
           }
@@ -186,7 +187,7 @@ jobs:
             }
           }
           $manifestJson = $manifest | ConvertTo-Json -Depth 6
-          Set-Content -Path (Join-Path $outDir "latest.json") -Value $manifestJson -Encoding UTF8
+          [System.IO.File]::WriteAllText((Join-Path $outDir "latest.json"), $manifestJson, $utf8NoBom)
 
           Write-Host "Staged release artifacts:"
           Get-ChildItem $outDir | Format-Table Name, Length

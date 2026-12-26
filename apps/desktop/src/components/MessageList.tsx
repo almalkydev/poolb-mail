@@ -30,6 +30,7 @@ import {
   formatDateBucket,
   formatRelativeTime,
   getInitials,
+  getThreadEffectiveLabelKeys,
   hashColor,
   LABEL_COLOR_HEX,
 } from "../lib/format";
@@ -206,7 +207,7 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
         !wideMode &&
         density !== "compact" &&
         settings.labelsPrefs.showInMessageList &&
-        item.thread.labelKeys.length > 0;
+        getThreadEffectiveLabelKeys(item.thread).length > 0;
       return baseRowHeight + (hasLabels ? 24 : 0);
     },
     overscan: 8,
@@ -1113,9 +1114,11 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
                             )}
 
                             {/* Inline Label Pills */}
-                            {settings.labelsPrefs.showInMessageList && thread.labelKeys.length > 0 && density !== "compact" && (
+                            {settings.labelsPrefs.showInMessageList &&
+                              getThreadEffectiveLabelKeys(thread).length > 0 &&
+                              density !== "compact" && (
                               <div className="mt-1 flex flex-wrap gap-1">
-                                {thread.labelKeys.slice(0, 2).map((lk) => {
+                                {getThreadEffectiveLabelKeys(thread).slice(0, 2).map((lk) => {
                                   const lbl = labelsByKey[lk];
                                   if (!lbl) return null;
                                   const hex = LABEL_COLOR_HEX[lbl.color] ?? "#2973EB";

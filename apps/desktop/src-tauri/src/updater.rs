@@ -365,7 +365,9 @@ fn validate_url_with_hosts(raw: &str, allow_api: bool) -> Result<Url, String> {
             path.to_ascii_lowercase()
                 .starts_with(&repo_prefix.to_ascii_lowercase())
         }
-        "objects.githubusercontent.com" | "release-assets.githubusercontent.com" => {
+        "objects.githubusercontent.com"
+        | "release-assets.githubusercontent.com"
+        | "github-releases.githubusercontent.com" => {
             path.starts_with('/') && path.len() > 1
         }
         "api.github.com" if allow_api => {
@@ -824,8 +826,9 @@ async fn try_fetch_latest_manifest(
         return Err(format!("latest.json returned HTTP {}", resp.status().as_u16()));
     }
     let body = read_body_limited(resp, MAX_METADATA_BYTES).await?;
+    let clean_body = body.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(&body);
     let manifest: LatestManifest =
-        serde_json::from_slice(&body).map_err(|e| format!("invalid latest.json: {e}"))?;
+        serde_json::from_slice(clean_body).map_err(|e| format!("invalid latest.json: {e}"))?;
     parse_manifest_result(current_version, channel, manifest, EMBEDDED_UPDATE_PUBKEY)
 }
 

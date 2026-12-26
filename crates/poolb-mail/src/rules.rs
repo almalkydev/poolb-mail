@@ -678,6 +678,21 @@ pub fn classify_category(msg: &Message) -> MailCategory {
     MailCategory::Primary
 }
 
+/// Maps a non-primary `MailCategory` to its corresponding built-in Poolb sidebar label key.
+#[must_use]
+pub fn category_to_builtin_label(category: MailCategory) -> Option<&'static str> {
+    match category {
+        MailCategory::Updates => Some("cat:updates"),
+        MailCategory::Receipts => Some("cat:receipts"),
+        MailCategory::Promotions => Some("cat:promotions"),
+        MailCategory::Security => Some("cat:security"),
+        MailCategory::Social => Some("cat:social"),
+        MailCategory::Newsletters => Some("cat:newsletters"),
+        MailCategory::WaitingForReply => Some("followup"),
+        MailCategory::Primary => None,
+    }
+}
+
 fn match_any_text(haystacks: &[&str], op: RuleOperator, needle: &str) -> bool {
     match op {
         RuleOperator::NotContains | RuleOperator::NotEquals | RuleOperator::IsNot => {

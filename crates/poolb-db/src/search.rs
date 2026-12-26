@@ -639,7 +639,7 @@ pub fn build_search_sql(query: &MailSearchQuery) -> BuiltSearchSql {
         where_clauses.push(format!("m.category IN ({})", placeholders.join(", ")));
     }
 
-    // Label filters (match exact key OR case-insensitive label display name)
+    // Label filters (match exact key, case-insensitive label display name, OR built-in category)
     let mut labels = parsed.labels.clone();
     if let Some(ref lk) = query.label_key
         && !lk.trim().is_empty()
@@ -649,11 +649,29 @@ pub fn build_search_sql(query: &MailSearchQuery) -> BuiltSearchSql {
     for lbl in labels {
         let lower = lbl.to_ascii_lowercase();
         let p_key = push_param(Value::Text(lower.clone()));
-        let p_name = push_param(Value::Text(lower));
-        where_clauses.push(format!(
-            "EXISTS (SELECT 1 FROM message_labels ml LEFT JOIN labels l ON l.key = ml.label_key \
-             WHERE ml.message_id = m.id AND (LOWER(ml.label_key) = {p_key} OR LOWER(COALESCE(l.name, '')) = {p_name}))"
-        ));
+        let p_name = push_param(Value::Text(lower.clone()));
+        let builtin_cat = match lower.as_str() {
+            "cat:updates" | "updates" => Some("updates"),
+            "cat:receipts" | "receipts" => Some("receipts"),
+            "cat:promotions" | "promotions" => Some("promotions"),
+            "cat:security" | "security" => Some("security"),
+            "cat:social" | "social" => Some("social"),
+            "cat:newsletters" | "newsletters" => Some("newsletters"),
+            "followup" | "waiting_for_reply" | "waiting for reply" => Some("waiting_for_reply"),
+            _ => None,
+        };
+        if let Some(cat) = builtin_cat {
+            where_clauses.push(format!(
+                "(EXISTS (SELECT 1 FROM message_labels ml LEFT JOIN labels l ON l.key = ml.label_key \
+                  WHERE ml.message_id = m.id AND (LOWER(ml.label_key) = {p_key} OR LOWER(COALESCE(l.name, '')) = {p_name})) \
+                  OR m.category = '{cat}')"
+            ));
+        } else {
+            where_clauses.push(format!(
+                "EXISTS (SELECT 1 FROM message_labels ml LEFT JOIN labels l ON l.key = ml.label_key \
+                 WHERE ml.message_id = m.id AND (LOWER(ml.label_key) = {p_key} OR LOWER(COALESCE(l.name, '')) = {p_name}))"
+            ));
+        }
     }
 
     // Date bounds (strictest intersection of struct fields + operators)

@@ -602,6 +602,11 @@ impl GraphMailClient {
             ai_summary: None,
         };
         msg.category = classify_category(&msg);
+        if let Some(lbl) = crate::rules::category_to_builtin_label(msg.category)
+            && !msg.label_keys.iter().any(|k| k == lbl)
+        {
+            msg.label_keys.push(lbl.to_string());
+        }
         msg
     }
 }

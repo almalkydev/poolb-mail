@@ -754,7 +754,23 @@ class MockTransport implements PoolbTransport {
       items = items.filter((t) => t.category === query.category);
     }
     if (query.labelKey) {
-      items = items.filter((t) => t.labelKeys.includes(query.labelKey!));
+      const lk = query.labelKey;
+      const catMap: Record<string, string> = {
+        "cat:updates": "updates",
+        "cat:receipts": "receipts",
+        "cat:promotions": "promotions",
+        "cat:security": "security",
+        "cat:social": "social",
+        "cat:newsletters": "newsletters",
+        followup: "waiting_for_reply",
+      };
+      const mappedCat = catMap[lk];
+      items = items.filter(
+        (t) =>
+          t.labelKeys.includes(lk) ||
+          (mappedCat ? t.category === mappedCat : false) ||
+          (lk === "followup" && t.followUpAt !== null)
+      );
     }
     if (query.triageGroup) {
       items = items.filter((t) => t.triageGroup === query.triageGroup);
@@ -1836,7 +1852,7 @@ class MockTransport implements PoolbTransport {
     await delay(420);
     const channel: UpdateChannel = opts?.channel ?? this.settings.updates.channel ?? "stable";
     const isBeta = channel === "beta" || Boolean(opts?.includePrerelease);
-    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.2";
+    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.3";
     const assetName = `Poolb-Mail-${latestVersion}-x64-setup.exe`;
     const result: UpdateCheckResult = {
       status: "update_available",

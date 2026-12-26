@@ -341,6 +341,11 @@ impl MimeParser {
         };
 
         message.category = classify_category(&message);
+        if let Some(lbl) = crate::rules::category_to_builtin_label(message.category)
+            && !message.label_keys.iter().any(|k| k == lbl)
+        {
+            message.label_keys.push(lbl.to_string());
+        }
 
         Ok(ParsedEmail {
             message,

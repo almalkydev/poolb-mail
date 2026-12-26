@@ -25,6 +25,22 @@ use crate::search::build_search_sql;
 /// Maximum number of cached AI summaries retained in `ai_summaries` per specification.
 pub const MAX_AI_SUMMARIES: usize = 2000;
 
+/// Maps Poolb's 7 built-in sidebar label keys to their corresponding `messages.category` /
+/// `threads.category` SQL values so both explicit labels and offline-classified emails
+/// populate sidebar label views seamlessly.
+fn builtin_label_to_category(key: &str) -> Option<&'static str> {
+    match key.trim().to_ascii_lowercase().as_str() {
+        "cat:updates" => Some("updates"),
+        "cat:receipts" => Some("receipts"),
+        "cat:promotions" => Some("promotions"),
+        "cat:security" => Some("security"),
+        "cat:social" => Some("social"),
+        "cat:newsletters" => Some("newsletters"),
+        "followup" => Some("waiting_for_reply"),
+        _ => None,
+    }
+}
+
 /// Follow-up nudge record stored in the `follow_ups` table.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FollowUpRecord {
@@ -1009,11 +1025,27 @@ impl MailStore for PoolbDb {
                 }
 
                 if let Some(ref lk) = q.label_key {
+                    if q.folder_id.is_none() && q.mailbox_role.is_none() {
+                        join_folders = true;
+                        where_parts.push("f.role NOT IN ('trash', 'junk')".to_string());
+                    }
                     params.push(Value::Text(lk.clone()));
-                    where_parts.push(format!(
-                        "EXISTS (SELECT 1 FROM thread_labels tl WHERE tl.thread_id = t.id AND tl.label_key = ?{})",
-                        params.len()
-                    ));
+                    let p = params.len();
+                    if lk == "followup" {
+                        where_parts.push(format!(
+                            "(EXISTS (SELECT 1 FROM thread_labels tl WHERE tl.thread_id = t.id AND tl.label_key = ?{p}) \
+                              OR t.category = 'waiting_for_reply' OR t.follow_up_at IS NOT NULL)"
+                        ));
+                    } else if let Some(cat) = builtin_label_to_category(lk) {
+                        where_parts.push(format!(
+                            "(EXISTS (SELECT 1 FROM thread_labels tl WHERE tl.thread_id = t.id AND tl.label_key = ?{p}) \
+                              OR t.category = '{cat}')"
+                        ));
+                    } else {
+                        where_parts.push(format!(
+                            "EXISTS (SELECT 1 FROM thread_labels tl WHERE tl.thread_id = t.id AND tl.label_key = ?{p})"
+                        ));
+                    }
                 }
 
                 if let Some(ref tg) = q.triage_group {
@@ -1374,7 +1406,7 @@ impl MailStore for PoolbDb {
                 {
                     let mut sel = tx
                         .prepare_cached(
-                            "SELECT thread_id, label_keys_json FROM messages WHERE id = ?1",
+                            "SELECT thread_id, label_keys_json, category FROM messages WHERE id = ?1",
                         )
                         .map_err(map_sql_err)?;
                     let mut ins_lbl = tx
@@ -1388,13 +1420,19 @@ impl MailStore for PoolbDb {
                         )
                         .map_err(map_sql_err)?;
                     let mut upd_msg = tx
-                        .prepare_cached("UPDATE messages SET label_keys_json = ?2 WHERE id = ?1")
+                        .prepare_cached(
+                            "UPDATE messages SET label_keys_json = ?2, category = ?3 WHERE id = ?1",
+                        )
                         .map_err(map_sql_err)?;
 
                     for mid in &ids {
-                        if let Some((tid, existing_json)) = sel
+                        if let Some((tid, existing_json, mut current_cat)) = sel
                             .query_row(params![mid], |row| {
-                                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                ))
                             })
                             .optional()
                             .map_err(map_sql_err)?
@@ -1404,17 +1442,37 @@ impl MailStore for PoolbDb {
                                     .into_iter()
                                     .collect();
                             for k in &add {
+                                if let Some(new_cat) = builtin_label_to_category(k) {
+                                    // Keep message category in sync when applying a built-in category label
+                                    if k.starts_with("cat:") {
+                                        let old_cat_keys: Vec<String> = set
+                                            .iter()
+                                            .filter(|existing| existing.starts_with("cat:") && *existing != k)
+                                            .cloned()
+                                            .collect();
+                                        for old_k in old_cat_keys {
+                                            set.remove(&old_k);
+                                            del_lbl.execute(params![mid, old_k]).map_err(map_sql_err)?;
+                                        }
+                                    }
+                                    current_cat = new_cat.to_string();
+                                }
                                 set.insert(k.clone());
                                 ins_lbl.execute(params![mid, k]).map_err(map_sql_err)?;
                             }
                             for k in &remove {
                                 set.remove(k);
                                 del_lbl.execute(params![mid, k]).map_err(map_sql_err)?;
+                                if let Some(rem_cat) = builtin_label_to_category(k)
+                                    && current_cat == rem_cat
+                                {
+                                    current_cat = "primary".to_string();
+                                }
                             }
                             let new_vec: Vec<String> = set.into_iter().collect();
                             let new_json = to_json(&new_vec)?;
                             upd_msg
-                                .execute(params![mid, new_json])
+                                .execute(params![mid, new_json, current_cat])
                                 .map_err(map_sql_err)?;
                             affected_threads.insert(tid);
                         }
