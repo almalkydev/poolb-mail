@@ -703,7 +703,8 @@ impl TranslationService {
             .map(|(code, name, size_bytes)| {
                 let to_en = self.models_root.join(format!("{code}-en"));
                 let from_en = self.models_root.join(format!("en-{code}"));
-                let downloaded = to_en.is_dir() && from_en.is_dir();
+                let manifest = self.models_root.join(code).join("pack.json");
+                let downloaded = (to_en.is_dir() && from_en.is_dir()) || manifest.is_file();
                 LanguagePack {
                     code: code.to_string(),
                     name: name.to_string(),
@@ -737,22 +738,18 @@ impl TranslationService {
         }
 
         let target = normalize_language_code(&req.target_language);
-        let is_html = msg
-            .sanitized_html
-            .as_deref()
-            .is_some_and(|h| !h.trim().is_empty());
-        let plain_body = extract_readable_body(&msg, 24_000);
-        let source_content = if is_html {
-            msg.sanitized_html.clone().unwrap_or_else(|| plain_body.clone())
-        } else {
-            plain_body.clone()
-        };
+        let plain_body = extract_readable_body(&msg, 16_000);
+        if plain_body.trim().is_empty() {
+            return Err(PoolbError::InvalidInput(
+                "This email has no readable text to translate.".to_string(),
+            ));
+        }
 
         let detected = detect_language(&plain_body);
         let cache_key = format!(
             "{target}:{}:{}",
-            source_content.len(),
-            blake3_hex(source_content.as_bytes())
+            plain_body.len(),
+            blake3_hex(plain_body.as_bytes())
         );
         if let Some(mut hit) = self.cache.get(&cache_key) {
             hit.cached = true;
@@ -765,7 +762,7 @@ impl TranslationService {
                 source_language: detected.code,
                 target_language: target,
                 detected_confidence: detected.confidence,
-                translated_html: is_html.then_some(source_content.clone()),
+                translated_html: None,
                 translated_text: Some(plain_body),
                 engine: TranslationEngine::OfflineBergamot,
                 cached: false,
@@ -776,7 +773,7 @@ impl TranslationService {
 
         // Tier A: Try offline Bergamot DLL + installed language packs on a 16 MiB stack thread
         if let Some(translated) = self
-            .try_translate_offline(&detected.code, &target, &source_content, is_html)
+            .try_translate_offline(&detected.code, &target, &plain_body, false)
             .await?
         {
             let fixed = fix_cjk_spacing(&detected.code, &translated);
@@ -784,8 +781,8 @@ impl TranslationService {
                 source_language: detected.code,
                 target_language: target,
                 detected_confidence: detected.confidence,
-                translated_html: is_html.then_some(fixed.clone()),
-                translated_text: (!is_html).then_some(fixed),
+                translated_html: None,
+                translated_text: Some(fixed),
                 engine: TranslationEngine::OfflineBergamot,
                 cached: false,
             };
@@ -797,28 +794,20 @@ impl TranslationService {
         let settings = self.settings_store.load_settings().await?;
         if !req.allow_ai_fallback && !settings.translation.allow_ai_fallback {
             return Err(PoolbError::NotFound(format!(
-                "Offline translation pack for {} -> {} is not installed, and AI fallback is disabled.",
+                "Enable AI Translation Fallback in Settings -> Translation to translate from {} to {}.",
                 detected.code, target
             )));
         }
 
         let resolved = self.router.resolve_provider(&settings, None, None).await?;
-        let system = if is_html {
-            format!(
-                "You translate HTML emails accurately into language code `{target}`. \
-                 Preserve all HTML tags, attributes, links, and formatting verbatim; translate ONLY visible text nodes. \
-                 Output ONLY the translated HTML with no explanation."
-            )
-        } else {
-            format!(
-                "You translate emails accurately into language code `{target}`. \
-                 Preserve paragraph breaks, names, numbers, and links. Output ONLY the translated text with no explanation."
-            )
-        };
+        let system = format!(
+            "You translate emails accurately into language code `{target}`. \
+             Preserve paragraph breaks, names, amounts, dates, and links. Output ONLY the translated text with no preamble or explanation."
+        );
 
         let llm_req = LlmRequest {
             system: Some(system),
-            messages: vec![LlmMessage::user(truncate_chars(&source_content, 24_000))],
+            messages: vec![LlmMessage::user(truncate_chars(&plain_body, 16_000))],
             tools: Vec::new(),
             tool_choice: ToolChoice::None,
             max_tokens: Some(4096),
@@ -836,8 +825,8 @@ impl TranslationService {
             source_language: detected.code,
             target_language: target,
             detected_confidence: detected.confidence,
-            translated_html: is_html.then_some(translated.clone()),
-            translated_text: (!is_html).then_some(translated),
+            translated_html: None,
+            translated_text: Some(translated),
             engine: TranslationEngine::AiFallback,
             cached: false,
         };

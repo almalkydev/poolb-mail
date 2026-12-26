@@ -323,17 +323,31 @@ export const NotesPage: React.FC = () => {
   };
 
   const handleDeleteNote = async (note: Note) => {
-    await deleteNote(note.id);
-    if (selectedNoteId === note.id) {
-      const remaining = notes.filter((n) => n.id !== note.id);
-      setSelectedNoteId(remaining[0]?.id ?? null);
+    // Cancel any pending debounced auto-save so it never resurrects the deleted note.
+    if (saveTimerRef.current) {
+      clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
     }
-    pushToast({
-      label: `Deleted "${note.title}"`,
-      kind: "delete",
-      undoToken: null,
-      expiresAt: Date.now() + 2400,
-    });
+    try {
+      await deleteNote(note.id);
+      if (selectedNoteId === note.id) {
+        const remaining = notes.filter((n) => n.id !== note.id);
+        setSelectedNoteId(remaining[0]?.id ?? null);
+      }
+      pushToast({
+        label: `Deleted "${note.title || "Untitled Note"}"`,
+        kind: "delete",
+        undoToken: null,
+        expiresAt: Date.now() + 2600,
+      });
+    } catch {
+      pushToast({
+        label: "Could not delete note",
+        kind: "delete",
+        undoToken: null,
+        expiresAt: Date.now() + 3500,
+      });
+    }
   };
 
   const handleTogglePin = async (note: Note) => {
@@ -430,12 +444,19 @@ export const NotesPage: React.FC = () => {
     const tasks = countChecklistProgress(note.text);
 
     return (
-      <button
+      <div
         key={note.id}
-        type="button"
+        role="button"
+        tabIndex={0}
         onClick={() => setSelectedNoteId(note.id)}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            setSelectedNoteId(note.id);
+          }
+        }}
         className={cn(
-          "group relative w-full rounded-[11px] border px-3 py-2.5 text-left transition-all flex flex-col gap-1.5",
+          "group relative w-full cursor-pointer rounded-[11px] border px-3 py-2.5 text-left transition-all flex flex-col gap-1.5",
           active
             ? "border-[#3E62FF]/40 bg-[#3E62FF]/10"
             : "border-transparent hover:border-[var(--border-separator)] hover:bg-[var(--fill-hover)]"
@@ -461,6 +482,18 @@ export const NotesPage: React.FC = () => {
           {note.isPinned && (
             <Pin className="w-3 h-3 text-[var(--palette-orange)] shrink-0" />
           )}
+          <button
+            type="button"
+            title="Delete note"
+            aria-label={`Delete ${note.title || "note"}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              void handleDeleteNote(note);
+            }}
+            className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-[6px] text-[var(--text-tertiary)] opacity-0 transition-all group-hover:opacity-100 hover:bg-[#FF453A]/15 hover:text-[#FF453A]"
+          >
+            <Trash2 className="w-3 h-3" />
+          </button>
         </div>
 
         <p className="text-[11.5px] text-[var(--text-secondary)] line-clamp-2 leading-[1.45]">
@@ -502,7 +535,7 @@ export const NotesPage: React.FC = () => {
             {formatRelativeTime(note.updatedAt)}
           </span>
         </div>
-      </button>
+      </div>
     );
   };
 
@@ -894,11 +927,13 @@ export const NotesPage: React.FC = () => {
                 {/* Delete */}
                 <button
                   type="button"
+                  data-testid="delete-note-button"
                   onClick={() => void handleDeleteNote(selectedNote)}
-                  className="h-7 w-7 rounded-[7px] bg-[var(--fill-pill)] hover:bg-[var(--destructive-fill)] text-[var(--text-secondary)] hover:text-white inline-flex items-center justify-center transition-colors"
+                  className="press-scale h-7 px-2.5 rounded-[7px] bg-[#FF453A]/12 hover:bg-[#FF453A] text-[#FF453A] hover:text-white text-[11.5px] font-semibold inline-flex items-center gap-1.5 transition-colors"
                   title="Delete Note"
                 >
                   <Trash2 className="w-3.5 h-3.5" />
+                  <span>Delete</span>
                 </button>
               </div>
             </header>

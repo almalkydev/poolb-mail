@@ -1,4 +1,5 @@
 import React, { useEffect, useRef, useState } from "react";
+import { PoolbSelect } from "../components/PoolbInputs";
 import {
   AppWindow,
   Archive,
@@ -674,54 +675,14 @@ export function SettingsSelect<T extends string = string>({
   ariaLabel,
 }: SettingsSelectProps<T>) {
   return (
-    <div style={{ position: "relative", width, flexShrink: 0 }}>
-      <select
-        aria-label={ariaLabel}
-        value={value}
-        disabled={disabled}
-        onChange={(e) => onChange(e.target.value as T)}
-        style={{
-          width: "100%",
-          height: 30,
-          padding: "0 28px 0 11px",
-          borderRadius: 8,
-          border: "1px solid var(--border-separator, rgba(255,255,255,0.1))",
-          background: "var(--fill-pill, rgba(255,255,255,0.08))",
-          color: "var(--text-primary, #FFFFFF)",
-          fontSize: 12.5,
-          fontWeight: 500,
-          appearance: "none",
-          WebkitAppearance: "none",
-          cursor: disabled ? "not-allowed" : "pointer",
-          outline: "none",
-          opacity: disabled ? 0.45 : 1,
-        }}
-      >
-        {options.map((opt) => (
-          <option
-            key={opt.value}
-            value={opt.value}
-            style={{
-              background: "var(--surface-popover, #262628)",
-              color: "var(--text-primary, #FFFFFF)",
-            }}
-          >
-            {opt.label}
-          </option>
-        ))}
-      </select>
-      <ChevronDown
-        size={13}
-        style={{
-          position: "absolute",
-          right: 9,
-          top: "50%",
-          transform: "translateY(-50%)",
-          pointerEvents: "none",
-          color: "var(--text-secondary, rgba(255,255,255,0.6))",
-        }}
-      />
-    </div>
+    <PoolbSelect<T>
+      value={value}
+      options={options}
+      onChange={onChange}
+      width={width}
+      disabled={disabled}
+      ariaLabel={ariaLabel}
+    />
   );
 }
 

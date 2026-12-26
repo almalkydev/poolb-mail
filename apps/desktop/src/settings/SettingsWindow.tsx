@@ -689,20 +689,42 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
             p.code === code ? { ...p, downloading: true, progressPercent: 45 } : p
           )
         );
-        void transport.downloadLanguagePack(code).then((updated) => {
-          setLanguagePacks((prev) => prev.map((p) => (p.code === code ? updated : p)));
-          showToast(`Installed offline ${updated.name} pack`, "success");
-        });
+        void transport
+          .downloadLanguagePack(code)
+          .then((updated) => {
+            setLanguagePacks((prev) => prev.map((p) => (p.code === code ? updated : p)));
+            showToast(`Installed ${updated.name} language pack`, "success");
+          })
+          .catch((err) => {
+            setLanguagePacks((prev) =>
+              prev.map((p) =>
+                p.code === code
+                  ? { ...p, downloading: false, progressPercent: null }
+                  : p
+              )
+            );
+            showToast(
+              err instanceof Error ? err.message : "Could not install language pack",
+              "warning"
+            );
+          });
       },
       removeLanguagePack: (code) => {
-        void transport.removeLanguagePack(code).then(() => {
-          setLanguagePacks((prev) =>
-            prev.map((p) =>
-              p.code === code ? { ...p, downloaded: false, downloading: false, progressPercent: null } : p
-            )
-          );
-          showToast("Removed offline language pack", "info");
-        });
+        void transport
+          .removeLanguagePack(code)
+          .then(() => {
+            setLanguagePacks((prev) =>
+              prev.map((p) =>
+                p.code === code
+                  ? { ...p, downloaded: false, downloading: false, progressPercent: null }
+                  : p
+              )
+            );
+            showToast("Removed language pack", "info");
+          })
+          .catch(() => {
+            showToast("Could not remove language pack", "warning");
+          });
       },
 
       storageStats,

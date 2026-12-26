@@ -1,41 +1,41 @@
-## Poolb Mail v1.0.0 — First Stable Release
+## Poolb Mail v1.0.1 — Smooth Startup, Working Images, Drafts, Translations & Universal UI
 
-Poolb Mail v1.0.0 is our first stable release for Windows (x64): a fast, local-first desktop email client written in Rust + Tauri v2 with built-in Calendar, Contacts, Markdown Notes, Bookmarks, and optional bring-your-own AI.
+Poolb Mail v1.0.1 fixes a wide set of everyday issues reported right after our v1.0.0 launch and brings cleaner, consistent controls across the whole app.
 
-### Highlights & What's Included
+### What's New & Fixed
 
-- **Multi-Account Mail Sync (Fast Progressive IMAP & Microsoft Graph)**
-  - Connects directly to **Gmail**, **Outlook / Microsoft 365**, **iCloud**, **Yahoo**, **AOL**, **Fastmail**, **Zoho**, and any custom **IMAP / SMTP** server — zero cloud proxy between you and your mail.
-  - Automatic immediate sync on first login and startup, plus 90-second background refresh.
-  - Progressive 2-stage inbox sync fetches your newest 25 emails first (usually in ~1–2 seconds), streams older mail right behind it, and syncs Sent, Drafts, Archive, Junk, and Trash automatically.
-  - Historical emails from before you added an account start marked read so newly connected mailboxes stay clean, while every new message from that point forward tracks live read/unread state.
+- **Smoother, Faster Startup on Laptops & Windows Devices**
+  - Removed per-frame blur filters, 3D hover re-render loops, and overlapping pane transforms during the startup reveal so cold launch stays smooth on integrated laptop GPUs.
+  - Inbox data now loads immediately while secondary views (Calendar, Contacts, Notes, Bookmarks, and AI CLI probes) hydrate in the background, and initial IMAP/Graph sync waits briefly until the splash finishes.
 
-- **Guided First-Time Onboarding & Easy Sign-In**
-  - Minimalist Poolb monogram startup reveal that flows straight into a 7-step first-time setup wizard (Welcome, Restore or Link Device, Accounts, Layout & Theme, Inbox Tabs, Keyboard Shortcuts, AI Setup, and Privacy/Notifications).
-  - Clean two-tab sign-in for Gmail (App Password + Browser OAuth2) and Outlook (Microsoft Graph OAuth2 + App Password), automatic domain/MX server discovery, 1-click provider security links, and an inline Retry banner if an account signs out.
+- **One-Click "Mark All Read" & Persistent Unread Badges**
+  - Added a **Mark all as read** button in the Inbox header, inside the TitleBar **Notifications** popover, and in the System Tray popup to clear every unread badge and alert in one click.
+  - Fixed a sync bug where restarting Poolb Mail could restore raw historical IMAP server unread counts (such as `99+` or `49014`) on accounts you had already marked read.
 
-- **Faster, More Reliable Bring-Your-Own AI**
-  - Supports **Google Gemini** (including free API key setup), **OpenAI**, **Anthropic Claude**, **xAI Grok**, **7 OpenAI-compatible presets** (Ollama, LM Studio, OpenRouter, Groq, Together, DeepSeek, Mistral), and **6 local CLI agents**.
-  - Disabled hidden thinking overhead on Gemini Flash models by default for much faster replies, rewrites, summaries, and chat responses, with automatic fallback if a model rejects the parameter.
-  - Live tool status pills (*Sending mail…* / *Mail sent*, *Draft ready*, *Searched mail*), live confirmation cards before sending mail, proper paragraph formatting in AI-sent emails, and a **square red Cancel button** in Chat, Compose AI, and Reply AI.
-  - Clear, human-readable error cards and toasts for rate limits, exceeded API quotas, invalid keys, and network timeouts.
+- **Email Images Loading Properly by Default**
+  - Existing v1.0.0 installs now migrate once to load remote images by default while preserving your toggle in **Settings > Security** if you prefer to turn them off.
+  - Inline `cid:` attachments are now inlined directly from the local blob store and safe raster `data:image/*` logos are preserved, fixing broken logos inside sandboxed emails while keeping tracker domains and SVG/script vectors blocked.
 
-- **Redesigned Notes, Calendar, Contacts & Bookmarks**
-  - Studio-style Markdown **Notes** workspace with starter templates (*Blank Scratchpad*, *Meeting Notes*, *Daily Checklist*, *Email Outline*), `All / Pinned / Linked` filters, interactive checklists, and 1-click *Send as Email*.
-  - Full **Calendar** (Day, Week, Month, Year, extra time zones, inline `.ics` RSVP), **Contacts** (vCard import/export, 14-day upcoming birthdays), and **Bookmarks**.
+- **Complete End-to-End Drafts Workflow**
+  - Composing now auto-saves to SQLite as you type, saves non-empty drafts automatically when closing Compose (`X`, backdrop, or `Escape`), deletes drafts cleanly on **Discard**, and removes drafts automatically once sent.
+  - Clicking **Drafts** in the sidebar now displays all saved local and AI-created drafts with live counts, hover delete, and 1-click reopening back into Compose with every field restored.
 
-- **Privacy, Email Images & Verified Auto-Updates**
-  - Email images load cleanly through the SSRF-hardened local proxy by default while 55+ tracking pixel domains stay blocked — and you can turn off remote images anytime in **Settings > Security**.
-  - All external links across setup, settings, and updates open directly in your default browser.
-  - Built-in **GitHub Releases Auto-Updater** (`Settings > Software Update`) checks `almalkydev/poolb-mail` releases over `rustls`, verifies downloads with SHA-256 (`SHA256SUMS.txt` / `latest.json`), and launches the branded Windows setup installer (`Poolb-Mail-1.0.0-x64-setup.exe`).
+- **Working Email Translations & Language Packs**
+  - Fixed blank translation cards on HTML emails so clicking **Translate** cleanly displays translated text.
+  - Fixed language pack installation in **Settings > Translation** so downloads complete and persist instead of stalling at 45%.
 
-### Performance & Footprint
-- **Installer size:** ~7.2 MB (`Poolb-Mail-1.0.0-x64-setup.exe`, includes `WebView2Loader.dll`)
-- **Host process RAM:** ~16.7 MB working set (~5.4 MB private)
-- **Local storage:** SQLite WAL + FTS5 full-text search + BLAKE3/LZ4 content-addressed blob cache
-- **Cold JS bundle:** Code-split with `React.lazy` (44% smaller initial load)
+- **Easier Note Deletion**
+  - Fixed an auto-save race condition that could bring deleted notes back, added a clear red **Delete** button in the note editor toolbar, and added a 1-click hover **Delete** icon on every note card in the sidebar.
+
+- **Fixed Calendar Event Creation & Universal Pickers/Dropdowns**
+  - Fresh accounts now automatically get a default **Personal** calendar so creating events always saves cleanly with valid start/end times.
+  - Replaced native browser date pickers, time pickers, and `<select>` menus across Calendar, Compose, and all 39 Settings panels with universal Poolb-styled popovers (`PoolbDatePicker`, `PoolbTimePicker`, `PoolbSelect`).
+
+- **AI Reliability & Cleaner Software Update**
+  - Fixed Gemini `HTTP 400 INVALID_ARGUMENT` errors on multi-tool prompts like *"Catch me up on today"* by fixing parallel tool-call stream merging and sanitizing Gemini parameter schemas.
+  - Simplified **Settings > Software Update** to show only Version, Update Branch (`Stable` / `Beta`), and automatic update controls.
 
 ### Downloads
-- **`Poolb-Mail-1.0.0-x64-setup.exe`** — Windows 10/11 (x64) installer
-- **`poolb.exe`** — Optional command-line client (disabled by default; enable in *Settings > Command Line*)
+- **`Poolb-Mail-1.0.1-x64-setup.exe`** — Windows 10/11 (x64) installer
+- **`poolb.exe`** — Optional command-line client
 - **`SHA256SUMS.txt`** & **`latest.json`** — Verification checksums and auto-updater manifest

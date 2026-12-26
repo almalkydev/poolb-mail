@@ -2697,4 +2697,34 @@ impl PoolbDb {
             })
             .await
     }
+
+    /// Returns the exact count of locally stored unread messages for an account (or a specific folder).
+    pub async fn count_local_unread(
+        &self,
+        account_id: &str,
+        folder_id: Option<&str>,
+    ) -> PoolbResult<u32> {
+        let aid = account_id.to_string();
+        let fid = folder_id.map(ToString::to_string);
+        self.engine
+            .read(move |conn| {
+                let count: i64 = if let Some(ref folder) = fid {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder_id = ?2 AND is_read = 0",
+                        params![aid, folder],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sql_err)?
+                } else {
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND is_read = 0",
+                        params![aid],
+                        |row| row.get(0),
+                    )
+                    .map_err(map_sql_err)?
+                };
+                Ok(u32::try_from(count.max(0)).unwrap_or(u32::MAX))
+            })
+            .await
+    }
 }

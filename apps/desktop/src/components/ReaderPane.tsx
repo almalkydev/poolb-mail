@@ -733,8 +733,11 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                 )}
               </div>
               {!translating && translation && !showOriginal && (
-                <p className="text-[13.5px] leading-relaxed text-[var(--text-primary)]">
-                  {translation.translatedText}
+                <p className="text-[13.5px] leading-relaxed text-[var(--text-primary)] whitespace-pre-line select-text">
+                  {translation.translatedText ||
+                    (translation.translatedHtml
+                      ? translation.translatedHtml.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ").trim()
+                      : "")}
                 </p>
               )}
             </div>

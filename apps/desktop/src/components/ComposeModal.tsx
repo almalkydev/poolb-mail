@@ -25,6 +25,7 @@ import { useAppStore } from "../stores/useAppStore";
 import { cn } from "../lib/cn";
 import { extractErrorMessage, transport } from "../lib/transport";
 import { SparkleIcon } from "./BrandMark";
+import { PoolbSelect } from "./PoolbInputs";
 
 const EMOJIS = [
   "😀","😃","😄","😁","😆","😅","😂","🤣","😊",
@@ -581,19 +582,18 @@ export const ComposeModal: React.FC = () => {
         {/* Header Fields: From, To, Cc/Bcc, Subject */}
         <div className="shrink-0 divide-y divide-[var(--border-separator)] border-b border-[var(--border-separator)] text-[13px]">
           {/* From */}
-          <div className="flex items-center gap-2 px-4 py-2">
+          <div className="flex items-center gap-2 px-4 py-1.5">
             <span className="w-[54px] text-[12px] text-[var(--text-secondary)]">From</span>
-            <select
+            <PoolbSelect
+              ariaLabel="From account"
               value={accountId}
-              onChange={(e) => setAccountId(e.target.value)}
-              className="flex-1 bg-transparent text-[13px] text-[var(--text-primary)] focus:outline-none"
-            >
-              {accounts.map((acc) => (
-                <option key={acc.id} value={acc.id} className="bg-[#1E1E1E] text-white">
-                  {acc.displayName} &lt;{acc.email}&gt;
-                </option>
-              ))}
-            </select>
+              options={accounts.map((acc) => ({
+                value: acc.id,
+                label: `${acc.displayName} <${acc.email}>`,
+              }))}
+              onChange={setAccountId}
+              className="flex-1"
+            />
           </div>
 
           {/* To */}
@@ -1069,18 +1069,16 @@ export const ComposeModal: React.FC = () => {
             </div>
 
             {signatures.length > 0 && (
-              <select
+              <PoolbSelect
+                ariaLabel="Signature"
                 value={selectedSigId ?? ""}
-                onChange={(e) => setSelectedSigId(e.target.value || null)}
-                className="h-[30px] rounded-full bg-[var(--fill-pill)] px-2.5 text-[11.5px] text-[var(--text-secondary)] focus:outline-none"
-              >
-                <option value="" className="bg-[#1E1E1E]">No Signature</option>
-                {signatures.map((s) => (
-                  <option key={s.id} value={s.id} className="bg-[#1E1E1E]">
-                    Sig: {s.name}
-                  </option>
-                ))}
-              </select>
+                width={154}
+                options={[
+                  { value: "", label: "No Signature" },
+                  ...signatures.map((s) => ({ value: s.id, label: `Sig: ${s.name}` })),
+                ]}
+                onChange={(val) => setSelectedSigId(val || null)}
+              />
             )}
 
             <button

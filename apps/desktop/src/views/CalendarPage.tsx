@@ -34,7 +34,8 @@ import type {
   RsvpStatus,
 } from "../lib/bindings";
 import { cn } from "../lib/cn";
-import { transport } from "../lib/transport";
+import { extractErrorMessage, transport } from "../lib/transport";
+import { PoolbDatePicker, PoolbSelect, PoolbTimePicker } from "../components/PoolbInputs";
 import { useAppStore } from "../stores/useAppStore";
 import {
   addDays,
@@ -229,7 +230,7 @@ export const CalendarPage: React.FC = () => {
   });
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [inspectorTab, setInspectorTab] = useState<"ai" | "manual">("manual");
-  const [inspectorWidth, setInspectorWidth] = useState(324);
+  const [inspectorWidth, setInspectorWidth] = useState(348);
   const [resizingInspector, setResizingInspector] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [searchQuery, setSearchQuery] = useState("");
@@ -252,6 +253,13 @@ export const CalendarPage: React.FC = () => {
 
   const timeGridScrollRef = useRef<HTMLDivElement | null>(null);
   const viewOptionsRef = useRef<HTMLDivElement | null>(null);
+
+  // Ensure calendars & events are always hydrated when opening Calendar view
+  useEffect(() => {
+    if (calendars.length === 0) {
+      void refreshCalendar();
+    }
+  }, [calendars.length, refreshCalendar]);
 
   // Update live current-time line every 60 seconds
   useEffect(() => {
@@ -308,7 +316,7 @@ export const CalendarPage: React.FC = () => {
       calendars.find((c) => c.isPrimary && !c.isReadOnly)?.id ??
       calendars.find((c) => !c.isReadOnly)?.id ??
       calendars[0]?.id ??
-      "cal_local"
+      "cal_personal"
     );
   }, [calendars]);
 
@@ -371,13 +379,17 @@ export const CalendarPage: React.FC = () => {
 
   const openNewEventEditor = useCallback(
     (startMs?: number, allDay = false) => {
+      const now = new Date();
+      const defaultHour = isSameDay(anchorDate, now)
+        ? Math.min(22, Math.max(8, now.getHours() + 1))
+        : 10;
       const base =
         startMs ??
         new Date(
           anchorDate.getFullYear(),
           anchorDate.getMonth(),
           anchorDate.getDate(),
-          10,
+          defaultHour,
           0,
           0,
           0
@@ -701,15 +713,27 @@ export const CalendarPage: React.FC = () => {
       updatedAt: now,
     };
 
-    await saveCalendarEvent(savedEvent);
-    setSelectedEventId(savedEvent.id);
-    setEditorDraft(null);
-    pushToast({
-      label: existing ? `Updated "${title}"` : `Created "${title}"`,
-      kind: "move",
-      undoToken: null,
-      expiresAt: Date.now() + 2400,
-    });
+    try {
+      await saveCalendarEvent(savedEvent);
+      if (calendars.length === 0) {
+        await refreshCalendar();
+      }
+      setSelectedEventId(savedEvent.id);
+      setEditorDraft(null);
+      pushToast({
+        label: existing ? `Updated "${title}"` : `Created "${title}"`,
+        kind: "move",
+        undoToken: null,
+        expiresAt: Date.now() + 2600,
+      });
+    } catch (err) {
+      pushToast({
+        label: `Could not save event: ${extractErrorMessage(err)}`,
+        kind: "move",
+        undoToken: null,
+        expiresAt: Date.now() + 4500,
+      });
+    }
   };
 
   const handleSendAiPrompt = (promptOverride?: string) => {
@@ -2144,39 +2168,69 @@ export const CalendarPage: React.FC = () => {
                 />
               </label>
 
-              {/* Start / End Date & Time */}
-              <div className="space-y-2 rounded-[10px] bg-[var(--fill-pill)]/60 p-2.5">
+              {/* Start / End Date & Time (Universal Poolb Pickers) */}
+              <div className="space-y-2 rounded-[12px] border border-[var(--border-separator)] bg-[var(--fill-pill)]/50 p-2.5">
                 <div className="flex items-center gap-2">
-                  <span className="w-10 text-[11.5px] text-[var(--text-secondary)]">Starts</span>
-                  <input
-                    type="date"
+                  <span className="w-11 shrink-0 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    Starts
+                  </span>
+                  <PoolbDatePicker
+                    ariaLabel="Start date"
                     value={editorDraft.startDate}
-                    onChange={(e) => setEditorDraft({ ...editorDraft, startDate: e.target.value })}
-                    className="flex-1 h-7 px-2 rounded-[6px] bg-[var(--surface-list)] text-[12px] border border-[var(--border-separator)]"
+                    onChange={(nextStartDate) => {
+                      const nextStartMs = combineDateAndTime(nextStartDate, editorDraft.startTime);
+                      const curEndMs = combineDateAndTime(editorDraft.endDate, editorDraft.endTime);
+                      const needsEndBump = nextStartMs >= curEndMs;
+                      const bumpedEnd = new Date(nextStartMs + MS_PER_HOUR);
+                      setEditorDraft({
+                        ...editorDraft,
+                        startDate: nextStartDate,
+                        endDate: needsEndBump ? toLocalDateInput(bumpedEnd.getTime()) : editorDraft.endDate,
+                        endTime: needsEndBump && !editorDraft.allDay ? toLocalTimeInput(bumpedEnd.getTime()) : editorDraft.endTime,
+                      });
+                    }}
+                    className="min-w-0 flex-1"
                   />
                   {!editorDraft.allDay && (
-                    <input
-                      type="time"
+                    <PoolbTimePicker
+                      ariaLabel="Start time"
                       value={editorDraft.startTime}
-                      onChange={(e) => setEditorDraft({ ...editorDraft, startTime: e.target.value })}
-                      className="w-[88px] h-7 px-1.5 rounded-[6px] bg-[var(--surface-list)] text-[12px] border border-[var(--border-separator)]"
+                      onChange={(nextStartTime) => {
+                        const nextStartMs = combineDateAndTime(editorDraft.startDate, nextStartTime);
+                        const curEndMs = combineDateAndTime(editorDraft.endDate, editorDraft.endTime);
+                        const needsEndBump = nextStartMs >= curEndMs;
+                        const bumpedEnd = new Date(nextStartMs + MS_PER_HOUR);
+                        setEditorDraft({
+                          ...editorDraft,
+                          startTime: nextStartTime,
+                          endDate: needsEndBump ? toLocalDateInput(bumpedEnd.getTime()) : editorDraft.endDate,
+                          endTime: needsEndBump ? toLocalTimeInput(bumpedEnd.getTime()) : editorDraft.endTime,
+                        });
+                      }}
+                      className="w-[104px] shrink-0"
                     />
                   )}
                 </div>
                 <div className="flex items-center gap-2">
-                  <span className="w-10 text-[11.5px] text-[var(--text-secondary)]">Ends</span>
-                  <input
-                    type="date"
+                  <span className="w-11 shrink-0 text-[11.5px] font-medium text-[var(--text-secondary)]">
+                    Ends
+                  </span>
+                  <PoolbDatePicker
+                    ariaLabel="End date"
                     value={editorDraft.endDate}
-                    onChange={(e) => setEditorDraft({ ...editorDraft, endDate: e.target.value })}
-                    className="flex-1 h-7 px-2 rounded-[6px] bg-[var(--surface-list)] text-[12px] border border-[var(--border-separator)]"
+                    onChange={(nextEndDate) =>
+                      setEditorDraft({ ...editorDraft, endDate: nextEndDate })
+                    }
+                    className="min-w-0 flex-1"
                   />
                   {!editorDraft.allDay && (
-                    <input
-                      type="time"
+                    <PoolbTimePicker
+                      ariaLabel="End time"
                       value={editorDraft.endTime}
-                      onChange={(e) => setEditorDraft({ ...editorDraft, endTime: e.target.value })}
-                      className="w-[88px] h-7 px-1.5 rounded-[6px] bg-[var(--surface-list)] text-[12px] border border-[var(--border-separator)]"
+                      onChange={(nextEndTime) =>
+                        setEditorDraft({ ...editorDraft, endTime: nextEndTime })
+                      }
+                      className="w-[104px] shrink-0"
                     />
                   )}
                 </div>
@@ -2187,17 +2241,20 @@ export const CalendarPage: React.FC = () => {
                 <label className="text-[11px] font-semibold text-[var(--text-secondary)]">
                   Calendar
                 </label>
-                <select
+                <PoolbSelect
+                  ariaLabel="Calendar"
                   value={editorDraft.calendarId}
-                  onChange={(e) => setEditorDraft({ ...editorDraft, calendarId: e.target.value })}
-                  className="w-full h-8 px-2.5 rounded-[8px] bg-[var(--fill-pill)] text-[12.5px] border border-[var(--border-separator)]"
-                >
-                  {calendars.map((c) => (
-                    <option key={c.id} value={c.id} className="bg-[var(--surface-popover)]">
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
+                  options={
+                    calendars.length > 0
+                      ? calendars.map((c) => ({
+                          value: c.id,
+                          label: c.name,
+                          dotColor: normalizeCalendarColor(c.colorHex),
+                        }))
+                      : [{ value: "cal_personal", label: "Personal", dotColor: "#3E62FF" }]
+                  }
+                  onChange={(calendarId) => setEditorDraft({ ...editorDraft, calendarId })}
+                />
               </div>
 
               {/* Availability / Visual Look & Recurrence */}
@@ -2206,42 +2263,36 @@ export const CalendarPage: React.FC = () => {
                   <label className="text-[11px] font-semibold text-[var(--text-secondary)]">
                     Show As
                   </label>
-                  <select
+                  <PoolbSelect<CalendarEventLook>
+                    ariaLabel="Show As"
                     value={editorDraft.look}
-                    onChange={(e) =>
-                      setEditorDraft({
-                        ...editorDraft,
-                        look: e.target.value as CalendarEventLook,
-                      })
-                    }
-                    className="w-full h-8 px-2 rounded-[8px] bg-[var(--fill-pill)] text-[12px] border border-[var(--border-separator)]"
-                  >
-                    <option value="standard" className="bg-[var(--surface-popover)]">Busy (Standard)</option>
-                    <option value="awaiting" className="bg-[var(--surface-popover)]">Awaiting Reply</option>
-                    <option value="free" className="bg-[var(--surface-popover)]">Free (Hatched)</option>
-                  </select>
+                    options={[
+                      { value: "standard", label: "Busy" },
+                      { value: "awaiting", label: "Tentative" },
+                      { value: "free", label: "Free" },
+                    ]}
+                    onChange={(look) => setEditorDraft({ ...editorDraft, look })}
+                  />
                 </div>
 
                 <div className="space-y-1">
                   <label className="text-[11px] font-semibold text-[var(--text-secondary)]">
                     Repeat
                   </label>
-                  <select
+                  <PoolbSelect<RecurrenceFrequency | "none">
+                    ariaLabel="Repeat"
                     value={editorDraft.recurrenceFreq}
-                    onChange={(e) =>
-                      setEditorDraft({
-                        ...editorDraft,
-                        recurrenceFreq: e.target.value as RecurrenceFrequency | "none",
-                      })
+                    options={[
+                      { value: "none", label: "Never" },
+                      { value: "daily", label: "Daily" },
+                      { value: "weekly", label: "Weekly" },
+                      { value: "monthly", label: "Monthly" },
+                      { value: "yearly", label: "Yearly" },
+                    ]}
+                    onChange={(recurrenceFreq) =>
+                      setEditorDraft({ ...editorDraft, recurrenceFreq })
                     }
-                    className="w-full h-8 px-2 rounded-[8px] bg-[var(--fill-pill)] text-[12px] border border-[var(--border-separator)]"
-                  >
-                    <option value="none" className="bg-[var(--surface-popover)]">Does not repeat</option>
-                    <option value="daily" className="bg-[var(--surface-popover)]">Daily</option>
-                    <option value="weekly" className="bg-[var(--surface-popover)]">Weekly</option>
-                    <option value="monthly" className="bg-[var(--surface-popover)]">Monthly</option>
-                    <option value="yearly" className="bg-[var(--surface-popover)]">Yearly</option>
-                  </select>
+                  />
                 </div>
               </div>
 

@@ -179,6 +179,10 @@ async fn sync_graph_account(
         if let Some(existing) = local.iter().find(|l| l.path == f.path) {
             f.id = existing.id.clone();
             f.delta_link = existing.delta_link.clone();
+            // Never overwrite locally tracked unread count with raw historical server counts.
+            f.unread_count = existing.unread_count;
+        } else {
+            f.unread_count = 0;
         }
         state.db.upsert_folder(f).await?;
     }
@@ -248,14 +252,14 @@ async fn sync_graph_account(
             }
         }
         let count = u64::try_from(msgs.len()).unwrap_or(0);
-        if is_initial_folder {
-            folder.unread_count = unread_in_batch;
-            if folder.role == MailboxRole::Inbox {
-                inbox_unread = Some(unread_in_batch);
-            }
-        }
         if !msgs.is_empty() {
             let thread_ids = state.db.upsert_messages(&msgs).await?;
+            let local_unread = state
+                .db
+                .count_local_unread(&account.id, Some(&folder.id))
+                .await
+                .unwrap_or(unread_in_batch);
+            folder.unread_count = local_unread;
             state.bus.emit(AppEvent::ThreadsDelta {
                 account_id: account.id.clone(),
                 folder_id: folder.id.clone(),
@@ -263,12 +267,21 @@ async fn sync_graph_account(
                 removed_ids: Vec::new(),
                 unread_count: folder.unread_count,
             });
+        } else {
+            folder.unread_count = state
+                .db
+                .count_local_unread(&account.id, Some(&folder.id))
+                .await
+                .unwrap_or(folder.unread_count);
+        }
+        if folder.role == MailboxRole::Inbox {
+            inbox_unread = Some(folder.unread_count);
         }
         total_synced += count;
         if delta.next_delta_link.is_some() {
             folder.delta_link = delta.next_delta_link;
-            let _ = state.db.upsert_folder(&folder).await;
         }
+        let _ = state.db.upsert_folder(&folder).await;
     }
 
     Ok((total_synced, inbox_unread))
@@ -304,6 +317,15 @@ async fn sync_imap_account(
             f.uid_next = existing.uid_next;
             f.highest_modseq = existing.highest_modseq;
             f.delta_link = existing.delta_link.clone();
+            // Recompute strictly from local unread rows so stale server STATUS UNSEEN counts
+            // (e.g. 49,000+ ancient emails) never return after restart or mark-all-read.
+            f.unread_count = state
+                .db
+                .count_local_unread(&account.id, Some(&existing.id))
+                .await
+                .unwrap_or(0);
+        } else {
+            f.unread_count = 0;
         }
         state.db.upsert_folder(f).await?;
     }
@@ -394,10 +416,13 @@ async fn sync_imap_account(
             inbox.uid_next = delta.uid_next;
             inbox.highest_modseq = delta.highest_modseq;
             inbox.total_count = delta.exists;
-            if new_unread > 0 {
-                inbox.unread_count = inbox.unread_count.saturating_add(new_unread);
-            }
-            inbox_unread = Some(inbox.unread_count);
+            let exact_unread = state
+                .db
+                .count_local_unread(&account.id, Some(&inbox.id))
+                .await
+                .unwrap_or_else(|_| inbox.unread_count.saturating_add(new_unread));
+            inbox.unread_count = exact_unread;
+            inbox_unread = Some(exact_unread);
             state.db.upsert_folder(&inbox).await?;
         }
     }
