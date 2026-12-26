@@ -1,13 +1,8 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
-  CheckCheck,
   Clipboard,
   Copy,
-  RefreshCw,
   Scissors,
-  Search,
-  Settings,
-  SquarePen,
   TextSelect,
 } from "lucide-react";
 import { cn } from "../lib/cn";
@@ -80,19 +75,11 @@ export function closeContextMenu() {
 
 /**
  * Global fallback context menu handler mounted on `document` in `App.tsx`.
- * Guarantees Edge/WebView2's native browser menu ("Back / Refresh / Save as / Print / More tools")
- * NEVER appears anywhere in Poolb Mail.
+ * - ALWAYS prevents Edge/WebView2's native browser menu ("Back / Refresh / Save as / Print").
+ * - Opens a clean Poolb menu ONLY on editable text inputs or when text is actively selected.
+ * - Stays quiet on random empty background areas so right-click menus only appear on real items.
  */
-export function handleGlobalFallbackContextMenu(
-  e: MouseEvent,
-  appActions: {
-    compose: () => void;
-    markAllRead: () => void;
-    syncNow: () => void;
-    openSearch: () => void;
-    openSettings: () => void;
-  }
-) {
+export function handleGlobalFallbackContextMenu(e: MouseEvent) {
   if (e.defaultPrevented) return;
   e.preventDefault();
 
@@ -189,9 +176,8 @@ export function handleGlobalFallbackContextMenu(
     return;
   }
 
-  const items: ContextMenuItem[] = [];
   if (selectedText.trim().length > 0) {
-    items.push(
+    openContextMenuAt(e.clientX, e.clientY, [
       {
         id: "copy-sel",
         label: "Copy",
@@ -201,48 +187,12 @@ export function handleGlobalFallbackContextMenu(
           void navigator.clipboard?.writeText(selectedText);
         },
       },
-      { kind: "separator", id: "sep-sel" }
-    );
+    ]);
+    return;
   }
 
-  items.push(
-    {
-      id: "app-compose",
-      label: "New Email",
-      icon: <SquarePen size={13.5} />,
-      shortcut: "Ctrl+N",
-      onSelect: appActions.compose,
-    },
-    {
-      id: "app-mark-all-read",
-      label: "Mark All as Read",
-      icon: <CheckCheck size={13.5} />,
-      onSelect: appActions.markAllRead,
-    },
-    {
-      id: "app-sync",
-      label: "Sync Mail Now",
-      icon: <RefreshCw size={13.5} />,
-      onSelect: appActions.syncNow,
-    },
-    { kind: "separator", id: "sep-app" },
-    {
-      id: "app-search",
-      label: "Search Poolb",
-      icon: <Search size={13.5} />,
-      shortcut: "Ctrl+K",
-      onSelect: appActions.openSearch,
-    },
-    {
-      id: "app-settings",
-      label: "Settings",
-      icon: <Settings size={13.5} />,
-      shortcut: "Ctrl+,",
-      onSelect: appActions.openSettings,
-    }
-  );
-
-  openContextMenuAt(e.clientX, e.clientY, items);
+  // Empty/non-actionable background: suppress browser menu quietly without popping up a random menu.
+  closeContextMenu();
 }
 
 /** Root portal-like renderer for the active universal Poolb Context Menu. */

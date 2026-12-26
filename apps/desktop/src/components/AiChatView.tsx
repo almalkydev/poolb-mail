@@ -6,6 +6,7 @@ import {
   Check,
   ChevronDown,
   Clock,
+  Copy,
   Inbox,
   Mic,
   Newspaper,
@@ -22,6 +23,7 @@ import { useAppStore } from "../stores/useAppStore";
 import { cn } from "../lib/cn";
 import { formatRelativeTime } from "../lib/format";
 import { SparkleIcon } from "./BrandMark";
+import { openContextMenu } from "./ContextMenu";
 
 function normalizeBodyPreview(raw: string): string {
   return raw
@@ -754,7 +756,28 @@ export const AiChatView: React.FC<AiChatViewProps> = ({ compact = false }) => {
                 if (msg.role === "user") {
                   return (
                     <div key={msg.id} className="flex justify-end">
-                      <div className="max-w-[82%] rounded-[16px] bg-[var(--fill-selected)] px-4 py-2.5 text-[13.5px] text-[var(--text-primary)]">
+                      <div
+                        onContextMenu={(e) =>
+                          openContextMenu(e, [
+                            { kind: "header", id: "hdr-ai-u", label: "Your Prompt" },
+                            {
+                              id: "ai-u-copy",
+                              label: "Copy Prompt",
+                              icon: <Copy size={13.5} />,
+                              onSelect: () => {
+                                void navigator.clipboard?.writeText(msg.content);
+                              },
+                            },
+                            {
+                              id: "ai-u-new",
+                              label: "New Chat",
+                              icon: <SquarePen size={13.5} />,
+                              onSelect: () => newAiSession(),
+                            },
+                          ])
+                        }
+                        className="max-w-[82%] rounded-[16px] bg-[var(--fill-selected)] px-4 py-2.5 text-[13.5px] text-[var(--text-primary)]"
+                      >
                         {msg.content}
                       </div>
                     </div>
@@ -762,7 +785,29 @@ export const AiChatView: React.FC<AiChatViewProps> = ({ compact = false }) => {
                 }
 
                 return (
-                  <div key={msg.id} className="space-y-2.5">
+                  <div
+                    key={msg.id}
+                    onContextMenu={(e) =>
+                      openContextMenu(e, [
+                        { kind: "header", id: "hdr-ai-a", label: "Ask AI Response" },
+                        {
+                          id: "ai-a-copy",
+                          label: "Copy Response",
+                          icon: <Copy size={13.5} />,
+                          onSelect: () => {
+                            void navigator.clipboard?.writeText(msg.content);
+                          },
+                        },
+                        {
+                          id: "ai-a-new",
+                          label: "New Chat",
+                          icon: <SquarePen size={13.5} />,
+                          onSelect: () => newAiSession(),
+                        },
+                      ])
+                    }
+                    className="space-y-2.5"
+                  >
                     {/* Tool Steps Pill */}
                     {msg.toolCalls.length > 0 && (
                       <div className="flex flex-wrap gap-1.5">

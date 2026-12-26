@@ -710,20 +710,18 @@ body,
   animation: poolb-pane-in 440ms var(--spring-ease) backwards;
 }
 
-/* Primary View Cross-Fade (Mail / Calendar / Contacts / Notes / Bookmarks) */
+/* Primary View Cross-Fade (compositor-only opacity, zero full-viewport scale re-raster) */
 @keyframes poolb-view-in {
   from {
-    opacity: 0;
-    transform: translateY(8px) scale(0.995);
+    opacity: 0.01;
   }
   to {
     opacity: 1;
-    transform: translateY(0) scale(1);
   }
 }
 
 .animate-view-in {
-  animation: poolb-view-in 260ms var(--spring-ease) backwards;
+  animation: poolb-view-in 130ms var(--ease-quad-out) backwards;
 }
 
 /* Settings Section Transition */

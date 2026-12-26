@@ -86,6 +86,7 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
   const activeFolderId = useAppStore((s) => s.activeFolderId);
   const activeLabelKey = useAppStore((s) => s.activeLabelKey);
   const inboxTab = useAppStore((s) => s.inboxTab);
+  const inboxTabUnreadCounts = useAppStore((s) => s.inboxTabUnreadCounts);
   const filters = useAppStore((s) => s.filters);
   const activeThreadId = useAppStore((s) => s.activeThreadId);
   const selectedThreadIds = useAppStore((s) => s.selectedThreadIds);
@@ -390,29 +391,49 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
           {INBOX_TABS.map((tab) => {
             const Icon = tab.icon;
             const active = inboxTab === tab.kind;
+            const tabUnread =
+              tab.kind === "primary" ||
+              tab.kind === "updates" ||
+              tab.kind === "promotions" ||
+              tab.kind === "social"
+                ? inboxTabUnreadCounts[tab.kind]
+                : 0;
             return (
               <button
                 key={tab.kind}
                 type="button"
                 onClick={() => setInboxTab(tab.kind)}
-                title={tab.label}
-                aria-label={tab.label}
+                title={tabUnread > 0 ? `${tab.label} · ${tabUnread} unread` : tab.label}
+                aria-label={tabUnread > 0 ? `${tab.label} (${tabUnread} unread)` : tab.label}
                 style={
                   active && tab.kind !== "primary"
                     ? { backgroundColor: tab.color, color: "#FFFFFF" }
                     : undefined
                 }
                 className={cn(
-                  "inline-flex h-[30px] items-center justify-center gap-1.5 rounded-[15px] text-[12.5px] font-semibold transition-all duration-200 shrink-0",
+                  "relative inline-flex h-[30px] items-center justify-center gap-1.5 rounded-[15px] text-[12.5px] font-semibold transition-all duration-200 shrink-0",
                   active
                     ? tab.kind === "primary"
                       ? "inbox-tab-primary-active flex-1 px-4"
                       : "flex-1 px-3.5"
-                    : "w-[36px] bg-[var(--fill-pill)] text-[var(--text-secondary)] hover:bg-[var(--fill-pill-hover)] hover:text-[var(--text-primary)]"
+                    : "w-[38px] bg-[var(--fill-pill)] text-[var(--text-secondary)] hover:bg-[var(--fill-pill-hover)] hover:text-[var(--text-primary)]"
                 )}
               >
                 <Icon size={14} strokeWidth={1.9} />
                 {active && <span>{tab.label}</span>}
+                {tabUnread > 0 && active && (
+                  <span className="inline-flex h-[17px] min-w-[17px] items-center justify-center rounded-full bg-black/25 px-1 text-[10px] font-bold tabular-nums text-white">
+                    {tabUnread > 99 ? "99+" : tabUnread}
+                  </span>
+                )}
+                {tabUnread > 0 && !active && (
+                  <span
+                    className="absolute -right-0.5 -top-0.5 inline-flex h-[15px] min-w-[15px] items-center justify-center rounded-full bg-[#FF453A] px-1 text-[9.5px] font-bold leading-none text-white tabular-nums ring-2"
+                    style={{ boxShadow: "0 1px 4px rgba(255,69,58,0.45)", ["--tw-ring-color" as string]: "var(--surface-list)" }}
+                  >
+                    {tabUnread > 99 ? "99+" : tabUnread}
+                  </span>
+                )}
               </button>
             );
           })}

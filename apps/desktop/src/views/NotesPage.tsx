@@ -601,32 +601,7 @@ export const NotesPage: React.FC = () => {
       {/* =================================================================== */}
       {/* LEFT PANE: Refined Notes Sidebar (300px)                            */}
       {/* =================================================================== */}
-      <aside
-        onContextMenu={(e) =>
-          openContextMenu(e, [
-            { kind: "header", id: "hdr-notes-new", label: "Notes" },
-            {
-              id: "notes-new-blank",
-              label: "New Blank Note",
-              icon: <NotebookPen size={13.5} />,
-              onSelect: () => void handleCreateNote(STARTER_TEMPLATES[0]),
-            },
-            {
-              id: "notes-new-meeting",
-              label: "New Meeting Notes",
-              icon: <Users size={13.5} />,
-              onSelect: () => void handleCreateNote(STARTER_TEMPLATES[1]),
-            },
-            {
-              id: "notes-new-checklist",
-              label: "New Daily Checklist",
-              icon: <ListChecks size={13.5} />,
-              onSelect: () => void handleCreateNote(STARTER_TEMPLATES[2]),
-            },
-          ])
-        }
-        className="w-[300px] shrink-0 h-full rounded-[10px] bg-[var(--surface-sidebar)] border border-[var(--border-separator)] flex flex-col overflow-hidden poolb-pane"
-      >
+      <aside className="w-[300px] shrink-0 h-full rounded-[10px] bg-[var(--surface-sidebar)] border border-[var(--border-separator)] flex flex-col overflow-hidden poolb-pane">
         <div className="p-3.5 pb-3 space-y-3 border-b border-[var(--border-separator)]">
           <div className="flex items-center justify-between gap-2">
             <div>

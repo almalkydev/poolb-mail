@@ -160,6 +160,8 @@ export interface AppState {
   // Threads & Messages
   threads: Thread[];
   threadsById: Record<string, Thread>;
+  unreadInboxThreads: Thread[];
+  inboxTabUnreadCounts: Record<"primary" | "updates" | "promotions" | "social", number>;
   selectedThreadIds: string[];
   activeThreadId: string | null;
   activeThread: Thread | null;
@@ -214,6 +216,7 @@ export interface AppState {
   // Actions — Threads & Messages
   refreshThreads: () => Promise<void>;
   openThread: (threadId: string | null) => Promise<void>;
+  jumpToUnreadThread: (thread: Thread) => Promise<void>;
   toggleThreadSelection: (threadId: string, multi?: boolean, range?: boolean) => void;
   clearSelection: () => void;
   selectNextThread: (delta: 1 | -1) => void;
@@ -289,6 +292,23 @@ export interface AppState {
   dismissUpdateBanner: () => void;
   getLaunchAtLogin: () => Promise<LaunchAtLoginStatus>;
   setLaunchAtLogin: (enabled: boolean, startMinimized?: boolean) => Promise<LaunchAtLoginStatus>;
+}
+
+function categoryToInboxTab(cat: MailCategory): "primary" | "updates" | "promotions" | "social" {
+  if (cat === "updates" || cat === "receipts") return "updates";
+  if (cat === "promotions" || cat === "newsletters") return "promotions";
+  if (cat === "social") return "social";
+  return "primary";
+}
+
+function computeTabUnreadCounts(
+  unreadThreads: Thread[]
+): Record<"primary" | "updates" | "promotions" | "social", number> {
+  const counts = { primary: 0, updates: 0, promotions: 0, social: 0 };
+  for (const t of unreadThreads) {
+    counts[categoryToInboxTab(t.category)] += Math.max(1, t.unreadCount || 1);
+  }
+  return counts;
 }
 
 const TAB_TO_CATEGORIES: Record<InboxTabKind, MailCategory[] | null> = {
@@ -370,6 +390,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   threads: [],
   threadsById: {},
+  unreadInboxThreads: [],
+  inboxTabUnreadCounts: { primary: 0, updates: 0, promotions: 0, social: 0 },
   selectedThreadIds: [],
   activeThreadId: null,
   activeThread: null,
@@ -627,6 +649,21 @@ export const useAppStore = create<AppState>((set, get) => ({
         if (ws && ws.accountIds.length > 0) accountIds = ws.accountIds;
       }
 
+      const unreadPromise = transport.listThreads({
+        accountIds,
+        folderId: null,
+        mailboxRole: "inbox",
+        category: null,
+        categories: null,
+        labelKey: null,
+        triageGroup: null,
+        unreadOnly: true,
+        starredOnly: false,
+        withAttachments: false,
+        cursor: null,
+        limit: 50,
+      });
+
       let res;
       if (s.filters.searchQuery.trim()) {
         res = await transport.searchMail({
@@ -670,12 +707,35 @@ export const useAppStore = create<AppState>((set, get) => ({
         });
       }
 
+      const unreadRes = await unreadPromise.catch(() => null);
+      const unreadInboxThreads = unreadRes ? unreadRes.items : get().unreadInboxThreads;
       const byId: Record<string, Thread> = {};
       for (const t of res.items) byId[t.id] = t;
-      set({ threads: res.items, threadsById: byId, loadingThreads: false });
+      set({
+        threads: res.items,
+        threadsById: byId,
+        unreadInboxThreads,
+        inboxTabUnreadCounts: computeTabUnreadCounts(unreadInboxThreads),
+        loadingThreads: false,
+      });
     } catch {
       set({ loadingThreads: false });
     }
+  },
+
+  jumpToUnreadThread: async (thread) => {
+    const targetTab = categoryToInboxTab(thread.category);
+    set({
+      activeView: "mail",
+      activeMailboxRole: "inbox",
+      activeFolderId: null,
+      activeLabelKey: null,
+      inboxTab: targetTab,
+      selectedThreadIds: [thread.id],
+      rightPaneMode: "reader",
+    });
+    await get().refreshThreads();
+    await get().openThread(thread.id);
   },
 
   openThread: async (threadId) => {
@@ -702,14 +762,28 @@ export const useAppStore = create<AppState>((set, get) => ({
           snoozeUntil: null,
         });
         set((s) => {
+          const prevUnread = Math.max(1, detail.thread.unreadCount || 1);
           const updated = s.threads.map((t) =>
             t.id === threadId ? { ...t, isRead: true, unreadCount: 0 } : t
           );
           const byId = { ...s.threadsById };
           if (byId[threadId]) byId[threadId] = { ...byId[threadId], isRead: true, unreadCount: 0 };
+          const nextUnreadList = s.unreadInboxThreads.filter((t) => t.id !== threadId);
           return {
             threads: updated,
             threadsById: byId,
+            unreadInboxThreads: nextUnreadList,
+            inboxTabUnreadCounts: computeTabUnreadCounts(nextUnreadList),
+            accounts: s.accounts.map((a) =>
+              a.id === detail.thread.accountId
+                ? { ...a, unreadCount: Math.max(0, a.unreadCount - prevUnread) }
+                : a
+            ),
+            folders: s.folders.map((f) =>
+              f.id === detail.thread.folderId
+                ? { ...f, unreadCount: Math.max(0, f.unreadCount - prevUnread) }
+                : f
+            ),
             activeThread: s.activeThread ? { ...s.activeThread, isRead: true, unreadCount: 0 } : null,
           };
         });
@@ -1209,6 +1283,23 @@ export const useAppStore = create<AppState>((set, get) => ({
       return {
         threads: nextThreads,
         threadsById: Object.fromEntries(nextThreads.map((t) => [t.id, t])),
+        unreadInboxThreads: scopeAccountId || scopeFolderId
+          ? s.unreadInboxThreads.filter(
+              (t) =>
+                (scopeAccountId && t.accountId !== scopeAccountId) ||
+                (scopeFolderId && t.folderId !== scopeFolderId)
+            )
+          : [],
+        inboxTabUnreadCounts:
+          scopeAccountId || scopeFolderId
+            ? computeTabUnreadCounts(
+                s.unreadInboxThreads.filter(
+                  (t) =>
+                    (scopeAccountId && t.accountId !== scopeAccountId) ||
+                    (scopeFolderId && t.folderId !== scopeFolderId)
+                )
+              )
+            : { primary: 0, updates: 0, promotions: 0, social: 0 },
         messages: s.messages.map((m) => (m.isRead ? m : { ...m, isRead: true })),
         folders: nextFolders,
         accounts: nextAccounts,

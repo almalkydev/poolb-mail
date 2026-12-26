@@ -207,6 +207,7 @@ function getEventLookStyles(look: CalendarEventLook, rawColor: string, isDecline
 export const CalendarPage: React.FC = () => {
   const calendars = useAppStore((s) => s.calendars);
   const calendarEvents = useAppStore((s) => s.calendarEvents);
+  const activeView = useAppStore((s) => s.activeView);
   const settings = useAppStore((s) => s.settings);
   const updateSettings = useAppStore((s) => s.updateSettings);
   const saveCalendarEvent = useAppStore((s) => s.saveCalendarEvent);
@@ -262,11 +263,13 @@ export const CalendarPage: React.FC = () => {
     }
   }, [calendars.length, refreshCalendar]);
 
-  // Update live current-time line every 60 seconds
+  // Update live current-time line every 60 seconds only while Calendar is visible (keep-alive friendly)
   useEffect(() => {
+    if (activeView !== "calendar") return;
+    setNowTick(Date.now());
     const id = window.setInterval(() => setNowTick(Date.now()), 60_000);
     return () => window.clearInterval(id);
-  }, []);
+  }, [activeView]);
 
   // Auto-scroll day/week grid to 7:30 AM on initial mount / mode switch
   useEffect(() => {

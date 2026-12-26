@@ -316,12 +316,53 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
             const meta = MAILBOX_META[role];
             const Icon = meta.icon;
             const selected = activeMailboxRole === role && !activeFolderId && !activeLabelKey;
-            const count = role === "drafts" ? drafts.length : 0;
+            const count =
+              role === "drafts"
+                ? drafts.length
+                : folders
+                    .filter((f) => f.role === role)
+                    .reduce((sum, f) => sum + f.unreadCount, 0);
             return (
               <button
                 key={role}
                 type="button"
                 onClick={() => selectMailbox(role)}
+                onContextMenu={(e) =>
+                  openContextMenu(
+                    e,
+                    role === "drafts"
+                      ? [
+                          { kind: "header", id: "hdr-mb-drafts", label: "Drafts" },
+                          {
+                            id: "mb-drafts-open",
+                            label: "Open Drafts",
+                            icon: <FileText size={13.5} />,
+                            onSelect: () => selectMailbox("drafts"),
+                          },
+                          {
+                            id: "mb-drafts-new",
+                            label: "New Draft",
+                            icon: <SquarePen size={13.5} />,
+                            onSelect: () => openCompose(),
+                          },
+                        ]
+                      : [
+                          { kind: "header", id: `hdr-mb-${role}`, label: meta.label },
+                          {
+                            id: `mb-open-${role}`,
+                            label: `Open ${meta.label}`,
+                            icon: <Icon size={13.5} />,
+                            onSelect: () => selectMailbox(role),
+                          },
+                          {
+                            id: `mb-read-${role}`,
+                            label: "Mark All as Read",
+                            icon: <CheckCheck size={13.5} />,
+                            onSelect: () => void useAppStore.getState().markAllAsRead(),
+                          },
+                        ]
+                  )
+                }
                 className={cn(
                   "flex h-[32px] w-full items-center justify-between rounded-[9px] px-2.5 text-[13px] font-medium transition-colors",
                   selected
@@ -414,6 +455,26 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
                       key={folder.id}
                       type="button"
                       onClick={() => selectFolder(folder.id)}
+                      onContextMenu={(e) =>
+                        openContextMenu(e, [
+                          { kind: "header", id: "hdr-fld", label: folder.name },
+                          {
+                            id: "fld-open",
+                            label: "Open Folder",
+                            icon: <FolderOpen size={13.5} />,
+                            onSelect: () => selectFolder(folder.id),
+                          },
+                          {
+                            id: "fld-mark-read",
+                            label: "Mark Folder as Read",
+                            icon: <CheckCheck size={13.5} />,
+                            onSelect: () =>
+                              void useAppStore
+                                .getState()
+                                .markAllAsRead({ accountId: folder.accountId, folderId: folder.id }),
+                          },
+                        ])
+                      }
                       className={cn(
                         "flex h-[31px] w-full items-center justify-between rounded-[9px] px-2.5 text-[12.5px] font-medium transition-colors",
                         selected
@@ -489,6 +550,23 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
                       key={label.key}
                       type="button"
                       onClick={() => selectLabel(label.key)}
+                      onContextMenu={(e) =>
+                        openContextMenu(e, [
+                          { kind: "header", id: "hdr-lbl", label: label.name },
+                          {
+                            id: "lbl-filter",
+                            label: `View "${label.name}"`,
+                            icon: <Tag size={13.5} />,
+                            onSelect: () => selectLabel(label.key),
+                          },
+                          {
+                            id: "lbl-manage",
+                            label: "Manage Labels",
+                            icon: <Settings size={13.5} />,
+                            onSelect: () => openSettings("labels"),
+                          },
+                        ])
+                      }
                       className={cn(
                         "flex h-[31px] w-full items-center gap-2.5 rounded-[9px] px-2.5 text-[12.5px] font-medium transition-colors",
                         selected

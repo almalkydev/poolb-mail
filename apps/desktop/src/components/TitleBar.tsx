@@ -31,6 +31,7 @@ export const TitleBar: React.FC = () => {
   const syncStatus = useAppStore((s) => s.syncStatus);
   const lastSyncAt = useAppStore((s) => s.lastSyncAt);
   const alerts = useAppStore((s) => s.alerts);
+  const unreadInboxThreads = useAppStore((s) => s.unreadInboxThreads);
   const alertsOpen = useAppStore((s) => s.modals.alertsOpen);
   const helpOpen = useAppStore((s) => s.modals.helpOpen);
 
@@ -43,6 +44,7 @@ export const TitleBar: React.FC = () => {
   const setHelpOpen = useAppStore((s) => s.setHelpOpen);
   const markAlertsRead = useAppStore((s) => s.markAlertsRead);
   const markAllAsRead = useAppStore((s) => s.markAllAsRead);
+  const jumpToUnreadThread = useAppStore((s) => s.jumpToUnreadThread);
   const setOnboardingOpen = useAppStore((s) => s.setOnboardingOpen);
 
   const [pausedAlerts, setPausedAlerts] = useState(false);
@@ -266,7 +268,57 @@ export const TitleBar: React.FC = () => {
                   </button>
                 </div>
               </div>
-              {alerts.length === 0 ? (
+              {unreadInboxThreads.length > 0 ? (
+                <div className="mt-2 max-h-[300px] space-y-1 overflow-y-auto">
+                  {unreadInboxThreads.slice(0, 12).map((t) => {
+                    const tabBadge =
+                      t.category === "updates" || t.category === "receipts"
+                        ? { label: "Updates", color: "#BF5AF2" }
+                        : t.category === "promotions" || t.category === "newsletters"
+                          ? { label: "Promotions", color: "#FF375F" }
+                          : t.category === "social"
+                            ? { label: "Social", color: "#30D158" }
+                            : { label: "Primary", color: "#0A84FF" };
+                    return (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => {
+                          setAlertsOpen(false);
+                          void jumpToUnreadThread(t);
+                        }}
+                        className="flex w-full flex-col gap-0.5 rounded-[10px] p-2 text-left hover:bg-[var(--fill-hover)] transition-colors"
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="flex min-w-0 items-center gap-1.5">
+                            <span className="h-2 w-2 shrink-0 rounded-full bg-[#3E62FF]" />
+                            <span className="truncate text-[12.5px] font-semibold text-[var(--text-primary)]">
+                              {t.lastSender.name || t.lastSender.email}
+                            </span>
+                          </div>
+                          <span className="shrink-0 text-[10.5px] text-[var(--text-tertiary)] tabular-nums">
+                            {formatRelativeTime(t.lastMessageAt)}
+                          </span>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 pl-3.5">
+                          <span className="truncate text-[11.5px] text-[var(--text-secondary)]">
+                            {t.subject || "(No subject)"}
+                          </span>
+                          <span
+                            className="shrink-0 rounded-full px-1.5 py-0.5 text-[9.5px] font-semibold"
+                            style={{
+                              backgroundColor: `${tabBadge.color}22`,
+                              color: tabBadge.color,
+                            }}
+                          >
+                            {tabBadge.label}
+                          </span>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : alerts.length === 0 ? (
                 <div className="py-7 text-center text-[12px] text-[var(--text-secondary)]">
                   {totalUnread > 0
                     ? `You have ${totalUnread} unread ${totalUnread === 1 ? "message" : "messages"} across your accounts.`
