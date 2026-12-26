@@ -10,18 +10,18 @@ interface StartupSplashProps {
   onComplete?: () => void;
 }
 
-const MIN_SPLASH_MS = 1050;
-const MAX_SPLASH_WAIT_MS = 2400;
-const EXIT_DURATION_MS = 340;
-const REDUCED_TOTAL_MS = 100;
+const MIN_SPLASH_MS = 520;
+const MAX_SPLASH_WAIT_MS = 1400;
+const EXIT_DURATION_MS = 220;
+const REDUCED_TOTAL_MS = 80;
 
 /**
- * Minimalist, high-craft startup reveal built exclusively around the Poolb P/B Monogram.
+ * Minimalist, hardware-friendly startup reveal built around the Poolb P/B Monogram.
  *
- * - Zero loader bar, zero status text, zero square grids or borders
- * - Velvet dark/light backdrop with a single soft Electric Blue atmospheric vignette
- * - Standalone P/B Monogram enters via 3-piece envelope choreography (P, B, flap fold)
- * - Subtle cursor 3D parallax, hover flap lift, and click color flip (Monochrome <-> Electric Blue)
+ * - Strictly compositor-only animations (transform & opacity) — zero per-frame blur/drop-shadow
+ *   filters, zero 3D preserve-3d traps, and zero pointermove React re-render storms so it runs
+ *   at locked 60/120fps even on low-power Windows laptops and integrated GPUs.
+ * - Standalone P/B Monogram enters cleanly, supports hover lift and click Monochrome <-> Electric Blue.
  */
 export const StartupSplash: React.FC<StartupSplashProps> = ({
   initialized,
@@ -38,12 +38,10 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
   const [popped, setPopped] = useState(false);
   const [interacted, setInteracted] = useState(false);
   const [pulseKey, setPulseKey] = useState(0);
-  const [tilt, setTilt] = useState({ rx: 0, ry: 0, ox: 0, oy: 0 });
 
   const exitingRef = useRef(false);
   const doneTimerRef = useRef<number | null>(null);
   const popTimerRef = useRef<number | null>(null);
-  const markRef = useRef<HTMLButtonElement | null>(null);
 
   const revealStartedRef = useRef(onRevealStart);
   const completedRef = useRef(onComplete);
@@ -75,7 +73,7 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       setPhase("exiting");
       revealStartedRef.current?.();
 
-      const waitMs = reducedMotion ? REDUCED_TOTAL_MS : skipFast ? 180 : EXIT_DURATION_MS;
+      const waitMs = reducedMotion ? REDUCED_TOTAL_MS : skipFast ? 140 : EXIT_DURATION_MS;
       doneTimerRef.current = window.setTimeout(() => {
         setPhase("done");
         completedRef.current?.();
@@ -110,26 +108,6 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
     };
   }, []);
 
-  const handlePointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (reducedMotion || phase !== "entering") return;
-    const rect = markRef.current?.getBoundingClientRect();
-    if (!rect) return;
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    const nx = Math.max(-1, Math.min(1, (e.clientX - cx) / 260));
-    const ny = Math.max(-1, Math.min(1, (e.clientY - cy) / 260));
-    setTilt({
-      rx: -ny * 12,
-      ry: nx * 12,
-      ox: nx * 24,
-      oy: ny * 24,
-    });
-  };
-
-  const handlePointerLeave = () => {
-    setTilt({ rx: 0, ry: 0, ox: 0, oy: 0 });
-  };
-
   const handleLogoClick = (e: React.MouseEvent<HTMLButtonElement>) => {
     e.stopPropagation();
     setInteracted(true);
@@ -137,15 +115,15 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
     setPulseKey((k) => k + 1);
     setPopped(true);
     if (popTimerRef.current !== null) window.clearTimeout(popTimerRef.current);
-    popTimerRef.current = window.setTimeout(() => setPopped(false), 360);
+    popTimerRef.current = window.setTimeout(() => setPopped(false), 260);
   };
 
   if (phase === "done") return null;
 
   const isReady = initialized || forceReady;
   const markColor = electricMode ? POOLB_BRAND.electricBlue : "var(--text-primary)";
-  const flapLift = popped ? 12 : hovered ? 5.5 : 0;
-  const splitPx = popped ? 3.0 : hovered ? 1.5 : 0;
+  const flapLift = popped ? 10 : hovered ? 4.5 : 0;
+  const splitPx = popped ? 2.5 : hovered ? 1.2 : 0;
 
   return (
     <div
@@ -154,8 +132,6 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       role="status"
       aria-live="polite"
       aria-label="Starting poolb"
-      onPointerMove={handlePointerMove}
-      onPointerLeave={handlePointerLeave}
       onClick={() => beginExit(true)}
       className={[
         "startup-splash fixed inset-0 z-[100] flex flex-col items-center justify-center overflow-hidden select-none",
@@ -165,45 +141,29 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
       ].join(" ")}
       style={{
         backgroundColor: "var(--surface-frame)",
+        contain: "strict",
       }}
     >
-      {/* Quiet velvet ambient vignette — pure smooth light depth, zero grid squares */}
+      {/* Static lightweight ambient radial depth — zero per-frame blur or infinite glow animations */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-0"
         style={{
-          background:
-            "radial-gradient(ellipse 68% 58% at 50% 46%, rgba(62, 98, 255, 0.10) 0%, rgba(62, 98, 255, 0.03) 42%, transparent 74%)",
-        }}
-      />
-
-      {/* Pointer-following soft ambient bloom directly behind the monogram */}
-      <div
-        aria-hidden="true"
-        className="startup-splash-aura pointer-events-none absolute h-[340px] w-[340px] rounded-full"
-        style={{
           background: electricMode
-            ? "radial-gradient(circle, rgba(62,98,255,0.28) 0%, rgba(111,168,255,0.08) 46%, transparent 72%)"
-            : "radial-gradient(circle, rgba(62,98,255,0.16) 0%, rgba(255,255,255,0.03) 45%, transparent 70%)",
-          transform: reducedMotion
-            ? undefined
-            : `translate(${tilt.ox}px, ${tilt.oy}px)`,
-          transition: "background 360ms ease, transform 260ms var(--ease-quad-out)",
+            ? "radial-gradient(ellipse 56% 48% at 50% 47%, rgba(62, 98, 255, 0.16) 0%, rgba(62, 98, 255, 0.04) 44%, transparent 72%)"
+            : "radial-gradient(ellipse 56% 48% at 50% 47%, rgba(62, 98, 255, 0.09) 0%, rgba(62, 98, 255, 0.02) 44%, transparent 72%)",
         }}
       />
 
       {/* Standalone P/B Monogram + understated wordmark */}
       <div className="relative z-10 flex flex-col items-center">
-        <div
-          className="relative flex items-center justify-center"
-          style={{ perspective: "780px" }}
-        >
+        <div className="relative flex items-center justify-center">
           {/* Soft circular pulse ring on interactive click */}
           {pulseKey > 0 && !reducedMotion && (
             <span
               key={pulseKey}
               aria-hidden="true"
-              className="poolb-ripple-ring pointer-events-none absolute h-[112px] w-[112px] rounded-full"
+              className="poolb-ripple-ring pointer-events-none absolute h-[108px] w-[108px] rounded-full"
               style={{
                 border: `1.5px solid ${electricMode ? "#6FA8FF" : POOLB_BRAND.electricBlue}`,
               }}
@@ -211,7 +171,6 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
           )}
 
           <button
-            ref={markRef}
             type="button"
             data-testid="startup-interactive-logo"
             aria-label="Interactive poolb emblem"
@@ -224,17 +183,12 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
               border: "none",
               transform: reducedMotion
                 ? undefined
-                : `rotateX(${tilt.rx}deg) rotateY(${tilt.ry}deg) scale(${popped ? 1.08 : hovered ? 1.04 : 1})`,
-              filter: hovered || electricMode
-                ? "drop-shadow(0 14px 34px rgba(62, 98, 255, 0.34))"
-                : "drop-shadow(0 10px 26px rgba(0, 0, 0, 0.42))",
-              transition:
-                "transform 220ms var(--ease-spring-smooth), filter 280ms ease",
-              transformStyle: "preserve-3d",
+                : `scale(${popped ? 1.06 : hovered ? 1.03 : 1})`,
+              transition: "transform 180ms var(--ease-quad-out)",
             }}
           >
             <PoolbMonogram
-              size={88}
+              size={84}
               color={markColor}
               animated={!reducedMotion}
               flapLift={reducedMotion ? 0 : flapLift}
@@ -245,7 +199,7 @@ export const StartupSplash: React.FC<StartupSplashProps> = ({
 
         <div
           className="startup-splash-wordmark mt-3"
-          style={{ transition: "color 240ms ease" }}
+          style={{ transition: "color 200ms ease" }}
         >
           <PoolbWordmark size={26} color={markColor} />
         </div>

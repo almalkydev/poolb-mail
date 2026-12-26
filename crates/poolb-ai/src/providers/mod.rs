@@ -830,7 +830,10 @@ impl LlmRouter {
                             continue;
                         }
 
-                        let should_failover = can_fallback && err.is_model_busy();
+                        let should_failover = can_fallback
+                            && (err.is_model_busy()
+                                || (resolved.provider == AiProviderKind::Gemini
+                                    && matches!(err, ProviderError::Http { status: 400, .. })));
                         last_err = Some(err);
                         if should_failover {
                             tracing::info!(

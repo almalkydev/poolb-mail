@@ -395,10 +395,10 @@ export const App: React.FC = () => {
   const layout = settings.appearance.layout;
   const showMultiSelect = selectedThreadIds.length > 1;
   const showReaderInPanels = rightPaneMode === "reader" && (activeThreadId !== null || showMultiSelect);
-  const revealActive = splashPhase !== "entering";
-  const paneAnimClass = revealActive ? "animate-pane-in" : undefined;
-  const paneDelay = (ms: number): React.CSSProperties | undefined =>
-    revealActive ? { animationDelay: `${ms}ms` } : undefined;
+  // Keep cold-start rendering compositor-light: skip multi-pane simultaneous transform animations
+  // so integrated laptop GPUs never drop frames while the startup splash fades out.
+  const paneAnimClass = undefined;
+  const paneDelay = (_ms: number): React.CSSProperties | undefined => undefined;
 
   return (
     <div

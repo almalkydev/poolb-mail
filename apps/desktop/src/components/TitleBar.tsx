@@ -3,6 +3,7 @@ import {
   Bell,
   Bookmark,
   Calendar,
+  CheckCheck,
   CheckCircle2,
   HelpCircle,
   Inbox,
@@ -41,7 +42,7 @@ export const TitleBar: React.FC = () => {
   const setAlertsOpen = useAppStore((s) => s.setAlertsOpen);
   const setHelpOpen = useAppStore((s) => s.setHelpOpen);
   const markAlertsRead = useAppStore((s) => s.markAlertsRead);
-  const clearAlerts = useAppStore((s) => s.clearAlerts);
+  const markAllAsRead = useAppStore((s) => s.markAllAsRead);
   const setOnboardingOpen = useAppStore((s) => s.setOnboardingOpen);
 
   const [pausedAlerts, setPausedAlerts] = useState(false);
@@ -219,43 +220,57 @@ export const TitleBar: React.FC = () => {
             )}
           >
             <Bell size={14} strokeWidth={1.75} />
-            {unseenAlerts > 0 && (
+            {(unseenAlerts > 0 || totalUnread > 0) && (
               <span className="absolute right-1.5 top-1.5 h-1.5 w-1.5 rounded-full bg-[var(--palette-red)]" />
             )}
           </button>
 
           {alertsOpen && (
             <div
-              className="animate-modal-in absolute right-0 top-[34px] z-50 w-[320px] rounded-[14px] p-3"
+              className="animate-modal-in absolute right-0 top-[34px] z-50 w-[336px] rounded-[14px] p-3"
               style={{
                 backgroundColor: "var(--surface-popover)",
                 boxShadow: "var(--shadow-popover)",
               }}
             >
-              <div className="flex items-center justify-between pb-2 border-b border-[var(--border-separator)]">
-                <span className="text-[13px] font-semibold">Alerts</span>
+              <div className="flex items-center justify-between gap-2 pb-2 border-b border-[var(--border-separator)]">
                 <div className="flex items-center gap-1.5">
+                  <span className="text-[13px] font-semibold">Notifications</span>
+                  {totalUnread > 0 && (
+                    <span className="rounded-full bg-[var(--fill-pill)] px-1.5 py-0.2 text-[10.5px] font-semibold tabular-nums text-[var(--text-secondary)]">
+                      {totalUnread}
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {(totalUnread > 0 || alerts.length > 0) && (
+                    <button
+                      type="button"
+                      data-testid="alerts-mark-all-read"
+                      onClick={() => {
+                        void markAllAsRead();
+                        setAlertsOpen(false);
+                      }}
+                      className="press-scale inline-flex items-center gap-1 rounded-full bg-[var(--accent)] px-2.5 py-0.5 text-[11px] font-semibold text-white hover:opacity-90"
+                    >
+                      <CheckCheck size={11.5} />
+                      <span>Mark all read</span>
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setPausedAlerts((v) => !v)}
-                    className="rounded-full bg-[var(--fill-pill)] px-2.5 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    className="rounded-full bg-[var(--fill-pill)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                   >
                     {pausedAlerts ? "Resume" : "Pause 1h"}
                   </button>
-                  {alerts.length > 0 && (
-                    <button
-                      type="button"
-                      onClick={clearAlerts}
-                      className="text-[11px] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                    >
-                      Clear
-                    </button>
-                  )}
                 </div>
               </div>
               {alerts.length === 0 ? (
-                <div className="py-8 text-center text-[12px] text-[var(--text-secondary)]">
-                  No recent alerts. You're all caught up.
+                <div className="py-7 text-center text-[12px] text-[var(--text-secondary)]">
+                  {totalUnread > 0
+                    ? `You have ${totalUnread} unread ${totalUnread === 1 ? "message" : "messages"} across your accounts.`
+                    : "No notifications. You're all caught up."}
                 </div>
               ) : (
                 <div className="mt-2 max-h-[260px] space-y-1.5 overflow-y-auto">

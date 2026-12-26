@@ -566,7 +566,7 @@ body,
   }
   to {
     opacity: 0;
-    transform: scale(1.04);
+    transform: scale(1.015);
   }
 }
 
@@ -639,60 +639,59 @@ body,
 .poolb-pb-p {
   transform-box: fill-box;
   transform-origin: left center;
-  animation: poolb-pb-p-in 480ms var(--ease-spring-smooth) 70ms backwards;
+  animation: poolb-pb-p-in 320ms var(--ease-quad-out) 30ms backwards;
 }
 
 .poolb-pb-b {
   transform-box: fill-box;
   transform-origin: right center;
-  animation: poolb-pb-b-in 520ms var(--ease-spring-smooth) 120ms backwards;
+  animation: poolb-pb-b-in 340ms var(--ease-quad-out) 60ms backwards;
 }
 
 .poolb-pb-flap {
   transform-box: fill-box;
   transform-origin: top center;
-  animation: poolb-pb-flap-in 480ms var(--ease-back-out) 210ms backwards;
+  animation: poolb-pb-flap-in 340ms var(--ease-back-out) 110ms backwards;
 }
 
 .poolb-letter-in {
-  animation: poolb-letter-in 420ms var(--ease-spring-smooth) backwards;
+  animation: poolb-letter-in 320ms var(--ease-quad-out) backwards;
 }
 
 .poolb-ripple-ring {
   will-change: transform, opacity;
-  animation: poolb-ripple-ring 620ms var(--ease-intro) forwards;
+  animation: poolb-ripple-ring 480ms var(--ease-intro) forwards;
 }
 
 .startup-splash-aura {
-  will-change: transform, opacity;
-  animation: poolb-splash-aura-pulse 2.2s ease-in-out infinite;
+  opacity: 0.85;
 }
 
 .startup-splash-emblem {
   will-change: transform, opacity;
-  animation: poolb-splash-rise 460ms var(--spring-ease) backwards;
+  animation: poolb-splash-rise 300ms var(--ease-quad-out) backwards;
 }
 
 .startup-splash-wordmark {
   will-change: transform, opacity;
-  animation: poolb-splash-rise 420ms var(--spring-ease) 160ms backwards;
+  animation: poolb-splash-rise 280ms var(--ease-quad-out) 90ms backwards;
 }
 
 .startup-splash-status {
-  animation: poolb-splash-rise 380ms var(--ease-intro) 240ms backwards;
+  animation: poolb-splash-rise 300ms var(--ease-intro) 160ms backwards;
 }
 
 .startup-splash-track {
-  animation: poolb-splash-rise 360ms var(--ease-intro) 300ms backwards;
+  animation: poolb-splash-rise 300ms var(--ease-intro) 200ms backwards;
 }
 
 .startup-splash-hint {
-  animation: poolb-splash-rise 400ms var(--ease-intro) 520ms backwards;
+  animation: poolb-splash-rise 300ms var(--ease-intro) 300ms backwards;
 }
 
 .startup-splash-exiting {
   will-change: transform, opacity;
-  animation: poolb-splash-exit 340ms var(--ease-intro) forwards;
+  animation: poolb-splash-exit 220ms var(--ease-quad-out) forwards;
 }
 
 /* Choreographed Workspace Pane Reveal (120fps GPU-composited, backwards-only so no transform trap) */

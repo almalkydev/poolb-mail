@@ -292,6 +292,7 @@ export interface PoolbTransport {
   getThreadDetail(threadId: string): Promise<ThreadDetailResponse>;
   searchMail(query: MailSearchQuery): Promise<PageResponse<Thread>>;
   batchAction(req: MailBatchActionRequest): Promise<MailBatchActionResponse>;
+  markAllRead(opts?: { accountId?: string | null; folderId?: string | null }): Promise<MailBatchActionResponse>;
   undoAction(undoToken: string): Promise<void>;
   commandPaletteSearch(query: string): Promise<CommandPaletteItem[]>;
 
@@ -907,6 +908,39 @@ class MockTransport implements PoolbTransport {
       undoToken,
       undoExpiresAt: expiresAt,
     };
+  }
+
+  async markAllRead(opts?: {
+    accountId?: string | null;
+    folderId?: string | null;
+  }): Promise<MailBatchActionResponse> {
+    let affected = 0;
+    for (const thread of this.threads) {
+      if (opts?.accountId && thread.accountId !== opts.accountId) continue;
+      if (opts?.folderId && thread.folderId !== opts.folderId) continue;
+      if (!thread.isRead || thread.unreadCount > 0) {
+        affected++;
+        thread.isRead = true;
+        thread.unreadCount = 0;
+        const msgs = this.messagesByThread[thread.id] ?? [];
+        msgs.forEach((m) => (m.isRead = true));
+      }
+    }
+    for (const f of this.folders) {
+      if (opts?.accountId && f.accountId !== opts.accountId) continue;
+      if (opts?.folderId && f.id !== opts.folderId) continue;
+      f.unreadCount = 0;
+    }
+    for (const acc of this.accounts) {
+      if (opts?.accountId && acc.id !== opts.accountId) continue;
+      if (!opts?.folderId) {
+        acc.unreadCount = 0;
+      } else {
+        const inbox = this.folders.find((f) => f.accountId === acc.id && f.role === "inbox");
+        if (inbox) acc.unreadCount = inbox.unreadCount;
+      }
+    }
+    return { affectedCount: affected, undoToken: null, undoExpiresAt: null };
   }
 
   async undoAction(undoToken: string): Promise<void> {
@@ -2047,6 +2081,12 @@ class TauriTransport implements PoolbTransport {
     this.invokeOrFallback("search_mail", { query }, () => this.fallback.searchMail(query));
   batchAction = (request: MailBatchActionRequest) =>
     this.invokeOrFallback("mail_batch_action", { request }, () => this.fallback.batchAction(request));
+  markAllRead = (opts?: { accountId?: string | null; folderId?: string | null }) =>
+    this.invokeOrFallback(
+      "mail_mark_all_read",
+      { accountId: opts?.accountId ?? null, folderId: opts?.folderId ?? null },
+      () => this.fallback.markAllRead(opts)
+    );
   undoAction = (undoToken: string) =>
     this.invokeOrFallback("undo_action", { undoToken }, () => this.fallback.undoAction(undoToken));
   commandPaletteSearch = (query: string) =>

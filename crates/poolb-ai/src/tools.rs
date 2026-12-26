@@ -1840,7 +1840,7 @@ pub fn mail_chat_tool_definitions() -> Vec<LlmToolDefinition> {
                     "unread_only": { "type": "boolean" },
                     "category": { "type": "string", "description": "Comma-separated: newsletters,promotions,receipts,social,updates,security" },
                     "account": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                    "limit": { "type": "integer", "description": "Max emails to return (1-50)" }
                 }
             }),
         },
@@ -1851,7 +1851,7 @@ pub fn mail_chat_tool_definitions() -> Vec<LlmToolDefinition> {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                    "limit": { "type": "integer", "description": "Max emails to return (1-50)" }
                 },
                 "required": ["query"]
             }),
@@ -1973,7 +1973,7 @@ pub fn calendar_chat_tool_definitions() -> Vec<LlmToolDefinition> {
                 "properties": {
                     "from": { "type": "string" },
                     "to": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    "limit": { "type": "integer", "description": "Max events to return (1-100)" }
                 }
             }),
         },

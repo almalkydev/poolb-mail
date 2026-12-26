@@ -220,6 +220,7 @@ export interface AppState {
     threadIds?: string[],
     opts?: { targetFolderId?: string | null; labelKey?: string | null; snoozeUntil?: number | null; toastLabel?: string }
   ) => Promise<void>;
+  markAllAsRead: (opts?: { accountId?: string | null; folderId?: string | null }) => Promise<void>;
   sendMail: (req: SendMessageRequest) => Promise<void>;
   triggerUndo: (toastId?: string) => Promise<void>;
   dismissToast: (toastId: string) => void;
@@ -424,23 +425,7 @@ export const useAppStore = create<AppState>((set, get) => ({
     const snap = await transport.bootstrap();
     applySettingsToDom(snap.settings);
 
-    const [aiProviders, aiSessions, drafts, calendars, contacts, notes, bookmarks] = await Promise.all([
-      transport.listAiProviders(),
-      transport.listAiSessions(),
-      transport.listDrafts(),
-      transport.listCalendars(),
-      transport.listContacts(),
-      transport.listNotes(),
-      transport.listBookmarks(),
-    ]);
-
     const now = Date.now();
-    const calendarEvents = await transport.listCalendarEvents({
-      startMs: now - 30 * 86_400_000,
-      endMs: now + 60 * 86_400_000,
-      calendarIds: null,
-    });
-
     const isMainWindow =
       typeof window === "undefined" || !new URLSearchParams(window.location.search).get("window");
     const forceOnboarding =
@@ -449,6 +434,8 @@ export const useAppStore = create<AppState>((set, get) => ({
     const shouldOpenOnboarding =
       isMainWindow && (forceOnboarding || !snap.settings.general.welcomeTourCompleted);
 
+    // Phase 1 (Critical Path): mark initialized immediately with core mail metadata so cold start
+    // and startup reveal finish in milliseconds without waiting on CLI probes or secondary tabs.
     set({
       initialized: true,
       about: snap.about,
@@ -458,14 +445,6 @@ export const useAppStore = create<AppState>((set, get) => ({
       folders: snap.folders,
       labels: snap.labels,
       searchFolders: snap.searchFolders,
-      aiProviders,
-      aiSessions,
-      drafts,
-      calendars,
-      calendarEvents,
-      contacts,
-      notes,
-      bookmarks,
       lastSyncAt: snap.accounts[0]?.syncState.lastSyncAt ?? now,
       modals: {
         ...get().modals,
@@ -485,28 +464,65 @@ export const useAppStore = create<AppState>((set, get) => ({
           updateState: {
             ...st.updateState,
             progress,
-            installing: progress.stage === "downloading" || progress.stage === "verifying" || progress.stage === "launching",
+            installing:
+              progress.stage === "downloading" ||
+              progress.stage === "verifying" ||
+              progress.stage === "launching",
           },
         }));
       });
     }
 
-    // Hydrate updater status non-blockingly so cold start stays instant
-    void transport
-      .updaterGetStatus()
-      .then((status) => {
-        set((st) => ({
-          updateState: {
-            ...st.updateState,
-            currentVersion: status.currentVersion || st.updateState.currentVersion,
-            repo: status.repo || st.updateState.repo,
-            lastCheck: status.lastCheck ?? st.updateState.lastCheck,
-          },
-        }));
-      })
-      .catch(() => {});
-
+    // Load inbox threads immediately so the first visible screen is populated right away.
     await get().refreshThreads();
+
+    // Phase 2 (Deferred Idle Hydration): hydrate AI provider catalog (CLI PATH probes + vault),
+    // chat sessions, drafts, calendar, contacts, notes, bookmarks, and updater status after the
+    // startup splash finishes painting so laptop CPUs/GPUs stay completely hitch-free.
+    const hydrateSecondary = () => {
+      void Promise.allSettled([
+        transport.listAiProviders(),
+        transport.listAiSessions(),
+        transport.listDrafts(),
+        transport.listCalendars(),
+        transport.listContacts(),
+        transport.listNotes(),
+        transport.listBookmarks(),
+        transport.listCalendarEvents({
+          startMs: now - 30 * 86_400_000,
+          endMs: now + 60 * 86_400_000,
+          calendarIds: null,
+        }),
+        transport.updaterGetStatus(),
+      ]).then((results) => {
+        const [pRes, sRes, dRes, cRes, coRes, nRes, bRes, evRes, upRes] = results;
+        set((st) => ({
+          aiProviders: pRes.status === "fulfilled" ? pRes.value : st.aiProviders,
+          aiSessions: sRes.status === "fulfilled" ? sRes.value : st.aiSessions,
+          drafts: dRes.status === "fulfilled" ? dRes.value : st.drafts,
+          calendars: cRes.status === "fulfilled" ? cRes.value : st.calendars,
+          contacts: coRes.status === "fulfilled" ? coRes.value : st.contacts,
+          notes: nRes.status === "fulfilled" ? nRes.value : st.notes,
+          bookmarks: bRes.status === "fulfilled" ? bRes.value : st.bookmarks,
+          calendarEvents: evRes.status === "fulfilled" ? evRes.value : st.calendarEvents,
+          updateState:
+            upRes.status === "fulfilled"
+              ? {
+                  ...st.updateState,
+                  currentVersion: upRes.value.currentVersion || st.updateState.currentVersion,
+                  repo: upRes.value.repo || st.updateState.repo,
+                  lastCheck: upRes.value.lastCheck ?? st.updateState.lastCheck,
+                }
+              : st.updateState,
+        }));
+      });
+    };
+
+    if (typeof window !== "undefined") {
+      window.setTimeout(hydrateSecondary, 350);
+    } else {
+      hydrateSecondary();
+    }
   },
 
   updateSettings: async (updater) => {
@@ -1135,6 +1151,59 @@ export const useAppStore = create<AppState>((set, get) => ({
   markAlertsRead: () =>
     set((s) => ({ alerts: s.alerts.map((a) => ({ ...a, read: true })) })),
   clearAlerts: () => set({ alerts: [] }),
+  markAllAsRead: async (opts) => {
+    const scopeAccountId = opts?.accountId ?? null;
+    const scopeFolderId = opts?.folderId ?? null;
+
+    // Optimistically clear all unread counts, message flags, and alerts so badges vanish immediately.
+    set((s) => {
+      const nextThreads = s.threads.map((t) => {
+        if (scopeAccountId && t.accountId !== scopeAccountId) return t;
+        if (scopeFolderId && t.folderId !== scopeFolderId) return t;
+        return t.isRead && t.unreadCount === 0 ? t : { ...t, isRead: true, unreadCount: 0 };
+      });
+      const nextFolders = s.folders.map((f) => {
+        if (scopeAccountId && f.accountId !== scopeAccountId) return f;
+        if (scopeFolderId && f.id !== scopeFolderId) return f;
+        return f.unreadCount === 0 ? f : { ...f, unreadCount: 0 };
+      });
+      const nextAccounts = s.accounts.map((acc) => {
+        if (scopeAccountId && acc.id !== scopeAccountId) return acc;
+        if (!scopeFolderId) {
+          return acc.unreadCount === 0 ? acc : { ...acc, unreadCount: 0 };
+        }
+        const inbox = nextFolders.find((f) => f.accountId === acc.id && f.role === "inbox");
+        return inbox ? { ...acc, unreadCount: inbox.unreadCount } : acc;
+      });
+      return {
+        threads: nextThreads,
+        threadsById: Object.fromEntries(nextThreads.map((t) => [t.id, t])),
+        messages: s.messages.map((m) => (m.isRead ? m : { ...m, isRead: true })),
+        folders: nextFolders,
+        accounts: nextAccounts,
+        alerts: [],
+      };
+    });
+
+    try {
+      await transport.markAllRead({ accountId: scopeAccountId, folderId: scopeFolderId });
+      await get().refreshAccounts();
+      await get().refreshThreads();
+      get().pushToast({
+        label: "All notifications cleared — marked as read",
+        kind: "move",
+        undoToken: null,
+        expiresAt: Date.now() + 3000,
+      });
+    } catch (err) {
+      get().pushToast({
+        label: `Could not mark all as read: ${extractErrorMessage(err)}`,
+        kind: "move",
+        undoToken: null,
+        expiresAt: Date.now() + 4500,
+      });
+    }
+  },
   setNotchExpanded: (expanded) =>
     set((s) => ({ notchState: { ...s.notchState, expanded } })),
 

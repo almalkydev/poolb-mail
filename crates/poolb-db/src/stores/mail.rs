@@ -2576,4 +2576,125 @@ impl PoolbDb {
         }
         Ok(deleted_count)
     }
+
+    /// Marks all unread messages as read (globally, for one account, or for one folder)
+    /// and updates denormalized thread, folder, and account unread counts atomically.
+    pub async fn mark_all_read(
+        &self,
+        account_id: Option<&str>,
+        folder_id: Option<&str>,
+    ) -> PoolbResult<(u32, Vec<AccountId>)> {
+        let aid_opt = account_id.map(ToString::to_string);
+        let fid_opt = folder_id.map(ToString::to_string);
+
+        self.engine
+            .write_interactive(move |conn| {
+                let tx = conn.transaction().map_err(map_sql_err)?;
+                let mut affected_threads: HashSet<ThreadId> = HashSet::new();
+                let mut affected_folders: HashSet<FolderId> = HashSet::new();
+                let mut affected_accounts: HashSet<AccountId> = HashSet::new();
+
+                {
+                    let (sql, bind_val): (&str, Option<&str>) = if let Some(ref fid) = fid_opt {
+                        (
+                            "SELECT DISTINCT thread_id, folder_id, account_id FROM messages WHERE folder_id = ?1 AND is_read = 0",
+                            Some(fid.as_str()),
+                        )
+                    } else if let Some(ref aid) = aid_opt {
+                        (
+                            "SELECT DISTINCT thread_id, folder_id, account_id FROM messages WHERE account_id = ?1 AND is_read = 0",
+                            Some(aid.as_str()),
+                        )
+                    } else {
+                        (
+                            "SELECT DISTINCT thread_id, folder_id, account_id FROM messages WHERE is_read = 0",
+                            None,
+                        )
+                    };
+
+                    let mut stmt = tx.prepare(sql).map_err(map_sql_err)?;
+                    let map_row = |row: &rusqlite::Row<'_>| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                        ))
+                    };
+                    if let Some(val) = bind_val {
+                        let rows = stmt.query_map(params![val], map_row).map_err(map_sql_err)?;
+                        for item in rows {
+                            let (tid, fid, aid) = item.map_err(map_sql_err)?;
+                            affected_threads.insert(tid);
+                            affected_folders.insert(fid);
+                            affected_accounts.insert(aid);
+                        }
+                    } else {
+                        let rows = stmt.query_map([], map_row).map_err(map_sql_err)?;
+                        for item in rows {
+                            let (tid, fid, aid) = item.map_err(map_sql_err)?;
+                            affected_threads.insert(tid);
+                            affected_folders.insert(fid);
+                            affected_accounts.insert(aid);
+                        }
+                    }
+                }
+
+                let updated = if let Some(ref fid) = fid_opt {
+                    tx.execute(
+                        "UPDATE messages SET is_read = 1 WHERE folder_id = ?1 AND is_read = 0",
+                        params![fid],
+                    )
+                    .map_err(map_sql_err)?
+                } else if let Some(ref aid) = aid_opt {
+                    tx.execute(
+                        "UPDATE messages SET is_read = 1 WHERE account_id = ?1 AND is_read = 0",
+                        params![aid],
+                    )
+                    .map_err(map_sql_err)?
+                } else {
+                    tx.execute("UPDATE messages SET is_read = 1 WHERE is_read = 0", [])
+                        .map_err(map_sql_err)?
+                };
+
+                for tid in &affected_threads {
+                    recompute_thread_from_db(&tx, tid)?;
+                }
+
+                if fid_opt.is_none() && aid_opt.is_none() {
+                    // Also clear any stale unread counters across all threads/folders/accounts.
+                    tx.execute(
+                        "UPDATE threads SET unread_count = 0, is_read = 1 WHERE unread_count > 0 OR is_read = 0",
+                        [],
+                    )
+                    .map_err(map_sql_err)?;
+                    tx.execute(
+                        "UPDATE folders SET unread_count = 0 WHERE unread_count > 0",
+                        [],
+                    )
+                    .map_err(map_sql_err)?;
+                    tx.execute(
+                        "UPDATE accounts SET unread_count = 0 WHERE unread_count > 0",
+                        [],
+                    )
+                    .map_err(map_sql_err)?;
+
+                    // Collect all accounts so listeners refresh their badges immediately.
+                    let mut acc_stmt = tx.prepare("SELECT id FROM accounts").map_err(map_sql_err)?;
+                    let acc_rows = acc_stmt
+                        .query_map([], |row| row.get::<_, String>(0))
+                        .map_err(map_sql_err)?;
+                    for item in acc_rows {
+                        affected_accounts.insert(item.map_err(map_sql_err)?);
+                    }
+                } else {
+                    recompute_folder_and_account_counts(&tx, &affected_folders, &affected_accounts)?;
+                }
+
+                tx.commit().map_err(map_sql_err)?;
+                let mut acc_list: Vec<AccountId> = affected_accounts.into_iter().collect();
+                acc_list.sort();
+                Ok((u32::try_from(updated).unwrap_or(u32::MAX), acc_list))
+            })
+            .await
+    }
 }

@@ -739,6 +739,37 @@ pub async fn mail_batch_action(
 }
 
 #[tauri::command]
+pub async fn mail_mark_all_read(
+    state: S<'_>,
+    account_id: Option<String>,
+    folder_id: Option<String>,
+) -> CmdResult<MailBatchActionResponse> {
+    let (affected_count, affected_accounts) = state
+        .db
+        .mark_all_read(account_id.as_deref(), folder_id.as_deref())
+        .await?;
+
+    for aid in &affected_accounts {
+        state.bus.emit(AppEvent::FoldersChanged {
+            account_id: aid.clone(),
+        });
+    }
+    state.bus.emit(AppEvent::ThreadsDelta {
+        account_id: account_id.unwrap_or_default(),
+        folder_id: folder_id.unwrap_or_default(),
+        upserted_ids: Vec::new(),
+        removed_ids: Vec::new(),
+        unread_count: 0,
+    });
+
+    Ok(MailBatchActionResponse {
+        affected_count,
+        undo_token: None,
+        undo_expires_at: None,
+    })
+}
+
+#[tauri::command]
 pub async fn undo_action(state: S<'_>, undo_token: String) -> CmdResult<()> {
     let Some(snapshot) = state.take_undo(&undo_token)? else {
         return Err(PoolbError::NotFound("undo token expired or unknown".into()).into());

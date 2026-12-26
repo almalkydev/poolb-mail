@@ -134,6 +134,7 @@ fn run_app(start_in_background: bool) {
             commands::get_thread_detail,
             commands::search_mail,
             commands::mail_batch_action,
+            commands::mail_mark_all_read,
             commands::undo_action,
             commands::command_palette_search,
             commands::list_drafts,
@@ -244,10 +245,14 @@ fn run_app(start_in_background: bool) {
                 if let Err(e) = boot_state.start_services().await {
                     tracing::error!("service start failed: {e}");
                 }
-                if let Ok(settings) = boot_state.db.load_settings().await {
+                if let Ok(settings) = boot_state.db.load_settings().await
+                    && settings.appearance.use_vibrancy
+                {
                     windows::apply_appearance(&boot_handle, &settings);
                 }
-                // Auto-sync all accounts immediately on startup, then every 90s in the background.
+                // Let the WebView2 UI finish its initial paint and splash reveal smoothly before
+                // saturating network/SQLite/IPC with background IMAP/Graph sync.
+                tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
                 sync::sync_accounts(Arc::clone(&boot_state), None).await;
                 let mut ticker = tokio::time::interval(std::time::Duration::from_secs(90));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);

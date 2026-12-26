@@ -47,6 +47,12 @@ pub fn apply_vibrancy_material(app: &AppHandle, material: VibrancyMaterial) {
         let Some(window) = app.get_webview_window(MAIN) else {
             return;
         };
+        if material == VibrancyMaterial::None {
+            let _ = window_vibrancy::clear_mica(&window);
+            let _ = window_vibrancy::clear_tabbed(&window);
+            let _ = window_vibrancy::clear_acrylic(&window);
+            return;
+        }
         let _ = window_vibrancy::clear_mica(&window);
         let _ = window_vibrancy::clear_tabbed(&window);
         let _ = window_vibrancy::clear_acrylic(&window);

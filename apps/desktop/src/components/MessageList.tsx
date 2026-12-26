@@ -4,6 +4,7 @@ import {
   Archive,
   Bell,
   Check,
+  CheckCheck,
   Clock,
   Inbox,
   ListFilter,
@@ -86,6 +87,8 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
   const setFilters = useAppStore((s) => s.setFilters);
   const toggleThreadSelection = useAppStore((s) => s.toggleThreadSelection);
   const runBatchAction = useAppStore((s) => s.runBatchAction);
+  const markAllAsRead = useAppStore((s) => s.markAllAsRead);
+  const alerts = useAppStore((s) => s.alerts);
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const [swipedId, setSwipedId] = useState<string | null>(null);
@@ -168,6 +171,10 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
   });
 
   const unreadCount = threads.filter((t) => !t.isRead).length;
+  const totalUnreadAll =
+    accounts.reduce((sum, a) => sum + a.unreadCount, 0) +
+    alerts.filter((a) => !a.read).length;
+  const hasAnyUnread = unreadCount > 0 || totalUnreadAll > 0;
   const accountsById = useMemo(
     () => Object.fromEntries(accounts.map((a) => [a.id, a])),
     [accounts]
@@ -250,47 +257,70 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
           </p>
         </div>
 
-        {/* Floating Filter Pill Group (matching screenshot 1) */}
-        <div className="flex items-center gap-0.5 rounded-full bg-[var(--fill-pill)] p-[2px]">
+        {/* Floating Filter Pill Group + Mark All Read button */}
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
-            onClick={() => setFilters({ unreadOnly: !filters.unreadOnly })}
-            title="Filter Unread"
+            data-testid="mark-all-read-button"
+            onClick={() => void markAllAsRead()}
+            disabled={!hasAnyUnread}
+            title={
+              hasAnyUnread
+                ? "Mark all as read & clear notifications"
+                : "All caught up — no unread notifications"
+            }
+            aria-label="Mark all as read"
             className={cn(
-              "inline-flex h-[30px] w-[30px] items-center justify-center rounded-full transition-colors",
-              filters.unreadOnly
-                ? "bg-[var(--accent)] text-white"
-                : "text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
+              "press-scale inline-flex h-[32px] w-[32px] items-center justify-center rounded-full transition-colors",
+              hasAnyUnread
+                ? "bg-[var(--fill-pill)] text-[var(--accent)] hover:bg-[var(--accent)] hover:text-white"
+                : "bg-[var(--fill-pill)] text-[var(--text-tertiary)] opacity-50 cursor-default"
             )}
           >
-            <ListFilter size={14} strokeWidth={1.8} />
+            <CheckCheck size={15} strokeWidth={1.9} />
           </button>
-          <button
-            type="button"
-            onClick={() => setFilters({ withAttachments: !filters.withAttachments })}
-            title="Filter Has Attachments"
-            className={cn(
-              "inline-flex h-[30px] w-[30px] items-center justify-center rounded-full transition-colors",
-              filters.withAttachments
-                ? "bg-[var(--accent)] text-white"
-                : "text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
-            )}
-          >
-            <Paperclip size={14} strokeWidth={1.8} />
-          </button>
-          <button
-            type="button"
-            onClick={() => setFilters({ starredOnly: !filters.starredOnly })}
-            title="Filter Starred"
-            className={cn(
-              "inline-flex h-[30px] w-[30px] items-center justify-center rounded-full transition-colors",
-              filters.starredOnly
-                ? "bg-[var(--palette-yellow)] text-[#0A0A0A]"
-                : "text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
-            )}
-          >
-            <Star size={14} strokeWidth={1.8} />
-          </button>
+
+          <div className="flex items-center gap-0.5 rounded-full bg-[var(--fill-pill)] p-[2px]">
+            <button
+              type="button"
+              onClick={() => setFilters({ unreadOnly: !filters.unreadOnly })}
+              title="Filter Unread"
+              className={cn(
+                "inline-flex h-[30px] w-[30px] items-center justify-center rounded-full transition-colors",
+                filters.unreadOnly
+                  ? "bg-[var(--accent)] text-white"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              <ListFilter size={14} strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilters({ withAttachments: !filters.withAttachments })}
+              title="Filter Has Attachments"
+              className={cn(
+                "inline-flex h-[30px] w-[30px] items-center justify-center rounded-full transition-colors",
+                filters.withAttachments
+                  ? "bg-[var(--accent)] text-white"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              <Paperclip size={14} strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              onClick={() => setFilters({ starredOnly: !filters.starredOnly })}
+              title="Filter Starred"
+              className={cn(
+                "inline-flex h-[30px] w-[30px] items-center justify-center rounded-full transition-colors",
+                filters.starredOnly
+                  ? "bg-[var(--palette-yellow)] text-[#0A0A0A]"
+                  : "text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
+              )}
+            >
+              <Star size={14} strokeWidth={1.8} />
+            </button>
+          </div>
         </div>
       </div>
 

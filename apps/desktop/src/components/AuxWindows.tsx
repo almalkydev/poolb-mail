@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import { Archive, Clock, Mail, Sparkles, SquarePen, Undo2, X } from "lucide-react";
+import { Archive, CheckCheck, Clock, Mail, Sparkles, SquarePen, Undo2, X } from "lucide-react";
 import { useAppStore } from "../stores/useAppStore";
 import { formatRelativeTime } from "../lib/format";
 import { PoolbLogo, PoolbWordmark, SparkleIcon } from "./BrandMark";
@@ -160,6 +160,7 @@ export const NotchHud: React.FC = () => {
 export const TrayPopup: React.FC = () => {
   const threads = useAppStore((s) => s.threads);
   const openThread = useAppStore((s) => s.openThread);
+  const markAllAsRead = useAppStore((s) => s.markAllAsRead);
   const unread = threads.filter((t) => !t.isRead);
   const waiting = unread.filter((t) => t.category === "primary");
   const fyi = unread.filter((t) => t.category !== "primary");
@@ -173,17 +174,31 @@ export const TrayPopup: React.FC = () => {
         <div className="flex items-center gap-2">
           <PoolbLogo size={22} variant="app-icon" />
           <PoolbWordmark size={15} />
-          <span className="rounded-full bg-[var(--palette-red)] px-1.5 text-[10.5px] font-bold text-white">
-            {unread.length}
-          </span>
+          {unread.length > 0 && (
+            <span className="rounded-full bg-[var(--palette-red)] px-1.5 text-[10.5px] font-bold text-white">
+              {unread.length}
+            </span>
+          )}
         </div>
-        <button
-          type="button"
-          onClick={() => window.open("/", "_blank")}
-          className="inline-flex items-center gap-1 rounded-full bg-[var(--fill-pill)] px-2.5 py-1 text-[11.5px] font-medium hover:bg-[var(--fill-pill-hover)]"
-        >
-          <SquarePen size={12} /> Open
-        </button>
+        <div className="flex items-center gap-1.5">
+          {unread.length > 0 && (
+            <button
+              type="button"
+              onClick={() => void markAllAsRead()}
+              title="Mark all as read"
+              className="inline-flex items-center gap-1 rounded-full bg-[var(--accent)] px-2.5 py-1 text-[11px] font-semibold text-white hover:opacity-90"
+            >
+              <CheckCheck size={12} /> Mark all read
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => window.open("/", "_blank")}
+            className="inline-flex items-center gap-1 rounded-full bg-[var(--fill-pill)] px-2.5 py-1 text-[11.5px] font-medium hover:bg-[var(--fill-pill-hover)]"
+          >
+            <SquarePen size={12} /> Open
+          </button>
+        </div>
       </div>
 
       <div className="mt-2.5 flex-1 space-y-3 overflow-y-auto">

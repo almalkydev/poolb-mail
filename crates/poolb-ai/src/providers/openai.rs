@@ -2,7 +2,7 @@
 //! thought signatures), xAI, and all 7 Custom presets (OpenRouter, Groq, Together AI, DeepSeek,
 //! Mistral, Ollama, LM Studio).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use futures_util::StreamExt;
@@ -89,7 +89,9 @@ pub async fn stream_openai_compat(
     let mut stream = response.bytes_stream();
     let mut line_buf = String::new();
     let mut full_text = String::new();
-    let mut pending_tools: BTreeMap<usize, PendingToolCall> = BTreeMap::new();
+    let mut pending_tools: Vec<PendingToolCall> = Vec::new();
+    let mut index_to_slot: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut id_to_slot: HashMap<String, usize> = HashMap::new();
     let mut input_tokens = 0u32;
     let mut output_tokens = 0u32;
     let mut got_first_event = false;
@@ -175,43 +177,30 @@ pub async fn stream_openai_compat(
                 }
 
                 if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
-                    for tc in tool_calls {
-                        let idx = tc
-                            .get("index")
-                            .and_then(Value::as_u64)
-                            .unwrap_or(0) as usize;
-                        let entry = pending_tools.entry(idx).or_default();
-                        if let Some(id) = tc.get("id").and_then(Value::as_str)
-                            && !id.is_empty()
-                        {
-                            entry.id = id.to_string();
-                        }
-                        if let Some(extra) = tc.get("extra_content")
-                            && !extra.is_null()
-                        {
-                            entry.extra_content = Some(extra.clone());
-                        }
-                        if let Some(func) = tc.get("function") {
-                            if let Some(name) = func.get("name").and_then(Value::as_str)
-                                && !name.is_empty()
-                            {
-                                entry.name.push_str(name);
-                            }
-                            if let Some(args) = func.get("arguments").and_then(Value::as_str) {
-                                entry.arguments.push_str(args);
-                            }
-                        }
-                    }
+                    merge_stream_tool_calls(
+                        tool_calls,
+                        &mut pending_tools,
+                        &mut index_to_slot,
+                        &mut id_to_slot,
+                    );
                 }
             }
         }
     }
 
     let tool_calls: Vec<LlmToolCall> = pending_tools
-        .into_values()
+        .into_iter()
         .filter(|t| !t.name.is_empty())
         .enumerate()
         .map(|(i, t)| {
+            let trimmed_args = t.arguments.trim();
+            let valid_args = if trimmed_args.is_empty() {
+                "{}".to_string()
+            } else if serde_json::from_str::<Value>(trimmed_args).is_ok() {
+                trimmed_args.to_string()
+            } else {
+                "{}".to_string()
+            };
             let call = LlmToolCall {
                 id: if t.id.is_empty() {
                     format!("call_{i}")
@@ -219,11 +208,7 @@ pub async fn stream_openai_compat(
                     t.id
                 },
                 name: t.name,
-                arguments_json: if t.arguments.trim().is_empty() {
-                    "{}".to_string()
-                } else {
-                    t.arguments
-                },
+                arguments_json: valid_args,
                 extra_content: t.extra_content,
             };
             if let Some(tx) = delta_tx {
@@ -264,7 +249,7 @@ fn build_request_body(
     }
 
     for msg in &request.messages {
-        messages.push(encode_message(msg));
+        messages.push(encode_message(provider, msg));
     }
 
     let mut obj = json!({
@@ -287,17 +272,25 @@ fn build_request_body(
     }
 
     if include_tools && !request.tools.is_empty() {
+        let is_gemini = provider == AiProviderKind::Gemini;
         let tools: Vec<Value> = request
             .tools
             .iter()
             .map(|t| {
+                let mut func = json!({
+                    "name": t.name,
+                    "description": t.description,
+                });
+                if is_gemini {
+                    if let Some(sanitized) = sanitize_gemini_parameters(&t.parameters) {
+                        func["parameters"] = sanitized;
+                    }
+                } else {
+                    func["parameters"] = t.parameters.clone();
+                }
                 json!({
                     "type": "function",
-                    "function": {
-                        "name": t.name,
-                        "description": t.description,
-                        "parameters": t.parameters,
-                    }
+                    "function": func,
                 })
             })
             .collect();
@@ -310,7 +303,141 @@ fn build_request_body(
     obj
 }
 
-fn encode_message(msg: &LlmMessage) -> Value {
+fn merge_stream_tool_calls(
+    tool_calls: &[Value],
+    pending_tools: &mut Vec<PendingToolCall>,
+    index_to_slot: &mut BTreeMap<usize, usize>,
+    id_to_slot: &mut HashMap<String, usize>,
+) {
+    for tc in tool_calls {
+        let explicit_idx = tc.get("index").and_then(Value::as_u64).map(|n| n as usize);
+        let id = tc
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let incoming_name = tc
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty());
+
+        let slot = if let Some(call_id) = id {
+            if let Some(&existing) = id_to_slot.get(call_id) {
+                existing
+            } else {
+                // New distinct call ID (even if Gemini omitted `index` or reused `index: 0`!)
+                let next_slot = pending_tools.len();
+                pending_tools.push(PendingToolCall::default());
+                id_to_slot.insert(call_id.to_string(), next_slot);
+                if let Some(idx) = explicit_idx {
+                    index_to_slot.insert(idx, next_slot);
+                }
+                next_slot
+            }
+        } else if let Some(idx) = explicit_idx {
+            if let Some(&existing) = index_to_slot.get(&idx) {
+                // Guard against Gemini emitting a second complete tool call with `index: 0` and no `id`.
+                let looks_like_new_call = incoming_name.is_some()
+                    && !pending_tools[existing].name.is_empty()
+                    && (pending_tools[existing].arguments.trim().is_empty()
+                        || serde_json::from_str::<Value>(pending_tools[existing].arguments.trim())
+                            .is_ok());
+                if looks_like_new_call {
+                    let next_slot = pending_tools.len();
+                    pending_tools.push(PendingToolCall::default());
+                    index_to_slot.insert(idx, next_slot);
+                    next_slot
+                } else {
+                    existing
+                }
+            } else {
+                let next_slot = pending_tools.len();
+                pending_tools.push(PendingToolCall::default());
+                index_to_slot.insert(idx, next_slot);
+                next_slot
+            }
+        } else {
+            // Neither `id` nor `index`: if a new function name starts or previous call is complete,
+            // allocate a fresh slot instead of corrupting slot 0.
+            let reuse_last = !pending_tools.is_empty()
+                && incoming_name.is_none()
+                && tool_calls.len() == 1;
+            if reuse_last {
+                pending_tools.len() - 1
+            } else {
+                let next_slot = pending_tools.len();
+                pending_tools.push(PendingToolCall::default());
+                next_slot
+            }
+        };
+
+        let entry = &mut pending_tools[slot];
+        if let Some(call_id) = id {
+            entry.id = call_id.to_string();
+        }
+        if let Some(extra) = tc.get("extra_content")
+            && !extra.is_null()
+        {
+            entry.extra_content = Some(extra.clone());
+        }
+        if let Some(func) = tc.get("function") {
+            if let Some(name) = func.get("name").and_then(Value::as_str)
+                && !name.is_empty()
+                && (entry.name.is_empty() || !entry.name.ends_with(name))
+            {
+                entry.name.push_str(name);
+            }
+            if let Some(args) = func.get("arguments").and_then(Value::as_str) {
+                entry.arguments.push_str(args);
+            }
+        }
+    }
+}
+
+/// Sanitizes OpenAI-style JSON Schema parameters for Gemini's OpenAI-compatible endpoint:
+/// - Strips unsupported keywords (`minimum`, `maximum`, `additionalProperties`, `$schema`).
+/// - Omits `parameters` entirely for zero-argument functions (`properties: {}`), which Gemini
+///   otherwise rejects with `HTTP 400 INVALID_ARGUMENT`.
+fn sanitize_gemini_parameters(raw: &Value) -> Option<Value> {
+    let mut cleaned = strip_unsupported_schema_keys(raw);
+    if let Some(map) = cleaned.as_object_mut() {
+        let is_empty_object = map
+            .get("type")
+            .and_then(Value::as_str)
+            .is_some_and(|t| t == "object")
+            && map
+                .get("properties")
+                .and_then(Value::as_object)
+                .is_some_and(|p| p.is_empty());
+        if is_empty_object {
+            return None;
+        }
+    }
+    Some(cleaned)
+}
+
+fn strip_unsupported_schema_keys(val: &Value) -> Value {
+    match val {
+        Value::Object(map) => {
+            let mut out = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "minimum" | "maximum" | "additionalProperties" | "$schema"
+                ) {
+                    continue;
+                }
+                out.insert(k.clone(), strip_unsupported_schema_keys(v));
+            }
+            Value::Object(out)
+        }
+        Value::Array(arr) => Value::Array(arr.iter().map(strip_unsupported_schema_keys).collect()),
+        other => other.clone(),
+    }
+}
+
+fn encode_message(provider: AiProviderKind, msg: &LlmMessage) -> Value {
     match msg.role {
         LlmRole::System => json!({
             "role": "system",
@@ -345,23 +472,30 @@ fn encode_message(msg: &LlmMessage) -> Value {
         LlmRole::Assistant => {
             let mut val = json!({
                 "role": "assistant",
-                "content": if msg.content.is_empty() && !msg.tool_calls.is_empty() {
-                    Value::Null
-                } else {
-                    Value::String(msg.content.clone())
-                },
             });
+            if msg.content.is_empty() && !msg.tool_calls.is_empty() {
+                if provider != AiProviderKind::Gemini {
+                    val["content"] = Value::Null;
+                }
+            } else {
+                val["content"] = Value::String(msg.content.clone());
+            }
             if !msg.tool_calls.is_empty() {
                 let tcs: Vec<Value> = msg
                     .tool_calls
                     .iter()
                     .map(|tc| {
+                        let safe_args = if serde_json::from_str::<Value>(tc.arguments_json.trim()).is_ok() {
+                            tc.arguments_json.clone()
+                        } else {
+                            "{}".to_string()
+                        };
                         let mut item = json!({
                             "id": tc.id,
                             "type": "function",
                             "function": {
                                 "name": tc.name,
-                                "arguments": tc.arguments_json,
+                                "arguments": safe_args,
                             }
                         });
                         // Replay Gemini thought signature verbatim when present.
@@ -378,24 +512,30 @@ fn encode_message(msg: &LlmMessage) -> Value {
         LlmRole::Tool => json!({
             "role": "tool",
             "tool_call_id": msg.tool_call_id.as_deref().unwrap_or(""),
-            "content": msg.content,
+            "content": if msg.content.trim().is_empty() { "{}" } else { msg.content.as_str() },
         }),
     }
 }
 
 pub(crate) fn extract_error_message(body: &str) -> String {
     if let Ok(val) = serde_json::from_str::<Value>(body) {
-        if let Some(msg) = val
+        // Gemini streaming errors often wrap the error object inside a top-level JSON array:
+        // `[{ "error": { "code": 400, "message": "...", "status": "INVALID_ARGUMENT" } }]`
+        let root = val
+            .as_array()
+            .and_then(|arr| arr.first())
+            .unwrap_or(&val);
+        if let Some(msg) = root
             .get("error")
             .and_then(|e| e.get("message"))
             .and_then(Value::as_str)
         {
             return msg.to_string();
         }
-        if let Some(msg) = val.get("error").and_then(Value::as_str) {
+        if let Some(msg) = root.get("error").and_then(Value::as_str) {
             return msg.to_string();
         }
-        if let Some(msg) = val.get("message").and_then(Value::as_str) {
+        if let Some(msg) = root.get("message").and_then(Value::as_str) {
             return msg.to_string();
         }
     }
@@ -515,4 +655,68 @@ pub async fn fetch_openai_models(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod gemini_compat_tests {
+    use super::*;
+
+    #[test]
+    fn parallel_tool_calls_without_index_do_not_corrupt_each_other() {
+        let mut pending = Vec::new();
+        let mut index_to_slot = BTreeMap::new();
+        let mut id_to_slot = HashMap::new();
+
+        // Exact Gemini SSE payload shape for "Catch me up on today" (parallel list_emails + list_events without `index`)
+        let delta_calls = vec![
+            json!({
+                "id": "call_email_1",
+                "type": "function",
+                "function": { "name": "list_emails", "arguments": "{\"mailbox\":\"inbox\",\"limit\":20}" }
+            }),
+            json!({
+                "id": "call_cal_2",
+                "type": "function",
+                "function": { "name": "list_events", "arguments": "{\"limit\":20}" }
+            }),
+        ];
+
+        merge_stream_tool_calls(&delta_calls, &mut pending, &mut index_to_slot, &mut id_to_slot);
+
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].name, "list_emails");
+        assert_eq!(pending[0].arguments, "{\"mailbox\":\"inbox\",\"limit\":20}");
+        assert_eq!(pending[1].name, "list_events");
+        assert_eq!(pending[1].arguments, "{\"limit\":20}");
+    }
+
+    #[test]
+    fn sanitize_gemini_parameters_omits_empty_object_and_strips_bounds() {
+        assert_eq!(
+            sanitize_gemini_parameters(&json!({ "type": "object", "properties": {} })),
+            None
+        );
+
+        let cleaned = sanitize_gemini_parameters(&json!({
+            "type": "object",
+            "properties": {
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+            },
+            "additionalProperties": false
+        }))
+        .expect("non-empty schema retained");
+
+        assert!(cleaned["properties"]["limit"].get("minimum").is_none());
+        assert!(cleaned["properties"]["limit"].get("maximum").is_none());
+        assert!(cleaned.get("additionalProperties").is_none());
+    }
+
+    #[test]
+    fn extract_error_message_unwraps_gemini_array_envelope() {
+        let body = r#"[{ "error": { "code": 400, "message": "Request contains an invalid argument.", "status": "INVALID_ARGUMENT" } }]"#;
+        assert_eq!(
+            extract_error_message(body),
+            "Request contains an invalid argument."
+        );
+    }
 }
