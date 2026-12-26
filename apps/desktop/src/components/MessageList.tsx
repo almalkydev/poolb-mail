@@ -11,6 +11,7 @@ import {
   Mail,
   MailOpen,
   Megaphone,
+  OctagonAlert,
   Paperclip,
   Search,
   SquarePen,
@@ -20,6 +21,7 @@ import {
   Users,
   X,
 } from "lucide-react";
+import { openContextMenu } from "./ContextMenu";
 import type { InboxTabKind, MailBatchActionKind, SwipeAction, Thread } from "../lib/bindings";
 import { useAppStore } from "../stores/useAppStore";
 import { cn } from "../lib/cn";
@@ -461,6 +463,45 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
                 key={draft.id}
                 role="button"
                 tabIndex={0}
+                onContextMenu={(e) =>
+                  openContextMenu(e, [
+                    { kind: "header", id: "hdr-draft", label: draft.subject.trim() || "Draft" },
+                    {
+                      id: "draft-edit",
+                      label: "Edit Draft",
+                      icon: <SquarePen size={13.5} />,
+                      onSelect: () =>
+                        openCompose({
+                          draftId: draft.id,
+                          accountId: draft.accountId,
+                          to: draft.to,
+                          cc: draft.cc,
+                          bcc: draft.bcc,
+                          subject: draft.subject,
+                          body: draft.plainBody,
+                          signatureId: draft.signatureId,
+                          replyToMessageId: draft.replyToMessageId ?? undefined,
+                          replyMode: draft.replyMode ?? undefined,
+                        }),
+                    },
+                    { kind: "separator", id: "sep-draft" },
+                    {
+                      id: "draft-delete",
+                      label: "Delete Draft",
+                      icon: <Trash2 size={13.5} />,
+                      danger: true,
+                      onSelect: () =>
+                        void deleteDraft(draft.id).then(() => {
+                          pushToast({
+                            label: "Draft deleted",
+                            kind: "delete",
+                            undoToken: null,
+                            expiresAt: Date.now() + 2500,
+                          });
+                        }),
+                    },
+                  ])
+                }
                 onClick={() =>
                   openCompose({
                     draftId: draft.id,
@@ -691,6 +732,89 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
                     <div
                       role="button"
                       tabIndex={0}
+                      onContextMenu={(e) => {
+                        const targets =
+                          selectedThreadIds.length > 1 && selectedThreadIds.includes(thread.id)
+                            ? selectedThreadIds
+                            : [thread.id];
+                        const multi = targets.length > 1;
+                        const tomorrow8am = (() => {
+                          const d = new Date();
+                          d.setDate(d.getDate() + 1);
+                          d.setHours(8, 0, 0, 0);
+                          return d.getTime();
+                        })();
+                        openContextMenu(e, [
+                          {
+                            kind: "header",
+                            id: "hdr-thread",
+                            label: multi
+                              ? `${targets.length} Conversations`
+                              : thread.subject || senderName,
+                          },
+                          ...(!multi
+                            ? [
+                                {
+                                  id: "th-open",
+                                  label: "Open Conversation",
+                                  icon: <MailOpen size={13.5} />,
+                                  onSelect: () => toggleThreadSelection(thread.id, false, false),
+                                },
+                              ]
+                            : []),
+                          {
+                            id: "th-read",
+                            label: thread.isRead ? "Mark as Unread" : "Mark as Read",
+                            icon: thread.isRead ? <Mail size={13.5} /> : <MailOpen size={13.5} />,
+                            onSelect: () =>
+                              void runBatchAction(
+                                thread.isRead ? "mark_unread" : "mark_read",
+                                targets
+                              ),
+                          },
+                          {
+                            id: "th-star",
+                            label: thread.isStarred ? "Remove Star" : "Star",
+                            icon: <Star size={13.5} />,
+                            onSelect: () =>
+                              void runBatchAction(
+                                thread.isStarred ? "unstar" : "star",
+                                targets
+                              ),
+                          },
+                          { kind: "separator", id: "sep-th-1" },
+                          {
+                            id: "th-archive",
+                            label: "Archive",
+                            icon: <Archive size={13.5} />,
+                            shortcut: "E",
+                            onSelect: () => void runBatchAction("archive", targets),
+                          },
+                          {
+                            id: "th-snooze",
+                            label: "Snooze Until Tomorrow",
+                            icon: <Clock size={13.5} />,
+                            onSelect: () =>
+                              void runBatchAction("snooze", targets, {
+                                snoozeUntil: tomorrow8am,
+                              }),
+                          },
+                          {
+                            id: "th-junk",
+                            label: "Mark as Junk",
+                            icon: <OctagonAlert size={13.5} />,
+                            onSelect: () => void runBatchAction("mark_junk", targets),
+                          },
+                          { kind: "separator", id: "sep-th-2" },
+                          {
+                            id: "th-delete",
+                            label: multi ? `Delete ${targets.length} Conversations` : "Delete",
+                            icon: <Trash2 size={13.5} />,
+                            danger: true,
+                            onSelect: () => void runBatchAction("trash", targets),
+                          },
+                        ]);
+                      }}
                       onClick={(e) =>
                         toggleThreadSelection(thread.id, e.ctrlKey || e.metaKey, e.shiftKey)
                       }

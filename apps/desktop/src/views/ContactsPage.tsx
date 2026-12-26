@@ -31,6 +31,7 @@ import { cn } from "../lib/cn";
 import { formatRelativeTime, getInitials } from "../lib/format";
 import { transport } from "../lib/transport";
 import { useAppStore } from "../stores/useAppStore";
+import { openContextMenu } from "../components/ContextMenu";
 import {
   exportContactsToVcard,
   getUpcomingBirthdays,
@@ -681,6 +682,61 @@ export const ContactsPage: React.FC = () => {
                           setSelectedContactId(c.id);
                           setEditingForm(null);
                         }}
+                        onContextMenu={(e) =>
+                          openContextMenu(e, [
+                            { kind: "header", id: "hdr-ct", label: c.displayName || c.primaryEmail || "Contact" },
+                            ...(c.primaryEmail
+                              ? [
+                                  {
+                                    id: "ct-email",
+                                    label: "Send Email",
+                                    icon: <Mail size={13.5} />,
+                                    onSelect: () =>
+                                      useAppStore.getState().openCompose({
+                                        to: [{ name: c.displayName || null, email: c.primaryEmail! }],
+                                      }),
+                                  },
+                                  {
+                                    id: "ct-copy",
+                                    label: "Copy Email",
+                                    icon: <Copy size={13.5} />,
+                                    onSelect: () => {
+                                      void navigator.clipboard?.writeText(c.primaryEmail!);
+                                      pushToast({
+                                        label: `Copied ${c.primaryEmail}`,
+                                        kind: "move",
+                                        undoToken: null,
+                                        expiresAt: Date.now() + 2000,
+                                      });
+                                    },
+                                  },
+                                ]
+                              : []),
+                            {
+                              id: "ct-star",
+                              label: c.isStarred ? "Remove Star" : "Star Contact",
+                              icon: <Star size={13.5} />,
+                              onSelect: () => void handleToggleStar(c),
+                            },
+                            { kind: "separator", id: "sep-ct" },
+                            {
+                              id: "ct-delete",
+                              label: "Delete Contact",
+                              icon: <Trash2 size={13.5} />,
+                              danger: true,
+                              onSelect: () =>
+                                void deleteContact(c.id).then(() => {
+                                  if (selectedContactId === c.id) setSelectedContactId(null);
+                                  pushToast({
+                                    label: `Deleted ${c.displayName || "contact"}`,
+                                    kind: "delete",
+                                    undoToken: null,
+                                    expiresAt: Date.now() + 2400,
+                                  });
+                                }),
+                            },
+                          ])
+                        }
                         className={cn(
                           "w-full h-[46px] px-2.5 rounded-[9px] flex items-center gap-2.5 text-left transition-colors poolb-row",
                           active

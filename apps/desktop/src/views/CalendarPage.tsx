@@ -36,6 +36,7 @@ import type {
 import { cn } from "../lib/cn";
 import { extractErrorMessage, transport } from "../lib/transport";
 import { PoolbDatePicker, PoolbSelect, PoolbTimePicker } from "../components/PoolbInputs";
+import { openContextMenu, type ContextMenuItem } from "../components/ContextMenu";
 import { useAppStore } from "../stores/useAppStore";
 import {
   addDays,
@@ -444,6 +445,78 @@ export const CalendarPage: React.FC = () => {
       });
     },
     [deleteCalendarEvent, selectedEventId, editorDraft, pushToast]
+  );
+
+  const openEventContextMenu = useCallback(
+    (e: React.MouseEvent, ev: CalendarEvent) => {
+      const items: ContextMenuItem[] = [
+        { kind: "header", id: "hdr-ev", label: ev.title || "Event" },
+        {
+          id: "ev-edit",
+          label: "Edit Event",
+          icon: <Pencil size={13.5} />,
+          onSelect: () => {
+            setSelectedEventId(ev.id);
+            setInspectorTab("manual");
+            setEditorDraft(makeEditorDraftFromEvent(ev));
+          },
+        },
+        {
+          id: "ev-dup",
+          label: "Duplicate Event",
+          icon: <Copy size={13.5} />,
+          onSelect: () => {
+            const now = Date.now();
+            const copy: CalendarEvent = {
+              ...ev,
+              id: `ev_${now}_${Math.random().toString(36).slice(2, 6)}`,
+              title: `${ev.title} (Copy)`,
+              startAt: ev.startAt + MS_PER_HOUR,
+              endAt: ev.endAt + MS_PER_HOUR,
+              createdAt: now,
+              updatedAt: now,
+            };
+            void saveCalendarEvent(copy).then(() => {
+              setSelectedEventId(copy.id);
+              pushToast({
+                label: `Duplicated "${ev.title}"`,
+                kind: "move",
+                undoToken: null,
+                expiresAt: Date.now() + 2400,
+              });
+            });
+          },
+        },
+      ];
+      if (ev.meetingUrl) {
+        items.push({
+          id: "ev-copy-link",
+          label: "Copy Meeting Link",
+          icon: <Link2 size={13.5} />,
+          onSelect: () => {
+            void navigator.clipboard?.writeText(ev.meetingUrl!);
+            pushToast({
+              label: "Copied meeting link",
+              kind: "move",
+              undoToken: null,
+              expiresAt: Date.now() + 2000,
+            });
+          },
+        });
+      }
+      items.push(
+        { kind: "separator", id: "sep-ev-del" },
+        {
+          id: "ev-delete",
+          label: "Delete Event",
+          icon: <Trash2 size={13.5} />,
+          danger: true,
+          onSelect: () => void handleDeleteEvent(ev),
+        }
+      );
+      openContextMenu(e, items);
+    },
+    [saveCalendarEvent, pushToast, handleDeleteEvent]
   );
 
   const handleRsvp = useCallback(
@@ -1424,6 +1497,7 @@ export const CalendarPage: React.FC = () => {
                                 key={ev.id}
                                 type="button"
                                 onClick={() => handleSelectEvent(ev)}
+                                onContextMenu={(e) => openEventContextMenu(e, ev)}
                                 style={look.containerStyle}
                                 className={cn(
                                   "h-[20px] px-1.5 rounded-[5px] text-[11px] font-semibold flex items-center gap-1.5 truncate text-left transition-all",
@@ -1569,6 +1643,7 @@ export const CalendarPage: React.FC = () => {
                                   e.stopPropagation();
                                   handleSelectEvent(event);
                                 }}
+                                onContextMenu={(e) => openEventContextMenu(e, event)}
                                 style={{
                                   ...look.containerStyle,
                                   top: topPx + 1,
@@ -1720,6 +1795,7 @@ export const CalendarPage: React.FC = () => {
                                         e.stopPropagation();
                                         handleSelectEvent(ev);
                                       }}
+                                      onContextMenu={(e) => openEventContextMenu(e, ev)}
                                       style={look.containerStyle}
                                       className="h-[19px] px-1.5 rounded-[4px] flex items-center gap-1 text-[10.5px] font-medium truncate text-left"
                                     >

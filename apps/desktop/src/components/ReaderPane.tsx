@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   Archive,
   ArrowLeft,
@@ -7,6 +7,7 @@ import {
   Check,
   CheckCircle2,
   Clock,
+  Copy,
   Download,
   FileText,
   Forward,
@@ -48,8 +49,105 @@ import {
   hashColor,
   LABEL_COLOR_HEX,
 } from "../lib/format";
-import { extractErrorMessage, transport } from "../lib/transport";
+import { extractErrorMessage, isTauriRuntime, transport } from "../lib/transport";
 import { SparkleIcon } from "./BrandMark";
+import { openContextMenu, openContextMenuAt, type ContextMenuItem } from "./ContextMenu";
+
+interface AutoSizeEmailFrameProps {
+  messageId: string;
+  srcDoc: string;
+  onEmailContextMenu: (x: number, y: number, selectedText: string) => void;
+}
+
+/**
+ * Zero-JS sandboxed email iframe that auto-fits its exact content height (eliminating wasted
+ * vertical empty space and awkward nested scrollbars) and routes right-clicks + external links
+ * cleanly through Poolb Mail instead of Edge's browser menu.
+ */
+const AutoSizeEmailFrame: React.FC<AutoSizeEmailFrameProps> = ({
+  messageId,
+  srcDoc,
+  onEmailContextMenu,
+}) => {
+  const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  const [height, setHeight] = useState<number>(120);
+  const ctxCbRef = useRef(onEmailContextMenu);
+  ctxCbRef.current = onEmailContextMenu;
+
+  const measure = () => {
+    const iframe = iframeRef.current;
+    const doc = iframe?.contentDocument;
+    if (!doc?.body) return;
+    // Measure actual bounding content bottom so tall empty layout containers never inflate height.
+    const bodyScroll = doc.body.scrollHeight;
+    const docScroll = doc.documentElement?.scrollHeight ?? 0;
+    const contentHeight = Math.max(bodyScroll, docScroll);
+    const clamped = Math.max(56, Math.min(contentHeight + 12, 4800));
+    setHeight((prev) => (Math.abs(prev - clamped) > 2 ? clamped : prev));
+  };
+
+  useEffect(() => {
+    const t1 = window.setTimeout(measure, 80);
+    const t2 = window.setTimeout(measure, 360);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [srcDoc]);
+
+  const handleLoad = () => {
+    const iframe = iframeRef.current;
+    const doc = iframe?.contentDocument;
+    if (!iframe || !doc) return;
+
+    measure();
+
+    // Re-measure as images finish loading
+    const imgs = Array.from(doc.querySelectorAll("img"));
+    for (const img of imgs) {
+      if (!img.complete) {
+        img.addEventListener("load", measure, { once: true });
+        img.addEventListener("error", measure, { once: true });
+      }
+    }
+
+    // Intercept right-click inside email body -> show Poolb Email Context Menu instead of Edge menu
+    doc.addEventListener("contextmenu", (ev: MouseEvent) => {
+      ev.preventDefault();
+      ev.stopPropagation();
+      const rect = iframe.getBoundingClientRect();
+      const sel = doc.getSelection()?.toString() ?? "";
+      ctxCbRef.current(rect.left + ev.clientX, rect.top + ev.clientY, sel);
+    });
+
+    // Route external links inside email cleanly in Tauri WebView2
+    if (isTauriRuntime()) {
+      doc.addEventListener("click", (ev: MouseEvent) => {
+        const target = ev.target as HTMLElement | null;
+        const anchor = target?.closest?.("a[href]") as HTMLAnchorElement | null;
+        if (!anchor) return;
+        const href = anchor.getAttribute("href")?.trim();
+        if (href && /^(https?:\/\/|mailto:)/i.test(href)) {
+          ev.preventDefault();
+          void transport.openExternalUrl(href);
+        }
+      });
+    }
+  };
+
+  return (
+    <iframe
+      ref={iframeRef}
+      title={`Message ${messageId}`}
+      sandbox="allow-same-origin allow-popups allow-popups-to-escape-sandbox"
+      referrerPolicy="no-referrer"
+      srcDoc={srcDoc}
+      onLoad={handleLoad}
+      className="block w-full border-0 bg-transparent"
+      style={{ height, overflow: "hidden" }}
+    />
+  );
+};
 
 const REWRITE_STYLES: Array<{ style: RewriteStyle; label: string }> = [
   { style: "my_voice", label: "Sound Like Me" },
@@ -797,9 +895,125 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
 
               const rsvpStatus = rsvpOverrides[msg.id] ?? msg.calendarInvite?.myRsvp ?? "needs_action";
 
+              const buildMessageContextItems = (selectedText = ""): ContextMenuItem[] => {
+                const items: ContextMenuItem[] = [];
+                if (selectedText.trim()) {
+                  items.push(
+                    {
+                      id: "msg-copy-sel",
+                      label: "Copy",
+                      icon: <Copy size={13.5} />,
+                      shortcut: "Ctrl+C",
+                      onSelect: () => {
+                        void navigator.clipboard?.writeText(selectedText);
+                      },
+                    },
+                    { kind: "separator", id: "sep-msg-copy" }
+                  );
+                }
+                items.push(
+                  {
+                    id: "msg-reply",
+                    label: "Reply",
+                    icon: <Reply size={13.5} />,
+                    shortcut: "R",
+                    onSelect: () => setReplyOpen(true),
+                  },
+                  {
+                    id: "msg-reply-all",
+                    label: "Reply All",
+                    icon: <ReplyAll size={13.5} />,
+                    shortcut: "A",
+                    onSelect: () =>
+                      openCompose({
+                        accountId: msg.accountId,
+                        to: [msg.from, ...msg.cc],
+                        subject: `Re: ${msg.subject}`,
+                        replyToMessageId: msg.id,
+                        replyMode: "reply_all",
+                      }),
+                  },
+                  {
+                    id: "msg-forward",
+                    label: "Forward",
+                    icon: <Forward size={13.5} />,
+                    shortcut: "F",
+                    onSelect: () =>
+                      openCompose({
+                        accountId: msg.accountId,
+                        subject: `Fwd: ${msg.subject}`,
+                        body: msg.plainText ?? msg.snippet,
+                        replyMode: "forward",
+                      }),
+                  },
+                  { kind: "separator", id: "sep-msg-ai" },
+                  {
+                    id: "msg-summarize",
+                    label: "Summarize with AI",
+                    icon: <SparkleIcon size={13} />,
+                    onSelect: () => void handleSummarize(),
+                  },
+                  {
+                    id: "msg-translate",
+                    label: "Translate Email",
+                    icon: <Languages size={13.5} />,
+                    onSelect: () => void handleTranslate(),
+                  },
+                  { kind: "separator", id: "sep-msg-actions" },
+                  {
+                    id: "msg-unread",
+                    label: activeThread.isRead ? "Mark as Unread" : "Mark as Read",
+                    icon: activeThread.isRead ? <Mail size={13.5} /> : <MailOpen size={13.5} />,
+                    onSelect: () =>
+                      void runBatchAction(
+                        activeThread.isRead ? "mark_unread" : "mark_read",
+                        [activeThread.id]
+                      ),
+                  },
+                  {
+                    id: "msg-star",
+                    label: activeThread.isStarred ? "Remove Star" : "Star",
+                    icon: <Star size={13.5} />,
+                    onSelect: () =>
+                      void runBatchAction(
+                        activeThread.isStarred ? "unstar" : "star",
+                        [activeThread.id]
+                      ),
+                  },
+                  {
+                    id: "msg-archive",
+                    label: "Archive",
+                    icon: <Archive size={13.5} />,
+                    shortcut: "E",
+                    onSelect: () => void runBatchAction("archive", [activeThread.id]),
+                  },
+                  {
+                    id: "msg-print",
+                    label: "Print Email",
+                    icon: <Printer size={13.5} />,
+                    onSelect: () => window.print(),
+                  },
+                  { kind: "separator", id: "sep-msg-del" },
+                  {
+                    id: "msg-delete",
+                    label: "Delete",
+                    icon: <Trash2 size={13.5} />,
+                    danger: true,
+                    onSelect: () => void runBatchAction("trash", [activeThread.id]),
+                  }
+                );
+                return items;
+              };
+
               return (
                 <article
                   key={msg.id}
+                  onContextMenu={(e) =>
+                    openContextMenu(
+                      e,
+                      buildMessageContextItems(window.getSelection()?.toString() ?? "")
+                    )
+                  }
                   className="rounded-[14px] border border-[var(--border-separator)] bg-[var(--surface-settings-card)]/40 p-4"
                 >
                   {/* Message Header */}
@@ -993,15 +1207,14 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                     </div>
                   )}
 
-                  {/* Sandboxed HTML Email Body Iframe (Zero JS Execution!) */}
-                  <div className="mt-4 overflow-hidden rounded-[10px]">
-                    <iframe
-                      title={`Message ${msg.id}`}
-                      sandbox="allow-popups allow-popups-to-escape-sandbox"
-                      referrerPolicy="no-referrer"
+                  {/* Auto-Sized Sandboxed HTML Email Body Iframe (Zero JS Execution!) */}
+                  <div className="mt-3 overflow-hidden rounded-[8px]">
+                    <AutoSizeEmailFrame
+                      messageId={msg.id}
                       srcDoc={srcDoc}
-                      className="w-full min-h-[240px] border-0 bg-transparent"
-                      style={{ height: msg.sanitizedHtml && msg.sanitizedHtml.length > 1000 ? 460 : 250 }}
+                      onEmailContextMenu={(x, y, sel) =>
+                        openContextMenuAt(x, y, buildMessageContextItems(sel))
+                      }
                     />
                   </div>
 

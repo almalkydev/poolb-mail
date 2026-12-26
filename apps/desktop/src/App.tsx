@@ -15,6 +15,7 @@ import { NotchHud, TrayPopup, UndoToastStack } from "./components/AuxWindows";
 import { SparkleIcon } from "./components/BrandMark";
 import { StartupSplash } from "./components/StartupSplash";
 import { UpdateBanner } from "./components/UpdateBanner";
+import { GlobalContextMenu, handleGlobalFallbackContextMenu } from "./components/ContextMenu";
 
 // Lazy-load secondary views & modals so cold startup parses <35% of total JS bundle.
 const AccountSheet = lazy(() =>
@@ -97,6 +98,22 @@ export const App: React.FC = () => {
   useEffect(() => {
     void bootstrap();
   }, [bootstrap]);
+
+  // Global universal Poolb context menu: completely suppresses Edge WebView2's browser menu
+  // ("Back / Refresh / Save as / Print / More tools") and shows clean app/text actions instead.
+  useEffect(() => {
+    const onGlobalContextMenu = (e: MouseEvent) => {
+      handleGlobalFallbackContextMenu(e, {
+        compose: () => useAppStore.getState().openCompose(),
+        markAllRead: () => void useAppStore.getState().markAllAsRead(),
+        syncNow: () => void useAppStore.getState().syncNow(),
+        openSearch: () => useAppStore.getState().setSearchPaletteOpen(true),
+        openSettings: () => useAppStore.getState().openSettings(),
+      });
+    };
+    document.addEventListener("contextmenu", onGlobalContextMenu);
+    return () => document.removeEventListener("contextmenu", onGlobalContextMenu);
+  }, []);
 
   // Globally route every external link (<a href="https://...">, mailto:) and window.open("https://...")
   // in Tauri WebView2 to the user's real default browser so every external popup/link works reliably.
@@ -573,6 +590,7 @@ export const App: React.FC = () => {
         {modals.onboardingOpen && <OnboardingTour />}
       </Suspense>
       <UndoToastStack />
+      <GlobalContextMenu />
 
       {modals.settingsOpen && (
         <div

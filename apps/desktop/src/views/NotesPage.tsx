@@ -35,6 +35,7 @@ import type { Note } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { formatRelativeTime } from "../lib/format";
 import { useAppStore } from "../stores/useAppStore";
+import { openContextMenu } from "../components/ContextMenu";
 import {
   extractNotePreview,
   getTagColor,
@@ -449,6 +450,62 @@ export const NotesPage: React.FC = () => {
         role="button"
         tabIndex={0}
         onClick={() => setSelectedNoteId(note.id)}
+        onContextMenu={(e) =>
+          openContextMenu(e, [
+            { kind: "header", id: "hdr-note", label: note.title || "Untitled Note" },
+            {
+              id: "note-open",
+              label: "Open Note",
+              icon: <FileText size={13.5} />,
+              onSelect: () => setSelectedNoteId(note.id),
+            },
+            {
+              id: "note-pin",
+              label: note.isPinned ? "Unpin Note" : "Pin Note",
+              icon: note.isPinned ? <PinOff size={13.5} /> : <Pin size={13.5} />,
+              onSelect: () => void handleTogglePin(note),
+            },
+            {
+              id: "note-dup",
+              label: "Duplicate Note",
+              icon: <CopyPlus size={13.5} />,
+              onSelect: () => void handleDuplicateNote(note),
+            },
+            {
+              id: "note-copy",
+              label: "Copy Markdown",
+              icon: <Copy size={13.5} />,
+              onSelect: () => {
+                const full = `# ${note.title || "Untitled Note"}\n\n${note.text}`;
+                void navigator.clipboard?.writeText(full);
+                pushToast({
+                  label: "Copied note Markdown",
+                  kind: "move",
+                  undoToken: null,
+                  expiresAt: Date.now() + 2000,
+                });
+              },
+            },
+            {
+              id: "note-email",
+              label: "Send as Email",
+              icon: <Send size={13.5} />,
+              onSelect: () =>
+                openCompose({
+                  subject: note.title || "Untitled Note",
+                  body: note.text,
+                }),
+            },
+            { kind: "separator", id: "sep-note-del" },
+            {
+              id: "note-delete",
+              label: "Delete Note",
+              icon: <Trash2 size={13.5} />,
+              danger: true,
+              onSelect: () => void handleDeleteNote(note),
+            },
+          ])
+        }
         onKeyDown={(e) => {
           if (e.key === "Enter" || e.key === " ") {
             e.preventDefault();
@@ -544,7 +601,32 @@ export const NotesPage: React.FC = () => {
       {/* =================================================================== */}
       {/* LEFT PANE: Refined Notes Sidebar (300px)                            */}
       {/* =================================================================== */}
-      <aside className="w-[300px] shrink-0 h-full rounded-[10px] bg-[var(--surface-sidebar)] border border-[var(--border-separator)] flex flex-col overflow-hidden poolb-pane">
+      <aside
+        onContextMenu={(e) =>
+          openContextMenu(e, [
+            { kind: "header", id: "hdr-notes-new", label: "Notes" },
+            {
+              id: "notes-new-blank",
+              label: "New Blank Note",
+              icon: <NotebookPen size={13.5} />,
+              onSelect: () => void handleCreateNote(STARTER_TEMPLATES[0]),
+            },
+            {
+              id: "notes-new-meeting",
+              label: "New Meeting Notes",
+              icon: <Users size={13.5} />,
+              onSelect: () => void handleCreateNote(STARTER_TEMPLATES[1]),
+            },
+            {
+              id: "notes-new-checklist",
+              label: "New Daily Checklist",
+              icon: <ListChecks size={13.5} />,
+              onSelect: () => void handleCreateNote(STARTER_TEMPLATES[2]),
+            },
+          ])
+        }
+        className="w-[300px] shrink-0 h-full rounded-[10px] bg-[var(--surface-sidebar)] border border-[var(--border-separator)] flex flex-col overflow-hidden poolb-pane"
+      >
         <div className="p-3.5 pb-3 space-y-3 border-b border-[var(--border-separator)]">
           <div className="flex items-center justify-between gap-2">
             <div>

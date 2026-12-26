@@ -20,6 +20,7 @@ import type { Bookmark } from "../lib/bindings";
 import { cn } from "../lib/cn";
 import { formatRelativeTime } from "../lib/format";
 import { useAppStore } from "../stores/useAppStore";
+import { openContextMenu } from "../components/ContextMenu";
 import {
   extractHostname,
   getTagColor,
@@ -214,6 +215,48 @@ export const BookmarksPage: React.FC = () => {
     return (
       <article
         key={bm.id}
+        onContextMenu={(e) =>
+          openContextMenu(e, [
+            { kind: "header", id: "hdr-bm", label: bm.title || host || "Bookmark" },
+            {
+              id: "bm-open",
+              label: isEmail ? "Open Linked Email" : "Open Link",
+              icon: isEmail ? <Mail size={13.5} /> : <ExternalLink size={13.5} />,
+              onSelect: () => {
+                if (isEmail) handleOpenEmailRef(bm);
+                else if (bm.url) safeOpenExternalUrl(bm.url);
+              },
+            },
+            ...(bm.url
+              ? [
+                  {
+                    id: "bm-copy",
+                    label: "Copy URL",
+                    icon: <Copy size={13.5} />,
+                    onSelect: () => {
+                      if (bm.url) {
+                        void navigator.clipboard?.writeText(bm.url);
+                      }
+                      pushToast({
+                        label: "Copied URL",
+                        kind: "move",
+                        undoToken: null,
+                        expiresAt: Date.now() + 2000,
+                      });
+                    },
+                  },
+                ]
+              : []),
+            { kind: "separator", id: "sep-bm" },
+            {
+              id: "bm-delete",
+              label: "Delete Bookmark",
+              icon: <Trash2 size={13.5} />,
+              danger: true,
+              onSelect: () => void handleDelete(bm),
+            },
+          ])
+        }
         className={cn(
           "rounded-[12px] bg-[var(--surface-sidebar)] border border-[var(--border-separator)] hover:border-[var(--border-strong)] transition-colors flex flex-col gap-2.5 p-3.5 poolb-row",
           layout === "list" && "md:flex-row md:items-start md:gap-4"

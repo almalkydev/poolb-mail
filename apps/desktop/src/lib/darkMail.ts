@@ -117,6 +117,40 @@ export function transformOklabColor(raw: string, role: "bg" | "fg" | "border"): 
   return raw;
 }
 
+/**
+ * Removes bloated marketing-email vertical spacer traps (empty spacer cells, hidden preheaders,
+ * repeated `<br>` runs, fixed pixel height="400" table cells) that otherwise produce giant
+ * empty voids inside LinkedIn, Steam, and newsletter HTML emails.
+ */
+function compactEmailWhitespace(html: string): string {
+  let out = html;
+  // Remove explicitly hidden preheader / zero-size blocks
+  out = out.replace(
+    /<(?:div|span|p|td|tr)\b[^>]*style="[^"]*(?:display\s*:\s*none|max-height\s*:\s*0|mso-hide\s*:\s*all)[^"]*"[^>]*>[\s\S]*?<\/(?:div|span|p|td|tr)>/gi,
+    ""
+  );
+  // Collapse 3+ consecutive <br> breaks into at most 2
+  out = out.replace(/(?:<br\s*\/?>\s*){3,}/gi, "<br/><br/>");
+  // Drop completely empty spacer paragraphs/divs containing only whitespace / &nbsp; / zero-width chars
+  out = out.replace(
+    /<(p|div|span)\b[^>]*>(?:\s|&nbsp;|&#160;|&#8204;|&#8203;|&zwnj;|&zwj;|\u00a0|\u200b|\u200c|\u200d|\ufeff)*<\/\1>/gi,
+    ""
+  );
+  // Strip fixed height="..." attributes on table/tr/td elements so spacer rows collapse naturally
+  out = out.replace(
+    /(<(?:table|tbody|tr|td|th)\b[^>]*?)\s+height\s*=\s*(?:"[^"]*"|'[^']*'|[^\s>]+)/gi,
+    "$1"
+  );
+  // Remove empty spacer <tr> rows whose cells contain only whitespace / &nbsp;
+  out = out.replace(
+    /<tr\b[^>]*>\s*(?:<td\b[^>]*>(?:\s|&nbsp;|&#160;|&#8204;|&zwnj;|<br\s*\/?>|\u00a0|\u200c)*<\/td>\s*)+<\/tr>/gi,
+    ""
+  );
+  // Trim leading/trailing <br> tags
+  out = out.replace(/^(?:\s|<br\s*\/?>)+/i, "").replace(/(?:\s|<br\s*\/?>)+$/i, "");
+  return out;
+}
+
 function rewriteInlineStylesForDark(html: string): string {
   return html.replace(/style="([^"]*)"/gi, (_match, styleBody: string) => {
     const transformed = styleBody
@@ -127,6 +161,12 @@ function rewriteInlineStylesForDark(html: string): string {
         const prop = decl.slice(0, idx).trim().toLowerCase();
         const val = decl.slice(idx + 1).trim();
         if (!val) return decl;
+        // Clamp absurd spacer min-height / height values on layout blocks
+        if (prop === "min-height" || prop === "height") {
+          if (/vh$/i.test(val) || /^100%$/i.test(val)) return "";
+          const pxMatch = /^(\d+(?:\.\d+)?)px$/i.exec(val);
+          if (pxMatch && Number(pxMatch[1]) > 140) return "";
+        }
         if (prop === "background" || prop === "background-color") {
           const next = transformOklabColor(val, "bg");
           return `${prop}:${next}`;
@@ -141,6 +181,7 @@ function rewriteInlineStylesForDark(html: string): string {
         }
         return decl;
       })
+      .filter(Boolean)
       .join(";");
     return `style="${transformed}"`;
   });
@@ -218,6 +259,8 @@ export function buildSandboxedEmailDocument(opts: BuildEmailDocOptions): string 
     );
   }
 
+  body = compactEmailWhitespace(body);
+
   if (darkMode) {
     body = rewriteInlineStylesForDark(body);
   }
@@ -238,19 +281,32 @@ export function buildSandboxedEmailDocument(opts: BuildEmailDocOptions): string 
   html, body {
     margin: 0;
     padding: 0;
+    height: auto !important;
+    min-height: 0 !important;
+    overflow-x: hidden;
     background: ${bg};
     color: ${fg};
     font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system, sans-serif;
     font-size: ${Math.round(14 * emailScale)}px;
-    line-height: 1.6;
+    line-height: 1.55;
     word-break: break-word;
     overflow-wrap: anywhere;
   }
   a { color: ${linkColor}; text-decoration: none; }
   a:hover { text-decoration: underline; }
   img { max-width: 100%; height: auto; border-radius: 6px; }
+  table, tbody, thead, tfoot, tr, td, th {
+    max-width: 100%;
+    height: auto !important;
+    min-height: 0 !important;
+    border-collapse: collapse;
+  }
+  p:empty, div:empty { display: none !important; }
+  td:empty { padding-top: 0 !important; padding-bottom: 0 !important; height: 0 !important; line-height: 0 !important; }
+  body > :first-child { margin-top: 0 !important; padding-top: 0 !important; }
+  body > :last-child { margin-bottom: 0 !important; padding-bottom: 0 !important; }
   blockquote {
-    margin: 12px 0;
+    margin: 10px 0;
     padding-left: 12px;
     border-left: 3px solid ${quoteBorder};
     opacity: 0.85;
@@ -263,7 +319,6 @@ export function buildSandboxedEmailDocument(opts: BuildEmailDocOptions): string 
     font-size: 0.9em;
   }
   pre { padding: 10px 12px; overflow-x: auto; }
-  table { max-width: 100%; border-collapse: collapse; }
 </style>
 </head>
 <body>${body}</body>

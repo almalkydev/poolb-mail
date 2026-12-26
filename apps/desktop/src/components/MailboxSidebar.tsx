@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   Archive,
   Bell,
+  CheckCheck,
   ChevronRight,
   Clock,
   FileText,
@@ -15,6 +16,7 @@ import {
   Paperclip,
   Plus,
   Receipt,
+  RefreshCw,
   Send,
   Settings,
   Shield,
@@ -25,6 +27,7 @@ import {
   Trash2,
   Users,
 } from "lucide-react";
+import { openContextMenu } from "./ContextMenu";
 import type { MailboxRole } from "../lib/bindings";
 import { useAppStore } from "../stores/useAppStore";
 import { cn } from "../lib/cn";
@@ -169,6 +172,31 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
             <button
               type="button"
               onClick={() => selectMailbox("inbox", null)}
+              onContextMenu={(e) =>
+                openContextMenu(e, [
+                  { kind: "header", id: "hdr-inbox", label: "Inbox" },
+                  {
+                    id: "inb-mark-read",
+                    label: "Mark All as Read",
+                    icon: <CheckCheck size={13.5} />,
+                    onSelect: () => void useAppStore.getState().markAllAsRead(),
+                  },
+                  {
+                    id: "inb-sync",
+                    label: "Sync All Accounts",
+                    icon: <RefreshCw size={13.5} />,
+                    onSelect: () => void useAppStore.getState().syncNow(),
+                  },
+                  { kind: "separator", id: "sep-inb" },
+                  {
+                    id: "inb-compose",
+                    label: "New Email",
+                    icon: <SquarePen size={13.5} />,
+                    shortcut: "Ctrl+N",
+                    onSelect: () => openCompose(),
+                  },
+                ])
+              }
               className={cn(
                 "flex h-[32px] flex-1 items-center justify-between rounded-[9px] px-2.5 text-[13px] font-medium transition-colors",
                 activeMailboxRole === "inbox" && activeAccountId === null && !activeFolderId && !activeLabelKey
@@ -208,6 +236,37 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
                     key={acc.id}
                     type="button"
                     onClick={() => selectMailbox("inbox", acc.id)}
+                    onContextMenu={(e) =>
+                      openContextMenu(e, [
+                        { kind: "header", id: "hdr-acc", label: acc.email },
+                        {
+                          id: "acc-mark-read",
+                          label: "Mark Account as Read",
+                          icon: <CheckCheck size={13.5} />,
+                          onSelect: () =>
+                            void useAppStore.getState().markAllAsRead({ accountId: acc.id }),
+                        },
+                        {
+                          id: "acc-sync",
+                          label: "Sync Account Now",
+                          icon: <RefreshCw size={13.5} />,
+                          onSelect: () => void useAppStore.getState().syncNow(acc.id),
+                        },
+                        {
+                          id: "acc-compose",
+                          label: "Compose from Account",
+                          icon: <SquarePen size={13.5} />,
+                          onSelect: () => openCompose({ accountId: acc.id }),
+                        },
+                        { kind: "separator", id: "sep-acc" },
+                        {
+                          id: "acc-settings",
+                          label: "Account Settings",
+                          icon: <Settings size={13.5} />,
+                          onSelect: () => useAppStore.getState().openSettings("accounts"),
+                        },
+                      ])
+                    }
                     className={cn(
                       "flex h-[32px] w-full items-center justify-between rounded-[9px] px-2 text-[12.5px] font-medium transition-colors",
                       selected
