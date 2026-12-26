@@ -1,5 +1,6 @@
 # Rust / Cargo
 /target/
+/dist-local/
 **/*.rs.bk
 *.pdb
 
