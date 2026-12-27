@@ -17,7 +17,7 @@ use crate::autostart::{self, LaunchAtLoginStatus};
 use crate::error::{CmdError, CmdResult};
 use crate::state::{APP_VERSION, AppState, MessageSnapshot, UndoSnapshot};
 use crate::updater::{
-    self, UpdateCheckResult, UpdateDownloadInstallResult, UpdateStatusResponse,
+    self, StagedUpdate, UpdateCheckResult, UpdateDownloadInstallResult, UpdateStatusResponse,
 };
 use crate::{sync, windows};
 
@@ -2008,7 +2008,7 @@ pub async fn updater_download_install(
 ) -> CmdResult<UpdateDownloadInstallResult> {
     updater::download_and_install(
         &app,
-        state.updater.current_version(),
+        Arc::clone(&*state),
         &download_url,
         &asset_name,
         expected_sha256.as_deref(),
@@ -2016,6 +2016,37 @@ pub async fn updater_download_install(
     )
     .await
     .map_err(CmdError::from)
+}
+
+#[tauri::command]
+pub async fn updater_prepare_update(
+    app: AppHandle,
+    state: S<'_>,
+    download_url: String,
+    asset_name: String,
+    expected_sha256: Option<String>,
+    version: Option<String>,
+) -> CmdResult<StagedUpdate> {
+    updater::download_and_prepare(
+        &app,
+        &state.updater,
+        &download_url,
+        &asset_name,
+        expected_sha256.as_deref(),
+        version.as_deref(),
+    )
+    .await
+    .map_err(CmdError::from)
+}
+
+#[tauri::command]
+pub async fn updater_apply_and_restart(
+    app: AppHandle,
+    state: S<'_>,
+) -> CmdResult<UpdateDownloadInstallResult> {
+    updater::apply_staged_and_restart(&app, Arc::clone(&*state))
+        .await
+        .map_err(CmdError::from)
 }
 
 #[tauri::command]

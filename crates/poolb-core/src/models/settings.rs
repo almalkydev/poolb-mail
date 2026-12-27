@@ -1456,7 +1456,7 @@ impl Default for SoftwareUpdateSettings {
     fn default() -> Self {
         Self {
             check_automatically: true,
-            download_and_install_automatically: false,
+            download_and_install_automatically: true,
             last_checked_at: None,
             channel: UpdateChannel::Stable,
         }

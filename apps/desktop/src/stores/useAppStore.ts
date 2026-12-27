@@ -41,6 +41,8 @@ import {
   extractErrorMessage,
   transport,
   type LaunchAtLoginStatus,
+  type RecentlyUpdatedInfo,
+  type StagedUpdateInfo,
   type UpdateChannel,
   type UpdateCheckResult,
   type UpdateInstallResponse,
@@ -126,8 +128,11 @@ export interface MailFilterState {
 export interface UpdateUiState {
   checking: boolean;
   installing: boolean;
+  restarting: boolean;
   progress: UpdateProgressEvent | null;
   lastCheck: UpdateCheckResult | null;
+  stagedUpdate: StagedUpdateInfo | null;
+  recentlyUpdated: RecentlyUpdatedInfo | null;
   bannerDismissed: boolean;
   currentVersion: string;
   repo: string;
@@ -288,7 +293,10 @@ export interface AppState {
     includePrerelease?: boolean;
     silent?: boolean;
   }) => Promise<UpdateCheckResult>;
+  prepareUpdate: (opts?: { background?: boolean }) => Promise<StagedUpdateInfo | null>;
+  applyUpdateAndRestart: () => Promise<UpdateInstallResponse | null>;
   downloadAndInstallUpdate: (silent?: boolean) => Promise<UpdateInstallResponse | null>;
+  showUpdateBanner: () => void;
   dismissUpdateBanner: () => void;
   getLaunchAtLogin: () => Promise<LaunchAtLoginStatus>;
   setLaunchAtLogin: (enabled: boolean, startMinimized?: boolean) => Promise<LaunchAtLoginStatus>;
@@ -437,8 +445,11 @@ export const useAppStore = create<AppState>((set, get) => ({
   updateState: {
     checking: false,
     installing: false,
+    restarting: false,
     progress: null,
     lastCheck: null,
+    stagedUpdate: null,
+    recentlyUpdated: null,
     bannerDismissed: false,
     currentVersion: DEMO_ABOUT.version,
     repo: POOLB_GITHUB_REPO,
@@ -487,16 +498,24 @@ export const useAppStore = create<AppState>((set, get) => ({
       eventsSubscribed = true;
       transport.subscribeEvents((ev) => get().handleBackendEvent(ev));
       transport.subscribeUpdateProgress((progress) => {
-        set((st) => ({
-          updateState: {
-            ...st.updateState,
-            progress,
-            installing:
-              progress.stage === "downloading" ||
-              progress.stage === "verifying" ||
-              progress.stage === "launching",
-          },
-        }));
+        set((st) => {
+          const wasReady = st.updateState.progress?.stage === "ready";
+          const isNowReady = progress.stage === "ready";
+          return {
+            updateState: {
+              ...st.updateState,
+              progress,
+              installing:
+                progress.stage === "downloading" ||
+                progress.stage === "verifying" ||
+                progress.stage === "preparing" ||
+                progress.stage === "launching",
+              restarting: progress.stage === "restarting",
+              bannerDismissed:
+                !wasReady && isNowReady ? false : st.updateState.bannerDismissed,
+            },
+          };
+        });
       });
     }
 
@@ -537,19 +556,53 @@ export const useAppStore = create<AppState>((set, get) => ({
         transport.updaterGetStatus(),
       ]).then((results) => {
         const [pRes, sRes, upRes] = results;
-        set((st) => ({
-          aiProviders: pRes.status === "fulfilled" ? pRes.value : st.aiProviders,
-          aiSessions: sRes.status === "fulfilled" ? sRes.value : st.aiSessions,
-          updateState:
-            upRes.status === "fulfilled"
+        const upStatus = upRes.status === "fulfilled" ? upRes.value : null;
+        set((st) => {
+          const staged = upStatus?.stagedUpdate ?? st.updateState.stagedUpdate;
+          const restoredProgress: UpdateProgressEvent | null =
+            staged && !st.updateState.progress
+              ? {
+                  stage: "ready",
+                  downloadedBytes: staged.totalBytes,
+                  totalBytes: staged.totalBytes,
+                  percent: 100,
+                  message: `Update v${staged.version} ready — restart whenever you're ready.`,
+                }
+              : st.updateState.progress;
+          const recentlyUpdated = upStatus?.recentlyUpdated ?? null;
+          const nextUndoToasts =
+            recentlyUpdated &&
+            !st.updateState.recentlyUpdated &&
+            !st.undoToasts.some((t) => t.id === `updated-${recentlyUpdated.toVersion}`)
+              ? [
+                  ...st.undoToasts,
+                  {
+                    id: `updated-${recentlyUpdated.toVersion}`,
+                    label: `Updated to Poolb Mail v${recentlyUpdated.toVersion}`,
+                    kind: "rule" as UndoToastKind,
+                    undoToken: null,
+                    createdAt: Date.now(),
+                    expiresAt: Date.now() + 7000,
+                  },
+                ]
+              : st.undoToasts;
+          return {
+            aiProviders: pRes.status === "fulfilled" ? pRes.value : st.aiProviders,
+            aiSessions: sRes.status === "fulfilled" ? sRes.value : st.aiSessions,
+            undoToasts: nextUndoToasts,
+            updateState: upStatus
               ? {
                   ...st.updateState,
-                  currentVersion: upRes.value.currentVersion || st.updateState.currentVersion,
-                  repo: upRes.value.repo || st.updateState.repo,
-                  lastCheck: upRes.value.lastCheck ?? st.updateState.lastCheck,
+                  currentVersion: upStatus.currentVersion || st.updateState.currentVersion,
+                  repo: upStatus.repo || st.updateState.repo,
+                  lastCheck: upStatus.lastCheck ?? st.updateState.lastCheck,
+                  stagedUpdate: staged,
+                  recentlyUpdated: recentlyUpdated ?? st.updateState.recentlyUpdated,
+                  progress: restoredProgress,
                 }
               : st.updateState,
-        }));
+          };
+        });
       });
     };
 
@@ -1462,11 +1515,23 @@ export const useAppStore = create<AppState>((set, get) => ({
       updateState: {
         ...s.updateState,
         checking: true,
-        progress: s.updateState.installing ? s.updateState.progress : null,
+        progress:
+          s.updateState.installing ||
+          s.updateState.restarting ||
+          s.updateState.stagedUpdate
+            ? s.updateState.progress
+            : null,
       },
     }));
     try {
       const result = await transport.updaterCheck({ channel, includePrerelease });
+      const currentStaged = get().updateState.stagedUpdate;
+      const keepStaged =
+        currentStaged &&
+        result.status === "update_available" &&
+        result.latestVersion === currentStaged.version
+          ? currentStaged
+          : null;
       const prevLatest = get().updateState.lastCheck?.latestVersion;
       const shouldShowBanner =
         result.status === "update_available" &&
@@ -1476,6 +1541,18 @@ export const useAppStore = create<AppState>((set, get) => ({
           ...s.updateState,
           checking: false,
           lastCheck: result,
+          stagedUpdate: keepStaged,
+          progress: keepStaged
+            ? {
+                stage: "ready",
+                downloadedBytes: keepStaged.totalBytes,
+                totalBytes: keepStaged.totalBytes,
+                percent: 100,
+                message: `Update v${keepStaged.version} ready — restart whenever you're ready.`,
+              }
+            : s.updateState.installing
+              ? s.updateState.progress
+              : null,
           currentVersion: result.currentVersion || s.updateState.currentVersion,
           repo: result.repo || s.updateState.repo,
           bannerDismissed: shouldShowBanner ? false : s.updateState.bannerDismissed,
@@ -1505,7 +1582,7 @@ export const useAppStore = create<AppState>((set, get) => ({
         sha256: null,
         verifiedSource: null,
         checkedAt: new Date().toISOString(),
-        error: err instanceof Error ? err.message : String(err),
+        error: extractErrorMessage(err),
         repo: get().updateState.repo,
       };
       set((s) => ({
@@ -1519,50 +1596,57 @@ export const useAppStore = create<AppState>((set, get) => ({
     }
   },
 
-  downloadAndInstallUpdate: async (silent = false) => {
-    const check = get().updateState.lastCheck;
+  prepareUpdate: async (opts) => {
+    const st = get().updateState;
+    const check = st.lastCheck;
     if (!check || check.status !== "update_available" || !check.downloadUrl || !check.assetName) {
       return null;
+    }
+    if (st.installing || st.restarting) {
+      return st.stagedUpdate;
+    }
+    if (st.stagedUpdate && check.latestVersion && st.stagedUpdate.version === check.latestVersion) {
+      return st.stagedUpdate;
     }
     set((s) => ({
       updateState: {
         ...s.updateState,
         installing: true,
-        bannerDismissed: false,
+        bannerDismissed: opts?.background ? s.updateState.bannerDismissed : false,
         progress: {
           stage: "downloading",
           downloadedBytes: 0,
           totalBytes: check.assetSize,
           percent: 0,
-          message: `Preparing ${check.assetName}…`,
+          message: `Downloading update v${check.latestVersion ?? "latest"}…`,
         },
       },
     }));
     try {
-      const res = await transport.updaterDownloadInstall({
+      const staged = await transport.updaterPrepareUpdate({
         downloadUrl: check.downloadUrl,
         assetName: check.assetName,
         expectedSha256: check.sha256,
-        silent,
+        version: check.latestVersion,
       });
       set((s) => ({
         updateState: {
           ...s.updateState,
           installing: false,
-          progress: s.updateState.progress?.stage === "done"
-            ? s.updateState.progress
-            : {
-                stage: "done",
-                downloadedBytes: check.assetSize ?? 0,
-                totalBytes: check.assetSize,
-                percent: 100,
-                message: res.message,
-              },
+          stagedUpdate: staged,
+          bannerDismissed: false,
+          progress: {
+            stage: "ready",
+            downloadedBytes: staged.totalBytes,
+            totalBytes: staged.totalBytes,
+            percent: 100,
+            message: `Update v${staged.version} ready — restart whenever you're ready.`,
+          },
         },
       }));
-      return res;
+      return staged;
     } catch (err) {
-      const message = err instanceof Error ? err.message : String(err);
+      const message = extractErrorMessage(err);
       set((s) => ({
         updateState: {
           ...s.updateState,
@@ -1579,6 +1663,72 @@ export const useAppStore = create<AppState>((set, get) => ({
       return null;
     }
   },
+
+  applyUpdateAndRestart: async () => {
+    const st = get().updateState;
+    if (st.restarting) return null;
+    const targetVersion = st.stagedUpdate?.version ?? st.lastCheck?.latestVersion ?? "latest";
+    set((s) => ({
+      updateState: {
+        ...s.updateState,
+        restarting: true,
+        installing: false,
+        bannerDismissed: false,
+        progress: {
+          stage: "restarting",
+          downloadedBytes: s.updateState.stagedUpdate?.totalBytes ?? 0,
+          totalBytes: s.updateState.stagedUpdate?.totalBytes ?? null,
+          percent: 100,
+          message: `Applying v${targetVersion} in the background — Poolb Mail will reopen automatically.`,
+        },
+      },
+    }));
+    try {
+      const res = await transport.updaterApplyAndRestart();
+      return res;
+    } catch (err) {
+      const message = extractErrorMessage(err);
+      set((s) => ({
+        updateState: {
+          ...s.updateState,
+          restarting: false,
+          stagedUpdate: message.includes("download") ? null : s.updateState.stagedUpdate,
+          progress: {
+            stage: "error",
+            downloadedBytes: 0,
+            totalBytes: s.updateState.stagedUpdate?.totalBytes ?? null,
+            percent: 0,
+            message,
+          },
+        },
+      }));
+      return null;
+    }
+  },
+
+  downloadAndInstallUpdate: async (applyImmediately = false) => {
+    const staged = await get().prepareUpdate({ background: false });
+    if (!staged) return null;
+    if (applyImmediately) {
+      return get().applyUpdateAndRestart();
+    }
+    return {
+      started: true,
+      installerPath: staged.installerPath,
+      verifiedSha256: staged.sha256,
+      message: `Update v${staged.version} ready — restart whenever you're ready.`,
+      readyToRestart: true,
+      version: staged.version,
+    };
+  },
+
+  showUpdateBanner: () =>
+    set((s) => ({
+      updateState: {
+        ...s.updateState,
+        bannerDismissed: false,
+      },
+    })),
 
   dismissUpdateBanner: () =>
     set((s) => ({

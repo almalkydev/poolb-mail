@@ -108,6 +108,8 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
   const about = useAppStore((s) => s.about);
   const updateState = useAppStore((s) => s.updateState);
   const checkForUpdates = useAppStore((s) => s.checkForUpdates);
+  const prepareUpdate = useAppStore((s) => s.prepareUpdate);
+  const applyUpdateAndRestart = useAppStore((s) => s.applyUpdateAndRestart);
   const downloadAndInstallUpdate = useAppStore((s) => s.downloadAndInstallUpdate);
   const getLaunchAtLogin = useAppStore((s) => s.getLaunchAtLogin);
   const setLaunchAtLogin = useAppStore((s) => s.setLaunchAtLogin);
@@ -767,6 +769,8 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
 
       updateState,
       checkForUpdates,
+      prepareUpdate,
+      applyUpdateAndRestart,
       downloadAndInstallUpdate,
       getLaunchAtLogin,
       setLaunchAtLogin,
@@ -822,6 +826,8 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
       about,
       updateState,
       checkForUpdates,
+      prepareUpdate,
+      applyUpdateAndRestart,
       downloadAndInstallUpdate,
       getLaunchAtLogin,
       setLaunchAtLogin,

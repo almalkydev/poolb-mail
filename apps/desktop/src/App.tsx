@@ -207,15 +207,18 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Silent non-blocking GitHub Releases update check ~4s after cold start
+  // Silent non-blocking GitHub Releases update check ~4s after cold start + every 4 hours.
+  // When "Download updates automatically" is on, stages & verifies completely behind the app
+  // and prompts the user to restart whenever they're ready (never opens a setup wizard).
   useEffect(() => {
     if (windowRoute !== "main" || !initialized || autoCheckScheduledRef.current) return;
     if (!settings.updates.checkAutomatically) return;
     autoCheckScheduledRef.current = true;
 
-    const timer = window.setTimeout(() => {
+    const runBackgroundCheck = () => {
       const state = useAppStore.getState();
       if (!state.settings.updates.checkAutomatically) return;
+      if (state.updateState.installing || state.updateState.restarting) return;
       void state
         .checkForUpdates({
           channel: state.settings.updates.channel,
@@ -223,18 +226,26 @@ export const App: React.FC = () => {
           silent: true,
         })
         .then((res) => {
+          const latest = useAppStore.getState();
           if (
             res.status === "update_available" &&
-            state.settings.updates.downloadAndInstallAutomatically &&
+            latest.settings.updates.downloadAndInstallAutomatically &&
             res.downloadUrl &&
-            res.assetName
+            res.assetName &&
+            latest.updateState.stagedUpdate?.version !== res.latestVersion
           ) {
-            void useAppStore.getState().downloadAndInstallUpdate(true);
+            void latest.prepareUpdate({ background: true });
           }
         });
-    }, 4000);
+    };
 
-    return () => window.clearTimeout(timer);
+    const timer = window.setTimeout(runBackgroundCheck, 4000);
+    const interval = window.setInterval(runBackgroundCheck, 4 * 60 * 60 * 1000);
+
+    return () => {
+      window.clearTimeout(timer);
+      window.clearInterval(interval);
+    };
   }, [windowRoute, initialized, settings.updates.checkAutomatically]);
 
   useEffect(() => {

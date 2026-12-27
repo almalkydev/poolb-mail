@@ -374,7 +374,7 @@ export function createDefaultSettings(): AppSettings {
     },
     updates: {
       checkAutomatically: true,
-      downloadAndInstallAutomatically: false,
+      downloadAndInstallAutomatically: true,
       lastCheckedAt: NOW - 2 * HOUR,
       channel: "stable",
     },

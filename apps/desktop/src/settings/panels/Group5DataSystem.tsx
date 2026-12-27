@@ -14,6 +14,7 @@ import {
   QrCode,
   RefreshCw,
   RotateCcw,
+  RotateCw,
   ShieldCheck,
   Sparkles,
   Stethoscope,
@@ -1147,7 +1148,8 @@ export const SoftwareUpdatePanel: React.FC = () => {
     about,
     updateState,
     checkForUpdates,
-    downloadAndInstallUpdate,
+    prepareUpdate,
+    applyUpdateAndRestart,
     showToast,
   } = useSettingsCtx();
   const meta = SECTION_BY_ID.software_update;
@@ -1156,7 +1158,17 @@ export const SoftwareUpdatePanel: React.FC = () => {
 
   const currentVersion = updateState.currentVersion || about.version;
   const lastCheck = updateState.lastCheck;
+  const staged = updateState.stagedUpdate;
   const progress = updateState.progress;
+
+  const isRestarting = updateState.restarting || progress?.stage === "restarting";
+  const isReady = !isRestarting && (Boolean(staged) || progress?.stage === "ready");
+  const isWorking =
+    !isRestarting &&
+    (updateState.installing ||
+      progress?.stage === "downloading" ||
+      progress?.stage === "verifying" ||
+      progress?.stage === "preparing");
 
   const channelBadge =
     upd.channel === "beta"
@@ -1170,7 +1182,12 @@ export const SoftwareUpdatePanel: React.FC = () => {
       silent: false,
     });
     if (res.status === "update_available" && res.latestVersion) {
-      showToast(`Poolb Mail v${res.latestVersion} is available!`, "success");
+      if (upd.downloadAndInstallAutomatically && res.downloadUrl && res.assetName) {
+        showToast(`Downloading Poolb Mail v${res.latestVersion} in the background…`, "info");
+        void prepareUpdate({ background: false });
+      } else {
+        showToast(`Poolb Mail v${res.latestVersion} is available!`, "success");
+      }
     } else if (res.status === "up_to_date") {
       showToast(`Poolb Mail v${res.currentVersion || currentVersion} is up to date`, "success");
     } else {
@@ -1178,17 +1195,26 @@ export const SoftwareUpdatePanel: React.FC = () => {
     }
   };
 
-  const handleInstall = async () => {
-    const res = await downloadAndInstallUpdate(false);
-    if (res?.started) {
-      showToast(res.message || "Installer launched", "success");
-    } else if (!res) {
+  const handleDownload = async () => {
+    const res = await prepareUpdate({ background: false });
+    if (res) {
+      showToast(`Update v${res.version} ready — restart whenever you're ready`, "success");
+    } else if (!lastCheck?.downloadUrl) {
       showToast("No downloadable update package is currently available", "warning");
     }
   };
 
+  const handleRestartToUpdate = async () => {
+    const res = await applyUpdateAndRestart();
+    if (res?.started) {
+      showToast("Applying update silently & restarting…", "info");
+    }
+  };
+
   const hasNotes = Boolean(lastCheck?.releaseNotes && lastCheck.releaseNotes.trim().length > 0);
-  const pct = progress ? Math.max(0, Math.min(100, Math.round(progress.percent))) : 0;
+  const pct = progress ? Math.max(0, Math.min(100, Math.round(progress.percent))) : isReady ? 100 : 0;
+  const targetVersion = staged?.version ?? lastCheck?.latestVersion ?? "latest";
+  const showUpdateCard = lastCheck?.status === "update_available" || Boolean(staged);
 
   return (
     <>
@@ -1202,9 +1228,19 @@ export const SoftwareUpdatePanel: React.FC = () => {
 
       <SettingsGroup title="Version & Branch">
         <SettingsRow
-          iconTint={lastCheck?.status === "update_available" ? "blue" : lastCheck?.status === "error" ? "orange" : "green"}
+          iconTint={
+            isReady
+              ? "green"
+              : lastCheck?.status === "update_available"
+                ? "blue"
+                : lastCheck?.status === "error"
+                  ? "orange"
+                  : "green"
+          }
           icon={
-            lastCheck?.status === "update_available" ? (
+            isReady ? (
+              <Check size={14} color="#FFF" />
+            ) : lastCheck?.status === "update_available" ? (
               <Sparkles size={14} color="#FFF" />
             ) : lastCheck?.status === "error" ? (
               <AlertCircle size={14} color="#FFF" />
@@ -1224,7 +1260,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
           right={
             <SettingsButton
               variant="accent"
-              disabled={updateState.checking || updateState.installing}
+              disabled={updateState.checking || isWorking || isRestarting}
               onClick={() => void checkNow()}
             >
               <RefreshCw
@@ -1262,9 +1298,9 @@ export const SoftwareUpdatePanel: React.FC = () => {
       </SettingsGroup>
 
       {/* Live Update Status Card */}
-      {lastCheck && (
+      {(lastCheck || staged) && (
         <SettingsCard padding="14px">
-          {lastCheck.status === "update_available" && (
+          {showUpdateCard && (
             <div style={{ display: "flex", flexDirection: "column", gap: 12 }}>
               <div
                 style={{
@@ -1278,33 +1314,66 @@ export const SoftwareUpdatePanel: React.FC = () => {
                 <div style={{ display: "flex", flexDirection: "column", gap: 4 }}>
                   <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
                     <span style={{ fontSize: 14.5, fontWeight: 700 }}>
-                      {`Update v${lastCheck.latestVersion ?? "latest"} available`}
+                      {isRestarting
+                        ? `Applying v${targetVersion}…`
+                        : isReady
+                          ? `Update v${targetVersion} ready to install`
+                          : `Update v${targetVersion} available`}
                     </span>
-                    <StatusBadge tone="green">Verified</StatusBadge>
+                    <StatusBadge tone="green">
+                      {isReady ? "Ready" : "Verified"}
+                    </StatusBadge>
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
-                    {lastCheck.assetSize ? `${formatBytes(lastCheck.assetSize)}` : "Update ready"}
-                    {lastCheck.publishedAt
-                      ? ` · Released ${new Date(lastCheck.publishedAt).toLocaleDateString()}`
-                      : ""}
+                    {isRestarting
+                      ? "Applying seamlessly in the background — Poolb Mail will reopen automatically."
+                      : isReady
+                        ? "Verified and prepared behind the app. Restart whenever you're ready — no setup wizard."
+                        : `${(staged?.totalBytes ?? lastCheck?.assetSize) ? formatBytes((staged?.totalBytes ?? lastCheck?.assetSize)!) : "Seamless background update"}${
+                            lastCheck?.publishedAt
+                              ? ` · Released ${new Date(lastCheck.publishedAt).toLocaleDateString()}`
+                              : ""
+                          }`}
                   </div>
                 </div>
                 <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-                  <SettingsButton
-                    variant="accent"
-                    disabled={updateState.installing || !lastCheck.downloadUrl}
-                    onClick={() => void handleInstall()}
-                  >
-                    <Download size={13} />
-                    <span>
-                      {updateState.installing ? "Installing…" : "Download & Install"}
-                    </span>
-                  </SettingsButton>
+                  {isReady || isRestarting ? (
+                    <SettingsButton
+                      variant="accent"
+                      disabled={isRestarting}
+                      onClick={() => void handleRestartToUpdate()}
+                    >
+                      <RotateCw
+                        size={13}
+                        className={isRestarting ? "ai-ring-spin" : undefined}
+                      />
+                      <span>{isRestarting ? "Restarting…" : "Restart to Update"}</span>
+                    </SettingsButton>
+                  ) : (
+                    <SettingsButton
+                      variant="accent"
+                      disabled={isWorking || !lastCheck?.downloadUrl}
+                      onClick={() => void handleDownload()}
+                    >
+                      <Download size={13} />
+                      <span>
+                        {isWorking
+                          ? progress?.stage === "verifying"
+                            ? "Verifying…"
+                            : progress?.stage === "preparing"
+                              ? "Preparing…"
+                              : `Downloading ${pct}%`
+                          : progress?.stage === "error"
+                            ? "Retry Download"
+                            : "Download Update"}
+                      </span>
+                    </SettingsButton>
+                  )}
                 </div>
               </div>
 
-              {/* Live download / verify SHA-256 progress bar */}
-              {progress && (
+              {/* Live background download / verify / ready progress bar */}
+              {(progress || isReady) && (
                 <div
                   style={{
                     display: "flex",
@@ -1326,16 +1395,12 @@ export const SoftwareUpdatePanel: React.FC = () => {
                     }}
                   >
                     <span style={{ fontWeight: 500 }}>
-                      {progress.message ||
-                        (progress.stage === "verifying"
-                          ? "Verifying update package…"
-                          : progress.stage === "launching"
-                          ? "Launching installer…"
-                          : progress.stage === "done"
-                          ? "Installer ready"
-                          : progress.stage === "error"
-                          ? "Update download failed"
-                          : "Downloading update…")}
+                      {progress?.message ||
+                        (isRestarting
+                          ? "Applying update & restarting…"
+                          : isReady
+                            ? `Update v${targetVersion} ready — restart whenever you're ready.`
+                            : "Preparing update…")}
                     </span>
                     <span
                       style={{
@@ -1345,9 +1410,9 @@ export const SoftwareUpdatePanel: React.FC = () => {
                         whiteSpace: "nowrap",
                       }}
                     >
-                      {progress.totalBytes
+                      {progress?.totalBytes
                         ? `${formatBytes(progress.downloadedBytes)} / ${formatBytes(progress.totalBytes)} (${pct}%)`
-                        : `${formatBytes(progress.downloadedBytes)} (${pct}%)`}
+                        : `${pct}%`}
                     </span>
                   </div>
                   <div
@@ -1364,12 +1429,12 @@ export const SoftwareUpdatePanel: React.FC = () => {
                         width: `${pct}%`,
                         borderRadius: 999,
                         background:
-                          progress.stage === "error"
+                          progress?.stage === "error"
                             ? "#FF453A"
-                            : progress.stage === "done"
-                            ? "#30D158"
-                            : "var(--accent, #0A84FF)",
-                        transition: "width 180ms ease",
+                            : isReady
+                              ? "#30D158"
+                              : "var(--accent, #0A84FF)",
+                        transition: "width 160ms ease",
                       }}
                     />
                   </div>
@@ -1398,7 +1463,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
                     {notesExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
                     <span>{notesExpanded ? "Hide release notes" : "Show release notes"}</span>
                   </button>
-                  {notesExpanded && lastCheck.releaseNotes && (
+                  {notesExpanded && lastCheck?.releaseNotes && (
                     <ReleaseNotesView notes={lastCheck.releaseNotes} />
                   )}
                 </div>
@@ -1406,7 +1471,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
             </div>
           )}
 
-          {lastCheck.status === "up_to_date" && (
+          {!showUpdateCard && lastCheck?.status === "up_to_date" && (
             <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
               <Check size={16} color="#30D158" />
               <div>
@@ -1418,7 +1483,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
             </div>
           )}
 
-          {lastCheck.status === "error" && (
+          {!showUpdateCard && lastCheck?.status === "error" && (
             <div style={{ display: "flex", alignItems: "flex-start", gap: 10 }}>
               <AlertCircle size={16} color="#FF9F0A" style={{ flexShrink: 0, marginTop: 2 }} />
               <div>
@@ -1438,7 +1503,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
       <SettingsGroup title="Automatic Updates">
         <SettingsRow
           title="Check automatically"
-          description="Quietly checks for new updates shortly after Poolb Mail launches."
+          description="Quietly checks for new updates after launch and while Poolb Mail stays open."
           right={
             <SettingsToggle
               ariaLabel="Check automatically"
@@ -1450,15 +1515,23 @@ export const SoftwareUpdatePanel: React.FC = () => {
           }
         />
         <SettingsRow
-          title="Download and install automatically"
-          description="Verifies and prepares updates cleanly for relaunch."
+          title="Download updates automatically"
+          description="Downloads and verifies updates quietly behind the app, then lets you restart when ready — no setup wizard."
           right={
             <SettingsToggle
-              ariaLabel="Download and install automatically"
+              ariaLabel="Download updates automatically"
               checked={upd.downloadAndInstallAutomatically}
-              onChange={(downloadAndInstallAutomatically) =>
-                patchSettings("updates", { downloadAndInstallAutomatically })
-              }
+              onChange={(downloadAndInstallAutomatically) => {
+                patchSettings("updates", { downloadAndInstallAutomatically });
+                if (
+                  downloadAndInstallAutomatically &&
+                  lastCheck?.status === "update_available" &&
+                  !staged &&
+                  !isWorking
+                ) {
+                  void prepareUpdate({ background: false });
+                }
+              }}
             />
           }
         />

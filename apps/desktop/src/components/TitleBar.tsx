@@ -7,9 +7,11 @@ import {
   CheckCircle2,
   HelpCircle,
   Inbox,
+  Loader2,
   Minus,
   PanelLeft,
   RefreshCw,
+  RotateCw,
   Settings,
   Square,
   StickyNote,
@@ -35,6 +37,9 @@ export const TitleBar: React.FC = () => {
   const unreadInboxThreads = useAppStore((s) => s.unreadInboxThreads);
   const alertsOpen = useAppStore((s) => s.modals.alertsOpen);
   const helpOpen = useAppStore((s) => s.modals.helpOpen);
+  const updateState = useAppStore((s) => s.updateState);
+  const applyUpdateAndRestart = useAppStore((s) => s.applyUpdateAndRestart);
+  const showUpdateBanner = useAppStore((s) => s.showUpdateBanner);
 
   const setActiveWorkspace = useAppStore((s) => s.setActiveWorkspace);
   const setActiveView = useAppStore((s) => s.setActiveView);
@@ -307,8 +312,68 @@ export const TitleBar: React.FC = () => {
         })}
       </div>
 
-      {/* Right zone: Alerts Bell, Help (?), Native Window Controls */}
+      {/* Right zone: Seamless Update Pill (when ready/downloading in background), Alerts Bell, Help (?), Window Controls */}
       <div className="titlebar-no-drag flex items-center gap-1">
+        {updateState.stagedUpdate && !updateState.restarting && (
+          <button
+            type="button"
+            onClick={() => void applyUpdateAndRestart()}
+            onContextMenu={(e) =>
+              openContextMenu(e, [
+                {
+                  kind: "header",
+                  id: "hdr-upd-pill",
+                  label: `Update v${updateState.stagedUpdate?.version ?? ""} Ready`,
+                },
+                {
+                  id: "upd-pill-restart",
+                  label: "Restart to Update Now",
+                  icon: <RotateCw size={13.5} />,
+                  onSelect: () => void applyUpdateAndRestart(),
+                },
+                {
+                  id: "upd-pill-details",
+                  label: "View Release Notes…",
+                  icon: <Settings size={13.5} />,
+                  onSelect: () => openSettings("software_update"),
+                },
+              ])
+            }
+            title={`Poolb Mail v${updateState.stagedUpdate.version} is verified and ready — click to restart & update silently`}
+            className="press-scale mr-1 inline-flex h-[24px] items-center gap-1.5 rounded-full px-2.5 text-[11px] font-semibold transition-opacity hover:opacity-90"
+            style={{
+              backgroundColor: "rgba(48,209,88,0.16)",
+              color: "var(--palette-green)",
+              border: "1px solid rgba(48,209,88,0.28)",
+            }}
+          >
+            <RotateCw size={11} />
+            <span>Restart to update</span>
+          </button>
+        )}
+
+        {!updateState.stagedUpdate && updateState.installing && updateState.bannerDismissed && (
+          <button
+            type="button"
+            onClick={showUpdateBanner}
+            title="Update downloading in background — click to view progress"
+            className="press-scale mr-1 inline-flex h-[24px] items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium tabular-nums transition-colors hover:bg-[var(--fill-hover)]"
+            style={{
+              backgroundColor: "rgba(var(--accent-rgb),0.14)",
+              color: "var(--accent)",
+            }}
+          >
+            <Loader2 size={11} className="animate-spin" />
+            <span>
+              {updateState.progress?.stage === "verifying"
+                ? "Verifying…"
+                : updateState.progress?.stage === "preparing"
+                  ? "Preparing…"
+                  : `Updating ${Math.round(updateState.progress?.percent ?? 0)}%`}
+            </span>
+          </button>
+        )}
+
         {/* Alerts Bell */}
         <div className="relative">
           <button

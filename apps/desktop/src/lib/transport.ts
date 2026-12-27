@@ -126,17 +126,41 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateProgressEvent {
-  stage: "downloading" | "verifying" | "launching" | "error" | "done";
+  stage:
+    | "downloading"
+    | "verifying"
+    | "preparing"
+    | "ready"
+    | "restarting"
+    | "launching"
+    | "error"
+    | "done";
   downloadedBytes: number;
   totalBytes: number | null;
   percent: number;
   message: string;
 }
 
+export interface StagedUpdateInfo {
+  version: string;
+  assetName: string;
+  installerPath: string;
+  sha256: string;
+  totalBytes: number;
+  preparedAt: string;
+}
+
+export interface RecentlyUpdatedInfo {
+  fromVersion: string;
+  toVersion: string;
+}
+
 export interface UpdateStatusResponse {
   currentVersion: string;
   repo: string;
   lastCheck: UpdateCheckResult | null;
+  stagedUpdate: StagedUpdateInfo | null;
+  recentlyUpdated: RecentlyUpdatedInfo | null;
   autoCheck: boolean;
   channel: UpdateChannel;
 }
@@ -146,6 +170,8 @@ export interface UpdateInstallResponse {
   installerPath: string;
   verifiedSha256: string | null;
   message: string;
+  readyToRestart?: boolean;
+  version?: string | null;
 }
 
 export interface DetectedProviderResponse {
@@ -387,6 +413,13 @@ export interface PoolbTransport {
     channel?: UpdateChannel;
     includePrerelease?: boolean;
   }): Promise<UpdateCheckResult>;
+  updaterPrepareUpdate(opts: {
+    downloadUrl: string;
+    assetName: string;
+    expectedSha256?: string | null;
+    version?: string | null;
+  }): Promise<StagedUpdateInfo>;
+  updaterApplyAndRestart(): Promise<UpdateInstallResponse>;
   updaterDownloadInstall(opts: {
     downloadUrl: string;
     assetName: string;
@@ -1890,14 +1923,17 @@ class MockTransport implements PoolbTransport {
     return clone(result);
   }
 
-  async updaterDownloadInstall(opts: {
+  private stagedUpdate: StagedUpdateInfo | null = null;
+
+  async updaterPrepareUpdate(opts: {
     downloadUrl: string;
     assetName: string;
     expectedSha256?: string | null;
-    silent?: boolean;
-  }): Promise<UpdateInstallResponse> {
-    const totalBytes = this.lastUpdateCheck?.assetSize ?? 18_760_000;
-    const steps = [14, 34, 58, 82, 100];
+    version?: string | null;
+  }): Promise<StagedUpdateInfo> {
+    const totalBytes = this.lastUpdateCheck?.assetSize ?? 23_400_000;
+    const version = opts.version ?? this.lastUpdateCheck?.latestVersion ?? "1.0.4";
+    const steps = [12, 29, 48, 67, 86, 100];
     for (const percent of steps) {
       await delay(140);
       this.emitUpdateProgress({
@@ -1905,7 +1941,7 @@ class MockTransport implements PoolbTransport {
         downloadedBytes: Math.round((totalBytes * percent) / 100),
         totalBytes,
         percent,
-        message: `Downloading ${opts.assetName} (${percent}%)…`,
+        message: `Downloading update v${version}…`,
       });
     }
     await delay(180);
@@ -1914,29 +1950,80 @@ class MockTransport implements PoolbTransport {
       downloadedBytes: totalBytes,
       totalBytes,
       percent: 100,
-      message: "Verifying SHA-256 checksum…",
+      message: "Verifying update integrity…",
     });
-    await delay(200);
+    await delay(180);
     this.emitUpdateProgress({
-      stage: "launching",
+      stage: "preparing",
       downloadedBytes: totalBytes,
       totalBytes,
       percent: 100,
-      message: opts.silent ? "Starting silent installer…" : "Launching setup wizard…",
+      message: "Preparing seamless update…",
     });
     await delay(160);
+    const staged: StagedUpdateInfo = {
+      version,
+      assetName: opts.assetName,
+      installerPath: `%TEMP%\\poolb-mail-update\\${opts.assetName}`,
+      sha256:
+        opts.expectedSha256 ??
+        "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      totalBytes,
+      preparedAt: new Date().toISOString(),
+    };
+    this.stagedUpdate = staged;
     this.emitUpdateProgress({
-      stage: "done",
+      stage: "ready",
       downloadedBytes: totalBytes,
       totalBytes,
       percent: 100,
-      message: "Installer ready (preview mode — no system changes made).",
+      message: `Update v${version} ready — restart whenever you're ready.`,
     });
+    return clone(staged);
+  }
+
+  async updaterApplyAndRestart(): Promise<UpdateInstallResponse> {
+    const staged = this.stagedUpdate;
+    const version = staged?.version ?? this.lastUpdateCheck?.latestVersion ?? "latest";
+    this.emitUpdateProgress({
+      stage: "restarting",
+      downloadedBytes: staged?.totalBytes ?? 0,
+      totalBytes: staged?.totalBytes ?? null,
+      percent: 100,
+      message: `Applying v${version} in the background — Poolb Mail will reopen automatically.`,
+    });
+    await delay(400);
     return {
       started: true,
-      installerPath: `%TEMP%\\poolb-mail-update\\${opts.assetName}`,
-      verifiedSha256: opts.expectedSha256 ?? null,
-      message: "Preview mode: download & SHA-256 verification simulated.",
+      installerPath: staged?.installerPath ?? "%TEMP%\\poolb-mail-update\\setup.exe",
+      verifiedSha256: staged?.sha256 ?? null,
+      message: "Preview mode: silent background apply & restart simulated.",
+      readyToRestart: false,
+      version,
+    };
+  }
+
+  async updaterDownloadInstall(opts: {
+    downloadUrl: string;
+    assetName: string;
+    expectedSha256?: string | null;
+    silent?: boolean;
+  }): Promise<UpdateInstallResponse> {
+    const staged = await this.updaterPrepareUpdate({
+      downloadUrl: opts.downloadUrl,
+      assetName: opts.assetName,
+      expectedSha256: opts.expectedSha256,
+    });
+    if (opts.silent) {
+      return this.updaterApplyAndRestart();
+    }
+    return {
+      started: true,
+      installerPath: staged.installerPath,
+      verifiedSha256: staged.sha256,
+      message: `Update v${staged.version} ready — restart whenever you're ready.`,
+      readyToRestart: true,
+      version: staged.version,
     };
   }
 
@@ -1945,6 +2032,8 @@ class MockTransport implements PoolbTransport {
       currentVersion: DEMO_ABOUT.version,
       repo: POOLB_GITHUB_REPO,
       lastCheck: this.lastUpdateCheck ? clone(this.lastUpdateCheck) : null,
+      stagedUpdate: this.stagedUpdate ? clone(this.stagedUpdate) : null,
+      recentlyUpdated: null,
       autoCheck: this.settings.updates.checkAutomatically,
       channel: this.settings.updates.channel,
     };
@@ -2312,6 +2401,26 @@ class TauriTransport implements PoolbTransport {
         repo: POOLB_GITHUB_REPO,
       };
     }
+  };
+
+  updaterPrepareUpdate = async (opts: {
+    downloadUrl: string;
+    assetName: string;
+    expectedSha256?: string | null;
+    version?: string | null;
+  }): Promise<StagedUpdateInfo> => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<StagedUpdateInfo>("updater_prepare_update", {
+      downloadUrl: opts.downloadUrl,
+      assetName: opts.assetName,
+      expectedSha256: opts.expectedSha256 ?? null,
+      version: opts.version ?? null,
+    });
+  };
+
+  updaterApplyAndRestart = async (): Promise<UpdateInstallResponse> => {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return await invoke<UpdateInstallResponse>("updater_apply_and_restart", {});
   };
 
   updaterDownloadInstall = async (opts: {

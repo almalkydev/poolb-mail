@@ -34,6 +34,7 @@ import type {
 } from "../lib/bindings";
 import type {
   LaunchAtLoginStatus,
+  StagedUpdateInfo,
   UpdateCheckResult,
   UpdateInstallResponse,
 } from "../lib/transport";
@@ -251,6 +252,8 @@ export interface SettingsContextValue {
     includePrerelease?: boolean;
     silent?: boolean;
   }) => Promise<UpdateCheckResult>;
+  prepareUpdate: (opts?: { background?: boolean }) => Promise<StagedUpdateInfo | null>;
+  applyUpdateAndRestart: () => Promise<UpdateInstallResponse | null>;
   downloadAndInstallUpdate: (silent?: boolean) => Promise<UpdateInstallResponse | null>;
   getLaunchAtLogin: () => Promise<LaunchAtLoginStatus>;
   setLaunchAtLogin: (enabled: boolean, startMinimized?: boolean) => Promise<LaunchAtLoginStatus>;

@@ -222,6 +222,8 @@ fn run_app(start_in_background: bool) {
             commands::set_window_vibrancy,
             commands::quit_app,
             commands::updater_check,
+            commands::updater_prepare_update,
+            commands::updater_apply_and_restart,
             commands::updater_download_install,
             commands::updater_get_status,
             commands::system_set_launch_at_login,

@@ -7,6 +7,7 @@ import {
   Inbox,
   Plus,
   RefreshCw,
+  RotateCw,
   Settings,
   Sparkles,
   SquarePen,
@@ -28,6 +29,10 @@ export const ActivityRail: React.FC = () => {
   const updateAvailable = useAppStore(
     (s) => s.updateState.lastCheck?.status === "update_available"
   );
+  const stagedUpdate = useAppStore((s) => s.updateState.stagedUpdate);
+  const updateInstalling = useAppStore((s) => s.updateState.installing);
+  const updateProgress = useAppStore((s) => s.updateState.progress);
+  const applyUpdateAndRestart = useAppStore((s) => s.applyUpdateAndRestart);
   const accounts = useAppStore((s) => s.accounts);
   const activeView = useAppStore((s) => s.activeView);
   const activeAccountId = useAppStore((s) => s.activeAccountId);
@@ -368,15 +373,29 @@ export const ActivityRail: React.FC = () => {
         {settings.appearance.showRailVersion && (
           <button
             type="button"
-            onClick={() => (updateAvailable ? openSettings("software_update") : setOnboardingOpen(true))}
+            onClick={() =>
+              stagedUpdate || updateAvailable || updateInstalling
+                ? openSettings("software_update")
+                : setOnboardingOpen(true)
+            }
             onContextMenu={(e) =>
               openContextMenu(
                 e,
                 [
                   { kind: "header", id: "hdr-ver", label: `Poolb Mail v${versionLabel}` },
+                  ...(stagedUpdate
+                    ? [
+                        {
+                          id: "ver-restart-update",
+                          label: `Restart to Update (v${stagedUpdate.version})`,
+                          icon: <RotateCw size={13.5} />,
+                          onSelect: () => void applyUpdateAndRestart(),
+                        },
+                      ]
+                    : []),
                   {
                     id: "ver-updates",
-                    label: "Check for Updates…",
+                    label: "Software Update…",
                     icon: <RefreshCw size={13.5} />,
                     onSelect: () => openSettings("software_update"),
                   },
@@ -397,16 +416,22 @@ export const ActivityRail: React.FC = () => {
               )
             }
             title={
-              updateAvailable
-                ? `Poolb Mail v${versionLabel} — Update available (click to review)`
-                : `Poolb Mail v${versionLabel} — Welcome Tour`
+              stagedUpdate
+                ? `Update v${stagedUpdate.version} ready — click or right-click to restart`
+                : updateInstalling
+                  ? `Downloading update (${Math.round(updateProgress?.percent ?? 0)}%)…`
+                  : updateAvailable
+                    ? `Poolb Mail v${versionLabel} — Update available (click to review)`
+                    : `Poolb Mail v${versionLabel} — Welcome Tour`
             }
             className="press-scale relative inline-flex items-center gap-1 rounded-[5px] px-1 py-0.5 text-[9.5px] font-medium tabular-nums text-[var(--text-tertiary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-secondary)] transition-colors"
           >
-            {updateAvailable && (
+            {(stagedUpdate || updateAvailable || updateInstalling) && (
               <span
                 className="animate-sync-pulse h-1.5 w-1.5 rounded-full"
-                style={{ backgroundColor: "var(--accent)" }}
+                style={{
+                  backgroundColor: stagedUpdate ? "var(--palette-green)" : "var(--accent)",
+                }}
                 aria-hidden="true"
               />
             )}

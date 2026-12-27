@@ -6,9 +6,11 @@
 //! Releases API for `almalkydev/poolb-mail` over `rustls` (`ring`) + OS certificate store.
 
 use std::cmp::Ordering;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use futures_util::StreamExt;
@@ -19,8 +21,10 @@ use reqwest::{Client, StatusCode};
 use ring::digest::{Context as DigestContext, SHA256};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use serde::{Deserialize, Serialize};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use url::Url;
+
+use crate::state::AppState;
 
 /// Canonical GitHub repository hosting releases and update manifests.
 pub const GITHUB_REPO: &str = "almalkydev/poolb-mail";
@@ -92,6 +96,9 @@ pub struct UpdateCheckResult {
 pub enum UpdateProgressStage {
     Downloading,
     Verifying,
+    Preparing,
+    Ready,
+    Restarting,
     Launching,
     Error,
     Done,
@@ -109,11 +116,41 @@ pub struct UpdateProgressEvent {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct StagedUpdate {
+    pub version: String,
+    pub asset_name: String,
+    pub installer_path: String,
+    pub sha256: String,
+    pub total_bytes: u64,
+    pub prepared_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecentlyUpdatedInfo {
+    pub from_version: String,
+    pub to_version: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppliedUpdateMarker {
+    from_version: String,
+    to_version: String,
+    asset_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct UpdateDownloadInstallResult {
     pub started: bool,
     pub installer_path: String,
     pub verified_sha256: Option<String>,
     pub message: String,
+    #[serde(default)]
+    pub ready_to_restart: bool,
+    #[serde(default)]
+    pub version: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,6 +159,8 @@ pub struct UpdateStatusResponse {
     pub current_version: String,
     pub repo: String,
     pub last_check: Option<UpdateCheckResult>,
+    pub staged_update: Option<StagedUpdate>,
+    pub recently_updated: Option<RecentlyUpdatedInfo>,
     pub auto_check: bool,
     pub channel: UpdateChannel,
 }
@@ -133,14 +172,32 @@ pub struct UpdateStatusResponse {
 pub struct UpdaterState {
     current_version: String,
     last_check: Mutex<Option<UpdateCheckResult>>,
+    staged_update: Mutex<Option<StagedUpdate>>,
+    recently_updated: Mutex<Option<RecentlyUpdatedInfo>>,
+    downloading: AtomicBool,
+    applying: AtomicBool,
+}
+
+struct AtomicFlagGuard<'a>(&'a AtomicBool);
+
+impl Drop for AtomicFlagGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, AtomicOrdering::SeqCst);
+    }
 }
 
 impl UpdaterState {
     #[must_use]
     pub fn new(current_version: impl Into<String>) -> Self {
+        let current = current_version.into();
+        let (staged, recently) = reconcile_update_dir(&update_temp_dir(), &current);
         Self {
-            current_version: current_version.into(),
+            current_version: current,
             last_check: Mutex::new(None),
+            staged_update: Mutex::new(staged),
+            recently_updated: Mutex::new(recently),
+            downloading: AtomicBool::new(false),
+            applying: AtomicBool::new(false),
         }
     }
 
@@ -150,6 +207,22 @@ impl UpdaterState {
     }
 
     pub fn set_last_check(&self, result: UpdateCheckResult) {
+        // Keep staged update aligned with the latest discovered release (drop stale staged version
+        // if a newer release shipped or if the current build is already up to date).
+        if let Ok(mut staged_guard) = self.staged_update.lock()
+            && let Some(ref staged) = *staged_guard
+        {
+            let keep = match result.status {
+                UpdateCheckStatus::UpdateAvailable => {
+                    result.latest_version.as_deref() == Some(staged.version.as_str())
+                }
+                UpdateCheckStatus::Error => true,
+                UpdateCheckStatus::UpToDate => false,
+            };
+            if !keep {
+                *staged_guard = None;
+            }
+        }
         if let Ok(mut guard) = self.last_check.lock() {
             *guard = Some(result);
         }
@@ -160,12 +233,37 @@ impl UpdaterState {
         self.last_check.lock().ok().and_then(|g| g.clone())
     }
 
+    pub fn set_staged_update(&self, staged: Option<StagedUpdate>) {
+        if let Ok(mut guard) = self.staged_update.lock() {
+            *guard = staged;
+        }
+    }
+
+    #[must_use]
+    pub fn staged_update(&self) -> Option<StagedUpdate> {
+        self.staged_update.lock().ok().and_then(|g| g.clone())
+    }
+
+    #[must_use]
+    pub fn recently_updated(&self) -> Option<RecentlyUpdatedInfo> {
+        self.recently_updated.lock().ok().and_then(|g| g.clone())
+    }
+
+    fn try_begin_download(&self) -> Option<AtomicFlagGuard<'_>> {
+        self.downloading
+            .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+            .ok()
+            .map(|_| AtomicFlagGuard(&self.downloading))
+    }
+
     #[must_use]
     pub fn status(&self, auto_check: bool, channel: UpdateChannel) -> UpdateStatusResponse {
         UpdateStatusResponse {
             current_version: self.current_version.clone(),
             repo: GITHUB_REPO.to_string(),
             last_check: self.last_check(),
+            staged_update: self.staged_update(),
+            recently_updated: self.recently_updated(),
             auto_check,
             channel,
         }
@@ -1067,8 +1165,11 @@ async fn check_via_releases_list(
 }
 
 // ---------------------------------------------------------------------------
-// Download, SHA-256 Verification & Installer Launch
+// Seamless Background Download, SHA-256 Staging & Silent Apply on Restart
 // ---------------------------------------------------------------------------
+
+const STAGED_META_FILE: &str = "staged.json";
+const APPLIED_MARKER_FILE: &str = "applied.json";
 
 fn emit_progress(
     app: &AppHandle,
@@ -1094,22 +1195,147 @@ fn update_temp_dir() -> PathBuf {
     std::env::temp_dir().join("poolb-mail-update")
 }
 
-/// Validates, streams, verifies SHA-256 via `ring`, and launches the Windows setup `.exe`.
-pub async fn download_and_install(
-    app: &AppHandle,
+/// Computes lowercase hex SHA-256 and byte length of an existing file on disk.
+fn sha256_file_blocking(path: &Path) -> Result<(String, u64), String> {
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("failed opening update file: {e}"))?;
+    let mut hasher = DigestContext::new(&SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = file
+            .read(&mut buf)
+            .map_err(|e| format!("failed reading update file: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        hasher.update(&buf[..n]);
+    }
+    Ok((hex::encode(hasher.finish().as_ref()), total))
+}
+
+/// Reconciles `staged.json` and `applied.json` inside `dir` against `current_version`.
+///
+/// - If a prior silent update succeeded (`current_version >= marker.to_version`), deletes the
+///   downloaded installer and markers and returns `RecentlyUpdatedInfo` for a one-time toast.
+/// - If a previously staged update is still newer than `current_version` and exists on disk,
+///   restores it (clamping `installer_path` to `dir/<safe_name>` so metadata cannot escape `dir`).
+/// - Cleans up stale installers whose version is `<= current_version`.
+fn reconcile_update_dir(
+    dir: &Path,
     current_version: &str,
+) -> (Option<StagedUpdate>, Option<RecentlyUpdatedInfo>) {
+    let mut recently_updated = None;
+
+    let applied_path = dir.join(APPLIED_MARKER_FILE);
+    if let Ok(bytes) = std::fs::read(&applied_path) {
+        let _ = std::fs::remove_file(&applied_path);
+        if let Ok(marker) = serde_json::from_slice::<AppliedUpdateMarker>(&bytes) {
+            let upgraded = match (SemVer::parse(current_version), SemVer::parse(&marker.to_version))
+            {
+                (Ok(cur), Ok(target)) => cur >= target,
+                _ => false,
+            };
+            if upgraded {
+                if let Ok(safe_name) = sanitize_asset_filename(&marker.asset_name) {
+                    let candidate = dir.join(&safe_name);
+                    if candidate.parent() == Some(dir) {
+                        let _ = std::fs::remove_file(candidate);
+                    }
+                }
+                let _ = std::fs::remove_file(dir.join(STAGED_META_FILE));
+                let clean_from = marker.from_version.trim().trim_start_matches(['v', 'V']);
+                let clean_cur = current_version.trim().trim_start_matches(['v', 'V']);
+                if !clean_from.is_empty() && clean_from != clean_cur {
+                    recently_updated = Some(RecentlyUpdatedInfo {
+                        from_version: clean_from.to_string(),
+                        to_version: clean_cur.to_string(),
+                    });
+                }
+            }
+        }
+    }
+
+    let mut restored_staged = None;
+    let staged_path = dir.join(STAGED_META_FILE);
+    if let Ok(bytes) = std::fs::read(&staged_path) {
+        if let Ok(mut staged) = serde_json::from_slice::<StagedUpdate>(&bytes) {
+            let is_still_newer = is_newer_version(current_version, &staged.version).unwrap_or(false);
+            if is_still_newer {
+                if let Ok(safe_name) = sanitize_asset_filename(&staged.asset_name)
+                    && let Ok(norm_sha) = normalize_sha256(&staged.sha256)
+                {
+                    let candidate = dir.join(&safe_name);
+                    if candidate.parent() == Some(dir) && candidate.is_file() {
+                        staged.asset_name = safe_name;
+                        staged.sha256 = norm_sha;
+                        staged.installer_path = candidate.to_string_lossy().into_owned();
+                        restored_staged = Some(staged);
+                    } else {
+                        let _ = std::fs::remove_file(&staged_path);
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&staged_path);
+                }
+            } else {
+                // Already on or past this staged version — reclaim temp disk space.
+                if let Ok(safe_name) = sanitize_asset_filename(&staged.asset_name) {
+                    let candidate = dir.join(&safe_name);
+                    if candidate.parent() == Some(dir) {
+                        let _ = std::fs::remove_file(candidate);
+                    }
+                }
+                let _ = std::fs::remove_file(&staged_path);
+            }
+        } else {
+            let _ = std::fs::remove_file(&staged_path);
+        }
+    }
+
+    (restored_staged, recently_updated)
+}
+
+fn cleanup_other_temp_installers(dir: &Path, keep_filename: &str) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        let lower = name_str.to_ascii_lowercase();
+        if name_str == keep_filename
+            || name_str == STAGED_META_FILE
+            || name_str == APPLIED_MARKER_FILE
+        {
+            continue;
+        }
+        if lower.ends_with(".exe") || lower.ends_with(".part") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Validates, streams, verifies SHA-256 via `ring`, and stages the update silently behind the app.
+/// Never opens a setup wizard and never restarts until the user chooses "Restart to Update".
+pub async fn download_and_prepare(
+    app: &AppHandle,
+    updater: &UpdaterState,
     download_url: &str,
     asset_name: &str,
     expected_sha256: Option<&str>,
-    silent: bool,
-) -> Result<UpdateDownloadInstallResult, String> {
-    let result = download_and_install_inner(
+    version: Option<&str>,
+) -> Result<StagedUpdate, String> {
+    let Some(_guard) = updater.try_begin_download() else {
+        return Err("An update is already downloading in the background.".to_string());
+    };
+    let result = download_and_prepare_inner(
         app,
-        current_version,
+        updater,
         download_url,
         asset_name,
         expected_sha256,
-        silent,
+        version,
     )
     .await;
     if let Err(ref msg) = result {
@@ -1118,20 +1344,37 @@ pub async fn download_and_install(
     result
 }
 
-async fn download_and_install_inner(
+async fn download_and_prepare_inner(
     app: &AppHandle,
-    current_version: &str,
+    updater: &UpdaterState,
     download_url: &str,
     asset_name: &str,
     expected_sha256: Option<&str>,
-    silent: bool,
-) -> Result<UpdateDownloadInstallResult, String> {
+    version_override: Option<&str>,
+) -> Result<StagedUpdate, String> {
+    let current_version = updater.current_version().to_string();
     let validated_url = validate_update_download_url(download_url)?;
     let safe_name = sanitize_asset_filename(asset_name)?;
     let normalized_expected = match expected_sha256.map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => Some(normalize_sha256(raw)?),
         None => None,
     };
+
+    if EMBEDDED_UPDATE_PUBKEY
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+        && normalized_expected.is_none()
+    {
+        return Err("Signed update policy requires a verified SHA-256 checksum.".to_string());
+    }
+
+    let resolved_version = version_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.trim_start_matches(['v', 'V']).to_string())
+        .or_else(|| updater.last_check().and_then(|c| c.latest_version))
+        .unwrap_or_else(|| "latest".to_string());
 
     let dir = update_temp_dir();
     tokio::fs::create_dir_all(&dir)
@@ -1143,16 +1386,53 @@ async fn download_and_install_inner(
         return Err("installer destination escaped update directory".to_string());
     }
 
+    // Fast path: if this exact verified update package is already staged on disk, reuse it!
+    if final_path.is_file() {
+        let cached_sha = normalized_expected.clone().or_else(|| {
+            updater
+                .staged_update()
+                .filter(|s| s.asset_name == safe_name && s.version == resolved_version)
+                .map(|s| s.sha256)
+        });
+        if let Some(expected_hash) = cached_sha {
+            let check_path = final_path.clone();
+            if let Ok(Ok((actual_hash, total_bytes))) =
+                tokio::task::spawn_blocking(move || sha256_file_blocking(&check_path)).await
+                && constant_time_eq_hex(&actual_hash, &expected_hash)
+            {
+                let staged = persist_staged_metadata(
+                    &dir,
+                    updater,
+                    resolved_version.clone(),
+                    safe_name,
+                    final_path,
+                    actual_hash,
+                    total_bytes,
+                )
+                .await?;
+                emit_progress(
+                    app,
+                    UpdateProgressStage::Ready,
+                    total_bytes,
+                    Some(total_bytes),
+                    100.0,
+                    format!("Update v{} ready — restart whenever you're ready.", staged.version),
+                );
+                return Ok(staged);
+            }
+        }
+    }
+
     emit_progress(
         app,
         UpdateProgressStage::Downloading,
         0,
         None,
         0.0,
-        format!("Connecting to download {safe_name}..."),
+        format!("Downloading update v{resolved_version}..."),
     );
 
-    let client = build_http_client(DOWNLOAD_TIMEOUT, current_version)?;
+    let client = build_http_client(DOWNLOAD_TIMEOUT, &current_version)?;
     let resp = get_following_validated_redirects(
         &client,
         validated_url.as_str(),
@@ -1162,7 +1442,7 @@ async fn download_and_install_inner(
     .await?;
     if resp.status() != StatusCode::OK {
         return Err(format!(
-            "installer download returned HTTP {}",
+            "update download returned HTTP {}",
             resp.status().as_u16()
         ));
     }
@@ -1171,17 +1451,18 @@ async fn download_and_install_inner(
     if let Some(len) = total_bytes
         && len > MAX_INSTALLER_BYTES
     {
-        return Err("installer exceeds maximum permitted size (512 MiB)".to_string());
+        return Err("update package exceeds maximum permitted size (512 MiB)".to_string());
     }
 
     let mut file = tokio::fs::File::create(&part_path)
         .await
-        .map_err(|e| format!("failed to create installer temp file: {e}"))?;
+        .map_err(|e| format!("failed to create update temp file: {e}"))?;
 
     let mut hasher = DigestContext::new(&SHA256);
     let mut stream = resp.bytes_stream();
     let mut downloaded: u64 = 0;
     let mut last_reported_pct: f64 = -1.0;
+    let mut last_emit = Instant::now();
 
     while let Some(chunk_res) = stream.next().await {
         let chunk = match chunk_res {
@@ -1189,34 +1470,39 @@ async fn download_and_install_inner(
             Err(e) => {
                 drop(file);
                 let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(format!("download stream interrupted: {e}"));
+                return Err(format!("download interrupted: {e}"));
             }
         };
         downloaded = downloaded.saturating_add(chunk.len() as u64);
         if downloaded > MAX_INSTALLER_BYTES {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
-            return Err("installer exceeded maximum permitted size (512 MiB)".to_string());
+            return Err("update package exceeds maximum permitted size (512 MiB)".to_string());
         }
         hasher.update(&chunk);
         if let Err(e) = tokio::io::AsyncWriteExt::write_all(&mut file, &chunk).await {
             drop(file);
             let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(format!("failed writing installer to disk: {e}"));
+            return Err(format!("failed writing update to disk: {e}"));
         }
         let pct = match total_bytes {
             Some(t) if t > 0 => (downloaded as f64 / t as f64) * 100.0,
             _ => 0.0,
         };
-        if last_reported_pct < 0.0 || (pct - last_reported_pct) >= 1.0 || total_bytes == Some(downloaded) {
+        let should_emit = last_reported_pct < 0.0
+            || (pct - last_reported_pct) >= 0.5
+            || last_emit.elapsed() >= Duration::from_millis(80)
+            || total_bytes == Some(downloaded);
+        if should_emit {
             last_reported_pct = pct;
+            last_emit = Instant::now();
             emit_progress(
                 app,
                 UpdateProgressStage::Downloading,
                 downloaded,
                 total_bytes,
                 pct,
-                format!("Downloading {safe_name}..."),
+                format!("Downloading update v{resolved_version}..."),
             );
         }
     }
@@ -1224,7 +1510,7 @@ async fn download_and_install_inner(
     if let Err(e) = tokio::io::AsyncWriteExt::flush(&mut file).await {
         drop(file);
         let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(format!("failed flushing installer file: {e}"));
+        return Err(format!("failed flushing update file: {e}"));
     }
     drop(file);
 
@@ -1234,7 +1520,7 @@ async fn download_and_install_inner(
         downloaded,
         total_bytes.or(Some(downloaded)),
         100.0,
-        "Verifying SHA-256 checksum...",
+        "Verifying update integrity...",
     );
 
     let computed_sha256 = hex::encode(hasher.finish().as_ref());
@@ -1247,6 +1533,15 @@ async fn download_and_install_inner(
         ));
     }
 
+    emit_progress(
+        app,
+        UpdateProgressStage::Preparing,
+        downloaded,
+        total_bytes.or(Some(downloaded)),
+        100.0,
+        "Preparing seamless update...",
+    );
+
     if final_path.exists() {
         let _ = tokio::fs::remove_file(&final_path).await;
     }
@@ -1254,39 +1549,224 @@ async fn download_and_install_inner(
         .await
         .map_err(|e| {
             let _ = std::fs::remove_file(&part_path);
-            format!("failed to finalize installer file: {e}")
+            format!("failed to finalize update package: {e}")
         })?;
+
+    cleanup_other_temp_installers(&dir, &safe_name);
+
+    let staged = persist_staged_metadata(
+        &dir,
+        updater,
+        resolved_version,
+        safe_name,
+        final_path,
+        computed_sha256,
+        downloaded,
+    )
+    .await?;
 
     emit_progress(
         app,
-        UpdateProgressStage::Launching,
+        UpdateProgressStage::Ready,
         downloaded,
         total_bytes.or(Some(downloaded)),
         100.0,
-        if silent {
-            "Launching silent installer..."
-        } else {
-            "Launching setup wizard..."
-        },
+        format!("Update v{} ready — restart whenever you're ready.", staged.version),
     );
 
-    launch_installer(&final_path, silent)?;
+    Ok(staged)
+}
 
-    let message = format!("Launched installer {safe_name}. Poolb Mail will update shortly.");
+async fn persist_staged_metadata(
+    dir: &Path,
+    updater: &UpdaterState,
+    version: String,
+    asset_name: String,
+    final_path: PathBuf,
+    sha256: String,
+    total_bytes: u64,
+) -> Result<StagedUpdate, String> {
+    let staged = StagedUpdate {
+        version,
+        asset_name,
+        installer_path: final_path.to_string_lossy().into_owned(),
+        sha256,
+        total_bytes,
+        prepared_at: chrono::Utc::now().to_rfc3339(),
+    };
+    let meta_bytes = serde_json::to_vec_pretty(&staged)
+        .map_err(|e| format!("failed serializing update state: {e}"))?;
+    tokio::fs::write(dir.join(STAGED_META_FILE), meta_bytes)
+        .await
+        .map_err(|e| format!("failed saving staged update metadata: {e}"))?;
+    updater.set_staged_update(Some(staged.clone()));
+    Ok(staged)
+}
+
+/// Re-verifies the staged update package on disk, shuts down Poolb Mail cleanly, runs the
+/// installer silently (`/S /UPDATE /R`) with zero setup wizard, and relaunches automatically.
+pub async fn apply_staged_and_restart(
+    app: &AppHandle,
+    state: Arc<AppState>,
+) -> Result<UpdateDownloadInstallResult, String> {
+    if state
+        .updater
+        .applying
+        .compare_exchange(false, true, AtomicOrdering::SeqCst, AtomicOrdering::SeqCst)
+        .is_err()
+    {
+        return Err("Update is already restarting Poolb Mail.".to_string());
+    }
+
+    let result = apply_staged_and_restart_inner(app, Arc::clone(&state)).await;
+    if let Err(ref msg) = result {
+        state.updater.applying.store(false, AtomicOrdering::SeqCst);
+        emit_progress(app, UpdateProgressStage::Error, 0, None, 0.0, msg.clone());
+    }
+    result
+}
+
+async fn apply_staged_and_restart_inner(
+    app: &AppHandle,
+    state: Arc<AppState>,
+) -> Result<UpdateDownloadInstallResult, String> {
+    let dir = update_temp_dir();
+    let current_version = state.updater.current_version().to_string();
+
+    let staged = state
+        .updater
+        .staged_update()
+        .or_else(|| reconcile_update_dir(&dir, &current_version).0)
+        .ok_or_else(|| "No downloaded update is ready to install yet.".to_string())?;
+
+    let safe_name = sanitize_asset_filename(&staged.asset_name)?;
+    let expected_sha256 = normalize_sha256(&staged.sha256)?;
+    let final_path = dir.join(&safe_name);
+    if final_path.parent() != Some(dir.as_path()) || !final_path.is_file() {
+        state.updater.set_staged_update(None);
+        let _ = tokio::fs::remove_file(dir.join(STAGED_META_FILE)).await;
+        return Err("Staged update file is missing — please download it again.".to_string());
+    }
+
+    // TOCTOU defense: re-verify full SHA-256 right before launching the silent installer.
+    let verify_path = final_path.clone();
+    let (actual_sha256, total_bytes) =
+        tokio::task::spawn_blocking(move || sha256_file_blocking(&verify_path))
+            .await
+            .map_err(|e| format!("checksum verification task failed: {e}"))??;
+    if !constant_time_eq_hex(&actual_sha256, &expected_sha256) {
+        let _ = tokio::fs::remove_file(&final_path).await;
+        let _ = tokio::fs::remove_file(dir.join(STAGED_META_FILE)).await;
+        state.updater.set_staged_update(None);
+        return Err(
+            "Staged update failed integrity re-check and was removed. Please download again."
+                .to_string(),
+        );
+    }
+
+    let marker = AppliedUpdateMarker {
+        from_version: current_version.clone(),
+        to_version: staged.version.clone(),
+        asset_name: safe_name.clone(),
+    };
+    if let Ok(marker_bytes) = serde_json::to_vec(&marker) {
+        let _ = tokio::fs::write(dir.join(APPLIED_MARKER_FILE), marker_bytes).await;
+    }
+
+    let message = format!(
+        "Applying v{} in the background — Poolb Mail will reopen automatically.",
+        staged.version
+    );
     emit_progress(
         app,
-        UpdateProgressStage::Done,
-        downloaded,
-        total_bytes.or(Some(downloaded)),
+        UpdateProgressStage::Restarting,
+        total_bytes,
+        Some(total_bytes),
         100.0,
         message.clone(),
     );
 
+    let install_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| resolve_silent_install_dir(&exe));
+
+    // Spawn the graceful shutdown + silent NSIS handoff slightly asynchronously so the IPC
+    // promise settles cleanly before windows are destroyed.
+    let app_handle = app.clone();
+    let launch_path = final_path.clone();
+    let shutdown_state = Arc::clone(&state);
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        // 1. Flush SQLite WAL and stop background mail & MCP services cleanly.
+        shutdown_state.shutdown().await;
+        // 2. Hide tray icon and destroy all WebView2 windows so `WebView2Loader.dll` unlocks.
+        if let Some(tray) = app_handle.tray_by_id("poolb-tray") {
+            let _ = tray.set_visible(false);
+        }
+        for (_, win) in app_handle.webview_windows() {
+            let _ = win.destroy();
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // 3. Launch verified NSIS installer completely silently (/S /UPDATE /R) with auto-relaunch.
+        if let Err(e) = launch_silent_updater(&launch_path, install_dir.as_deref()) {
+            tracing::error!("silent updater launch failed: {e}");
+            shutdown_state
+                .updater
+                .applying
+                .store(false, AtomicOrdering::SeqCst);
+            emit_progress(
+                &app_handle,
+                UpdateProgressStage::Error,
+                0,
+                None,
+                0.0,
+                format!("Failed to start silent update: {e}"),
+            );
+            return;
+        }
+        // 4. Exit immediately (<5ms) so `poolb-desktop.exe` releases its file lock before NSIS writes.
+        std::process::exit(0);
+    });
+
     Ok(UpdateDownloadInstallResult {
         started: true,
         installer_path: final_path.to_string_lossy().into_owned(),
-        verified_sha256: Some(computed_sha256),
+        verified_sha256: Some(actual_sha256),
         message,
+        ready_to_restart: false,
+        version: Some(staged.version),
+    })
+}
+
+/// Legacy command entrypoint retained for compatibility: downloads, verifies, and stages silently
+/// behind the app (no setup wizard). When `apply_immediately` is true, also restarts cleanly.
+pub async fn download_and_install(
+    app: &AppHandle,
+    state: Arc<AppState>,
+    download_url: &str,
+    asset_name: &str,
+    expected_sha256: Option<&str>,
+    apply_immediately: bool,
+) -> Result<UpdateDownloadInstallResult, String> {
+    let staged = download_and_prepare(
+        app,
+        &state.updater,
+        download_url,
+        asset_name,
+        expected_sha256,
+        None,
+    )
+    .await?;
+    if apply_immediately {
+        return apply_staged_and_restart(app, state).await;
+    }
+    Ok(UpdateDownloadInstallResult {
+        started: true,
+        installer_path: staged.installer_path,
+        verified_sha256: Some(staged.sha256),
+        message: format!("Update v{} ready — restart whenever you're ready.", staged.version),
+        ready_to_restart: true,
+        version: Some(staged.version),
     })
 }
 
@@ -1303,21 +1783,68 @@ fn constant_time_eq_hex(a: &str, b: &str) -> bool {
     diff == 0
 }
 
-fn launch_installer(path: &Path, silent: bool) -> Result<(), String> {
+/// Resolves the target install folder for `/D=` when Poolb Mail is running from an NSIS install
+/// (identified by a sibling `uninstall.exe`). Returns `None` for standalone/dev builds so NSIS
+/// falls back cleanly to its registered install directory without polluting dev folders.
+fn resolve_silent_install_dir(current_exe: &Path) -> Option<PathBuf> {
+    let parent = current_exe.parent()?;
+    if parent.join("uninstall.exe").is_file() {
+        Some(parent.to_path_buf())
+    } else {
+        None
+    }
+}
+
+/// Validates and normalizes an install directory for NSIS's unquoted trailing `/D=<path>` flag.
+fn sanitize_nsis_install_dir(dir: &Path) -> Result<String, String> {
+    if !dir.is_absolute() {
+        return Err("install directory must be an absolute path".to_string());
+    }
+    if dir
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err("install directory cannot contain parent traversal".to_string());
+    }
+    let raw = dir
+        .to_str()
+        .ok_or_else(|| "install directory is not valid UTF-8".to_string())?;
+    let trimmed = raw.trim().trim_end_matches(['\\', '/']);
+    if trimmed.len() <= 2 {
+        return Err("refusing to target a drive root for silent update".to_string());
+    }
+    if trimmed.contains('"') || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f) {
+        return Err("install directory contains forbidden characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn launch_silent_updater(path: &Path, install_dir: Option<&Path>) -> Result<(), String> {
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt as _;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
         let mut cmd = std::process::Command::new(path);
-        if silent {
-            cmd.arg("/S");
+        // NSIS silent update flags supported directly by Tauri v2's generated installer.nsi:
+        // - /S: completely silent (zero wizard pages, zero dialogs)
+        // - /UPDATE: preserves shortcuts & autostart, skips uninstall/WebView2 prompts
+        // - /R: automatically relaunches Poolb Mail on `.onInstSuccess` via `RunAsUser`
+        cmd.arg("/S").arg("/UPDATE").arg("/R");
+        if let Some(dir) = install_dir {
+            // NSIS requires `/D=<path>` to be the final unquoted parameter, even with spaces.
+            let clean = sanitize_nsis_install_dir(dir)?;
+            cmd.raw_arg(format!("/D={clean}"));
         }
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
         cmd.spawn()
-            .map_err(|e| format!("failed to launch installer: {e}"))?;
+            .map_err(|e| format!("failed to launch silent updater: {e}"))?;
         Ok(())
     }
     #[cfg(not(windows))]
     {
-        let _ = (path, silent);
-        Err("Installer execution is only supported on Windows.".to_string())
+        let _ = (path, install_dir);
+        Err("Silent installer execution is only supported on Windows.".to_string())
     }
 }
 
@@ -1525,5 +2052,99 @@ mod tests {
             parse_manifest_result("0.1.0", UpdateChannel::Stable, manifest, Some(&pubkey_hex))
                 .is_err()
         );
+    }
+
+    #[test]
+    fn sanitize_nsis_dir_accepts_spaces_and_rejects_injection() {
+        assert_eq!(
+            sanitize_nsis_install_dir(Path::new(r"C:\Users\zando\AppData\Local\Poolb Mail\"))
+                .unwrap(),
+            r"C:\Users\zando\AppData\Local\Poolb Mail"
+        );
+        assert!(sanitize_nsis_install_dir(Path::new("relative\\dir")).is_err());
+        assert!(sanitize_nsis_install_dir(Path::new(r"C:\")).is_err());
+        assert!(sanitize_nsis_install_dir(Path::new(r#"C:\Bad"Dir"#)).is_err());
+        assert!(sanitize_nsis_install_dir(Path::new(r"C:\Users\..\Evil")).is_err());
+    }
+
+    #[test]
+    fn reconcile_restores_newer_staged_and_cleans_up_after_upgrade() {
+        let base = std::env::temp_dir().join(format!(
+            "poolb-updater-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let asset = "Poolb-Mail-1.1.0-x64-setup.exe";
+        let exe_path = base.join(asset);
+        let payload = b"fake-nsis-installer-payload";
+        std::fs::write(&exe_path, payload).unwrap();
+        let digest = sha256_hex(payload);
+
+        // 1. Staged update newer than 1.0.3 should be restored with canonical path inside `base`.
+        let staged = StagedUpdate {
+            version: "1.1.0".into(),
+            asset_name: asset.into(),
+            installer_path: r"C:\evil\ignored.exe".into(),
+            sha256: digest.clone(),
+            total_bytes: payload.len() as u64,
+            prepared_at: "2026-12-27T00:00:00Z".into(),
+        };
+        std::fs::write(
+            base.join(STAGED_META_FILE),
+            serde_json::to_vec(&staged).unwrap(),
+        )
+        .unwrap();
+
+        let (restored, recently) = reconcile_update_dir(&base, "1.0.3");
+        let restored = restored.expect("should restore newer staged update");
+        assert_eq!(restored.version, "1.1.0");
+        assert_eq!(restored.installer_path, exe_path.to_string_lossy());
+        assert!(recently.is_none());
+
+        // 2. After upgrade to 1.1.0 with applied.json, installer is deleted and toast info emitted.
+        let marker = AppliedUpdateMarker {
+            from_version: "1.0.3".into(),
+            to_version: "1.1.0".into(),
+            asset_name: asset.into(),
+        };
+        std::fs::write(
+            base.join(APPLIED_MARKER_FILE),
+            serde_json::to_vec(&marker).unwrap(),
+        )
+        .unwrap();
+
+        let (after_staged, after_recent) = reconcile_update_dir(&base, "1.1.0");
+        assert!(after_staged.is_none());
+        let recent = after_recent.expect("should report recently updated");
+        assert_eq!(recent.from_version, "1.0.3");
+        assert_eq!(recent.to_version, "1.1.0");
+        assert!(!exe_path.exists(), "installer should be cleaned up post-upgrade");
+        assert!(!base.join(STAGED_META_FILE).exists());
+        assert!(!base.join(APPLIED_MARKER_FILE).exists());
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn resolve_install_dir_requires_sibling_uninstaller() {
+        let base = std::env::temp_dir().join(format!(
+            "poolb-install-dir-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let exe = base.join("poolb-desktop.exe");
+        std::fs::write(&exe, b"exe").unwrap();
+
+        // Standalone folder (no uninstall.exe) -> None.
+        assert!(resolve_silent_install_dir(&exe).is_none());
+
+        // Installed folder (has uninstall.exe) -> Some(base).
+        std::fs::write(base.join("uninstall.exe"), b"uninst").unwrap();
+        assert_eq!(resolve_silent_install_dir(&exe), Some(base.clone()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
