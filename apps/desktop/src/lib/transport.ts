@@ -1885,7 +1885,7 @@ class MockTransport implements PoolbTransport {
     await delay(420);
     const channel: UpdateChannel = opts?.channel ?? this.settings.updates.channel ?? "stable";
     const isBeta = channel === "beta" || Boolean(opts?.includePrerelease);
-    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.3";
+    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.4";
     const assetName = `Poolb-Mail-${latestVersion}-x64-setup.exe`;
     const result: UpdateCheckResult = {
       status: "update_available",
