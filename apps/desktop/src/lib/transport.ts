@@ -1886,7 +1886,7 @@ class MockTransport implements PoolbTransport {
     await delay(420);
     const channel: UpdateChannel = opts?.channel ?? this.settings.updates.channel ?? "stable";
     const isBeta = channel === "beta" || Boolean(opts?.includePrerelease);
-    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.4";
+    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.5";
     const assetName = `Poolb-Mail-${latestVersion}-x64-setup.exe`;
     const result: UpdateCheckResult = {
       status: "update_available",
@@ -1933,7 +1933,7 @@ class MockTransport implements PoolbTransport {
     version?: string | null;
   }): Promise<StagedUpdateInfo> {
     const totalBytes = this.lastUpdateCheck?.assetSize ?? 23_400_000;
-    const version = opts.version ?? this.lastUpdateCheck?.latestVersion ?? "1.0.4";
+    const version = opts.version ?? this.lastUpdateCheck?.latestVersion ?? "1.0.5";
     const steps = [12, 29, 48, 67, 86, 100];
     for (const percent of steps) {
       await delay(140);
