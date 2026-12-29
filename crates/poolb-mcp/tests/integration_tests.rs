@@ -652,7 +652,7 @@ async fn mcp_streamable_http_security_permissions_audit_and_stdio_bridge() {
     let bearer = token.expose_secret().to_string();
     let client = reqwest::Client::new();
 
-    // 2. Origin rejection (anti-DNS-rebinding) -> HTTP 403 + DeniedOrigin audit
+    // 2. Origin rejection (anti-DNS-rebinding & sandboxed iframe Origin: null) -> HTTP 403 + DeniedOrigin audit
     let bad_origin = client
         .post(&status.endpoint_url)
         .header("Origin", "https://evil.example")
@@ -662,6 +662,16 @@ async fn mcp_streamable_http_security_permissions_audit_and_stdio_bridge() {
         .await
         .unwrap();
     assert_eq!(bad_origin.status(), reqwest::StatusCode::FORBIDDEN);
+
+    let null_origin = client
+        .post(&status.endpoint_url)
+        .header("Origin", "null")
+        .bearer_auth(&bearer)
+        .json(&json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(null_origin.status(), reqwest::StatusCode::FORBIDDEN);
 
     // 3. Missing / wrong Bearer token -> HTTP 401 + DeniedAuth audit
     let bad_auth = client

@@ -146,6 +146,10 @@ impl MxResolver for SystemMxResolver {
     async fn resolve_mx(&self, domain: &str) -> PoolbResult<Vec<MxRecord>> {
         let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
         if clean.is_empty()
+            || clean.len() > 253
+            || clean.starts_with('-')
+            || clean.ends_with('-')
+            || clean.contains("..")
             || !clean
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
@@ -164,12 +168,16 @@ impl MxResolver for SystemMxResolver {
 /// Queries MX records via native OS DNS resolver.
 #[cfg(windows)]
 fn query_mx_system(domain: &str) -> PoolbResult<Vec<MxRecord>> {
+    use std::os::windows::process::CommandExt;
     use std::process::Command;
 
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     // Invoke Windows' built-in nslookup safely with validated ASCII domain characters only
-    // (no shell interpretation) to avoid extra native FFI crates while keeping zero extra deps.
+    // (no shell interpretation and no console window flash).
     let output = Command::new("nslookup")
         .args(["-type=MX", domain])
+        .creation_flags(CREATE_NO_WINDOW)
         .output()
         .map_err(|e| PoolbError::Network(format!("failed to invoke DNS MX lookup: {e}")))?;
 
@@ -230,7 +238,7 @@ pub fn parse_nslookup_mx_output(stdout: &str) -> Vec<MxRecord> {
 }
 
 /// Provider registry offering presets, domain + MX detection, credential normalization,
-/// and OAuth2 endpoint resolution for all 8 supported mail providers.
+/// and OAuth2 endpoint resolution for all 9 supported mail providers.
 #[derive(Clone)]
 pub struct ProviderRegistry {
     mx_resolver: Arc<dyn MxResolver>,
@@ -261,7 +269,7 @@ impl ProviderRegistry {
         Self { mx_resolver }
     }
 
-    /// Returns static presets for all 8 supported providers.
+    /// Returns static presets for all 9 supported providers.
     #[must_use]
     pub fn all_presets() -> Vec<ProviderPreset> {
         MailProvider::all().into_iter().map(MailProvider::preset).collect()
@@ -281,7 +289,7 @@ impl ProviderRegistry {
     #[must_use]
     pub fn normalize_password(provider: MailProvider, raw: &str) -> String {
         match provider {
-            MailProvider::ICloud => raw.trim().to_string(),
+            MailProvider::ICloud | MailProvider::Resend => raw.trim().to_string(),
             MailProvider::Gmail
             | MailProvider::Yahoo
             | MailProvider::Aol

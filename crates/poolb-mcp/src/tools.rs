@@ -666,8 +666,8 @@ impl McpToolExecutor {
             "reply_to_email" => self.reply_to_email(args, visible_slice).await,
             "list_calendar_events" => self.list_calendar_events(args, visible_slice).await,
             "create_calendar_event" => self.create_calendar_event(args, visible_slice).await,
-            "update_calendar_event" => self.update_calendar_event(args).await,
-            "delete_calendar_event" => self.delete_calendar_event(args).await,
+            "update_calendar_event" => self.update_calendar_event(args, visible_slice).await,
+            "delete_calendar_event" => self.delete_calendar_event(args, visible_slice).await,
             "search_contacts" => self.search_contacts(args).await,
             "search_notes" => self.search_notes(args).await,
             "search_bookmarks" => self.search_bookmarks(args).await,
@@ -1145,7 +1145,7 @@ impl McpToolExecutor {
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string(),
-            html_body: body.replace('\n', "<br>"),
+            html_body: escape_html_for_mail(&body),
             plain_body: body,
             quote_html: None,
             quote_text: None,
@@ -1445,13 +1445,24 @@ impl McpToolExecutor {
         Ok(json!({ "event_id": event_id, "status": "created" }))
     }
 
-    async fn update_calendar_event(&self, args: &Value) -> PoolbResult<Value> {
+    async fn update_calendar_event(
+        &self,
+        args: &Value,
+        visible_accounts: &[AccountId],
+    ) -> PoolbResult<Value> {
         let event_id = require_str(args, "event_id")?.to_string();
         let mut ev = self
             .calendar_store
             .get_event(&event_id)
             .await?
             .ok_or_else(|| PoolbError::NotFound(format!("event {event_id}")))?;
+        if let Some(ref aid) = ev.account_id
+            && !visible_accounts.contains(aid)
+        {
+            return Err(PoolbError::PermissionDenied(
+                "Calendar event belongs to a hidden account.".to_string(),
+            ));
+        }
         if let Some(t) = args.get("title").and_then(Value::as_str) {
             ev.title = t.to_string();
         }
@@ -1472,8 +1483,20 @@ impl McpToolExecutor {
         Ok(json!({ "event_id": event_id, "status": "updated" }))
     }
 
-    async fn delete_calendar_event(&self, args: &Value) -> PoolbResult<Value> {
+    async fn delete_calendar_event(
+        &self,
+        args: &Value,
+        visible_accounts: &[AccountId],
+    ) -> PoolbResult<Value> {
         let event_id = require_str(args, "event_id")?.to_string();
+        if let Some(ev) = self.calendar_store.get_event(&event_id).await?
+            && let Some(ref aid) = ev.account_id
+            && !visible_accounts.contains(aid)
+        {
+            return Err(PoolbError::PermissionDenied(
+                "Calendar event belongs to a hidden account.".to_string(),
+            ));
+        }
         self.calendar_store.delete_event(&event_id).await?;
         Ok(json!({ "event_id": event_id, "status": "deleted" }))
     }
@@ -1679,7 +1702,7 @@ impl McpToolExecutor {
             cc,
             bcc,
             subject,
-            html_body: body.replace('\n', "<br>"),
+            html_body: escape_html_for_mail(&body),
             plain_body: body,
             in_reply_to: None,
             references: Vec::new(),
@@ -1807,6 +1830,16 @@ impl McpToolExecutor {
             .next()
             .ok_or_else(|| PoolbError::NotFound("no visible mail accounts".to_string()))
     }
+}
+
+fn escape_html_for_mail(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+        .replace("\r\n", "<br>")
+        .replace('\n', "<br>")
 }
 
 fn require_str<'a>(args: &'a Value, key: &str) -> PoolbResult<&'a str> {

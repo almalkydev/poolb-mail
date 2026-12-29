@@ -5,7 +5,7 @@ use ts_rs::TS;
 
 use super::common::{AccountId, CalendarId, SignatureId, TimestampMs, WorkspaceId};
 
-/// All 8 supported mail providers.
+/// All 9 supported mail providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum MailProvider {
@@ -19,13 +19,14 @@ pub enum MailProvider {
     Aol,
     Fastmail,
     Zoho,
+    Resend,
     #[default]
     Other,
 }
 
 impl MailProvider {
     #[must_use]
-    pub const fn all() -> [Self; 8] {
+    pub const fn all() -> [Self; 9] {
         [
             Self::Gmail,
             Self::Outlook,
@@ -34,6 +35,7 @@ impl MailProvider {
             Self::Aol,
             Self::Fastmail,
             Self::Zoho,
+            Self::Resend,
             Self::Other,
         ]
     }
@@ -48,6 +50,7 @@ impl MailProvider {
             Self::Aol => "AOL",
             Self::Fastmail => "Fastmail",
             Self::Zoho => "Zoho",
+            Self::Resend => "Resend",
             Self::Other => "Other",
         }
     }
@@ -189,6 +192,23 @@ impl MailProvider {
                     "https://accounts.zoho.com/home#security/security_pwd".to_string(),
                 ),
             },
+            Self::Resend => ProviderPreset {
+                provider: self,
+                display_name: "Resend".to_string(),
+                imap_host: String::new(),
+                imap_port: 993,
+                imap_tls: TlsMode::ImplicitTls,
+                smtp_host: "smtp.resend.com".to_string(),
+                smtp_port: 465,
+                smtp_tls: TlsMode::ImplicitTls,
+                default_auth_mode: AuthMode::ApiKey,
+                supported_auth_modes: vec![AuthMode::ApiKey],
+                auto_saves_sent: true,
+                supports_gmail_extensions: false,
+                supports_graph_fallback: false,
+                supports_jmap_aliases: false,
+                app_password_help_url: Some("https://resend.com/api-keys".to_string()),
+            },
             Self::Other => ProviderPreset {
                 provider: self,
                 display_name: "Other".to_string(),
@@ -238,6 +258,8 @@ impl MailProvider {
             Self::Fastmail
         } else if domain == "zoho.com" || domain.starts_with("zohomail.") {
             Self::Zoho
+        } else if domain == "resend.dev" || domain.ends_with(".resend.app") {
+            Self::Resend
         } else {
             Self::Other
         }
@@ -262,6 +284,7 @@ pub enum AuthMode {
     AppPassword,
     CustomImapSmtp,
     JmapToken,
+    ApiKey,
 }
 
 /// Static configuration defaults for a mail provider.

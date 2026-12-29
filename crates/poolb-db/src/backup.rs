@@ -41,6 +41,11 @@ const TAG_SQLITE_DB: u8 = 0x02;
 const TAG_CAS_BLOB: u8 = 0x03;
 const TAG_EOF: u8 = 0xFF;
 
+/// Upper safety limits during backup restore / legacy import to prevent archive-bomb DoS.
+const MAX_BACKUP_DB_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+const MAX_BACKUP_BLOB_COUNT: u64 = 100_000;
+const MAX_LEGACY_BLOOP_BACKUP_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Authenticated JSON manifest stored as entry 1 inside a `.poolbbackup` archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -469,6 +474,12 @@ impl PoolbDb {
                 }
                 TAG_SQLITE_DB => {
                     let len = read_exact_u64(&mut reader)?;
+                    if len > MAX_BACKUP_DB_BYTES {
+                        return Err(PoolbError::Crypto(format!(
+                            "backup SQLite database exceeds {} GiB safety limit",
+                            MAX_BACKUP_DB_BYTES / (1024 * 1024 * 1024)
+                        )));
+                    }
                     let mut out = BufWriter::with_capacity(64 * 1024, File::create(&staged_db_path)?);
                     let mut hasher = blake3::Hasher::new();
                     copy_exact_streaming(&mut reader, &mut out, len, Some(&mut hasher))?;
@@ -484,6 +495,11 @@ impl PoolbDb {
                     saw_db = true;
                 }
                 TAG_CAS_BLOB => {
+                    if restored_blobs >= MAX_BACKUP_BLOB_COUNT {
+                        return Err(PoolbError::Crypto(format!(
+                            "backup exceeds maximum CAS blob count ({MAX_BACKUP_BLOB_COUNT})"
+                        )));
+                    }
                     let hash_len = read_exact_u16(&mut reader)? as usize;
                     if hash_len != 64 {
                         return Err(PoolbError::Crypto(format!(
@@ -585,6 +601,13 @@ impl PoolbDb {
         source_path: impl AsRef<Path>,
         passphrase_or_recovery_key: Option<&str>,
     ) -> PoolbResult<BloopImportReport> {
+        let meta = fs::metadata(source_path.as_ref())?;
+        if meta.len() > MAX_LEGACY_BLOOP_BACKUP_BYTES {
+            return Err(PoolbError::InvalidInput(format!(
+                "legacy backup file exceeds {} MiB safety limit",
+                MAX_LEGACY_BLOOP_BACKUP_BYTES / (1024 * 1024)
+            )));
+        }
         let raw_bytes = fs::read(source_path.as_ref())?;
         let outer: serde_json::Value = serde_json::from_slice(&raw_bytes)?;
 
@@ -711,12 +734,17 @@ impl PoolbDb {
             report.notes_imported += 1;
         }
 
-        // Import bookmarks
+        // Import bookmarks (strictly sanitize URLs to public http/https to prevent javascript:/file:/SSRF)
         for bm in payload.bookmarks {
+            let safe_url = bm.url.and_then(|raw| {
+                poolb_core::ssrf::validate_outbound_url(raw.trim(), false)
+                    .ok()
+                    .map(|u| u.to_string())
+            });
             let b = Bookmark {
                 id: bm.id.unwrap_or_else(new_id),
                 title: bm.title,
-                url: bm.url,
+                url: safe_url,
                 excerpt: String::new(),
                 favicon_url: None,
                 email_ref: None,

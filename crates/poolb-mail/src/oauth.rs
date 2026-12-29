@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::{Query, State};
-use axum::http::header::{CONTENT_SECURITY_POLICY, REFERRER_POLICY};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::header::{CONTENT_SECURITY_POLICY, HOST, REFERRER_POLICY};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::get;
 use base64::Engine as _;
@@ -283,6 +283,15 @@ impl OAuthLoopbackServer {
     }
 }
 
+impl Drop for OAuthLoopbackServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        self.server_handle.abort();
+    }
+}
+
 fn build_authorize_url(
     config: &OAuthFlowConfig,
     redirect_uri: &str,
@@ -290,6 +299,13 @@ fn build_authorize_url(
 ) -> PoolbResult<String> {
     let mut url = Url::parse(&config.endpoints.authorize_url)
         .map_err(|e| PoolbError::InvalidInput(format!("invalid authorize URL: {e}")))?;
+    if config.ssrf_policy == SsrfPolicy::Strict {
+        poolb_core::ssrf::validate_outbound_url(url.as_str(), true)?;
+    } else if !matches!(url.scheme(), "http" | "https") {
+        return Err(PoolbError::InvalidInput(
+            "OAuth authorize URL must use http(s)".to_string(),
+        ));
+    }
 
     {
         let mut pairs = url.query_pairs_mut();
@@ -320,10 +336,33 @@ fn build_authorize_url(
     Ok(url.to_string())
 }
 
+fn is_loopback_host_header(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok());
+    }
+    let host_only = match trimmed.split_once(':') {
+        Some((h, port)) => {
+            if port.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => trimmed.as_str(),
+    };
+    matches!(host_only, "127.0.0.1" | "localhost")
+}
+
 async fn handle_oauth_callback(
     State(state): State<Arc<LoopbackState>>,
+    headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    if let Some(host_hdr) = headers.get(HOST)
+        && !host_hdr.to_str().ok().is_some_and(is_loopback_host_header)
+    {
+        return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
+    }
     let (status, html, outcome) = if let Some(err) = params.get("error") {
         let desc = params
             .get("error_description")

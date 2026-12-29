@@ -19,6 +19,23 @@ use super::{
     ToolChoice, is_local_url,
 };
 
+/// Maximum buffered SSE line bytes before rejecting a malformed/malicious upstream stream.
+const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum HTTP error body bytes buffered from an AI provider.
+const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+
+pub(crate) async fn read_bounded_error_text(mut resp: reqwest::Response) -> String {
+    let mut out = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let remain = MAX_ERROR_BODY_BYTES.saturating_sub(out.len());
+        if remain == 0 {
+            break;
+        }
+        out.extend_from_slice(&chunk[..chunk.len().min(remain)]);
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 #[derive(Debug, Default)]
 struct PendingToolCall {
     id: String,
@@ -79,7 +96,7 @@ pub async fn stream_openai_compat(
 
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        let err_body = response.text().await.unwrap_or_default();
+        let err_body = read_bounded_error_text(response).await;
         return Err(ProviderError::Http {
             status,
             message: extract_error_message(&err_body),
@@ -122,6 +139,11 @@ pub async fn stream_openai_compat(
         };
 
         let text_chunk = String::from_utf8_lossy(&next_chunk);
+        if line_buf.len().saturating_add(text_chunk.len()) > MAX_SSE_LINE_BYTES {
+            return Err(ProviderError::Internal(
+                "AI provider SSE event exceeded 2 MiB safety limit".to_string(),
+            ));
+        }
         line_buf.push_str(&text_chunk);
 
         while let Some(newline_pos) = line_buf.find('\n') {

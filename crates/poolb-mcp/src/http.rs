@@ -8,8 +8,10 @@
 //!   against `SecretVault` (`McpBearerToken` or `CliBearerToken`), returning HTTP `401` + `DeniedAuth` audit.
 //! - Enforces 40 MiB body limit, `POST` / `DELETE` / `405 Allow: POST, DELETE`.
 
+use std::collections::VecDeque;
 use std::net::{Ipv4Addr, SocketAddr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::extract::{DefaultBodyLimit, State};
@@ -33,6 +35,45 @@ use crate::server::{
 pub const DEFAULT_MCP_PORT: u16 = 47800;
 /// Maximum HTTP body size (40 MiB per `spec-ai.md` Section 7.1).
 pub const MAX_MCP_BODY_BYTES: usize = 40 * 1024 * 1024;
+/// Maximum failed bearer-auth attempts allowed per 60-second sliding window.
+const AUTH_FAILURE_LIMIT: usize = 15;
+const AUTH_FAILURE_WINDOW: Duration = Duration::from_secs(60);
+
+#[derive(Default)]
+struct AuthFailureLimiter {
+    failures: Mutex<VecDeque<Instant>>,
+}
+
+impl AuthFailureLimiter {
+    fn is_limited(&self) -> bool {
+        let now = Instant::now();
+        let Ok(mut guard) = self.failures.lock() else {
+            return false;
+        };
+        while let Some(&front) = guard.front() {
+            if now.duration_since(front) > AUTH_FAILURE_WINDOW {
+                guard.pop_front();
+            } else {
+                break;
+            }
+        }
+        guard.len() >= AUTH_FAILURE_LIMIT
+    }
+
+    fn record_failure(&self) {
+        let now = Instant::now();
+        if let Ok(mut guard) = self.failures.lock() {
+            while let Some(&front) = guard.front() {
+                if now.duration_since(front) > AUTH_FAILURE_WINDOW {
+                    guard.pop_front();
+                } else {
+                    break;
+                }
+            }
+            guard.push_back(now);
+        }
+    }
+}
 
 /// Type-safe loopback-only bind configuration. Non-loopback hosts are rejected at construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +139,7 @@ impl Drop for McpHttpHandle {
 struct HttpState {
     dispatcher: Arc<McpDispatcher>,
     secrets: Arc<dyn SecretVault>,
+    auth_limiter: Arc<AuthFailureLimiter>,
 }
 
 /// Builds the hardened `axum::Router` for `/mcp` and `/mcp/`.
@@ -108,6 +150,7 @@ pub fn build_mcp_router(
     let state = HttpState {
         dispatcher,
         secrets,
+        auth_limiter: Arc::new(AuthFailureLimiter::default()),
     };
     Router::new()
         .route("/mcp", any(handle_mcp_http))
@@ -165,10 +208,17 @@ async fn handle_mcp_http(
         .take(80)
         .collect::<String>();
 
-    // 1. Strict Host header validation (anti-DNS-rebinding)
-    if let Some(host_val) = headers.get(header::HOST).and_then(|v| v.to_str().ok())
-        && !is_allowed_loopback_host(host_val)
-    {
+    // 1. Strict Host header validation (anti-DNS-rebinding): require present, valid UTF-8,
+    //    strictly loopback Host header on every request.
+    let host_ok = match headers.get(header::HOST) {
+        Some(raw) => raw.to_str().ok().is_some_and(is_allowed_loopback_host),
+        None => false,
+    };
+    if !host_ok {
+        let host_desc = headers
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("<missing-or-invalid>");
         state
             .dispatcher
             .record_audit(
@@ -177,7 +227,7 @@ async fn handle_mcp_http(
                     client_name,
                 },
                 "http_host_check",
-                &format!("rejected Host: {host_val}"),
+                &format!("rejected Host: {host_desc}"),
                 McpAuditDecision::DeniedOrigin,
                 0,
             )
@@ -185,10 +235,31 @@ async fn handle_mcp_http(
         return (StatusCode::FORBIDDEN, "Forbidden host").into_response();
     }
 
-    // 2. Strict Origin header validation (anti-CSRF / anti-DNS-rebinding)
-    if let Some(origin_val) = headers.get(header::ORIGIN).and_then(|v| v.to_str().ok())
-        && !is_allowed_origin(origin_val)
-    {
+    // 2. Strict Origin header validation (anti-CSRF / anti-DNS-rebinding): reject non-UTF8,
+    //    `Origin: null` (sandboxed iframes), and any non-loopback origin.
+    if let Some(raw_origin) = headers.get(header::ORIGIN) {
+        let origin_ok = raw_origin.to_str().ok().is_some_and(is_allowed_origin);
+        if !origin_ok {
+            let origin_desc = raw_origin.to_str().unwrap_or("<non-utf8>");
+            state
+                .dispatcher
+                .record_audit(
+                    &McpRequestContext {
+                        source: McpAuditSource::McpHttp,
+                        client_name,
+                    },
+                    "http_origin_check",
+                    &format!("rejected Origin: {origin_desc}"),
+                    McpAuditDecision::DeniedOrigin,
+                    0,
+                )
+                .await;
+            return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
+        }
+    }
+
+    // 3. Sliding-window rate limiting + constant-time Bearer token verification
+    if state.auth_limiter.is_limited() {
         state
             .dispatcher
             .record_audit(
@@ -196,19 +267,24 @@ async fn handle_mcp_http(
                     source: McpAuditSource::McpHttp,
                     client_name,
                 },
-                "http_origin_check",
-                &format!("rejected Origin: {origin_val}"),
-                McpAuditDecision::DeniedOrigin,
+                "http_bearer_auth",
+                "rate-limited after repeated authentication failures",
+                McpAuditDecision::DeniedAuth,
                 0,
             )
             .await;
-        return (StatusCode::FORBIDDEN, "Forbidden origin").into_response();
+        return (
+            StatusCode::TOO_MANY_REQUESTS,
+            [(header::RETRY_AFTER, "60")],
+            "Too Many Requests",
+        )
+            .into_response();
     }
 
-    // 3. Constant-time Bearer token verification (MCP token or CLI token)
     let auth_source = match authenticate_bearer(&headers, &state.secrets).await {
         Some(src) => src,
         None => {
+            state.auth_limiter.record_failure();
             state
                 .dispatcher
                 .record_audit(
@@ -299,17 +375,26 @@ pub fn is_allowed_loopback_host(raw_host: &str) -> bool {
     matches!(host_only, "127.0.0.1" | "localhost")
 }
 
-/// Validates that an `Origin` header is either empty, `"null"`, or parses to a loopback host
-/// (`localhost`, `127.0.0.1`, `[::1]`).
+/// Validates that an `Origin` header is either empty (non-browser client) or parses to a
+/// loopback `http`/`https` host (`localhost`, `127.0.0.1`, `[::1]`).
+///
+/// Explicitly REJECTS `Origin: null` because any malicious web page can synthesize `Origin: null`
+/// via `<iframe sandbox="allow-scripts">`.
 #[must_use]
 pub fn is_allowed_origin(raw_origin: &str) -> bool {
     let trimmed = raw_origin.trim();
-    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+    if trimmed.is_empty() {
         return true;
+    }
+    if trimmed.eq_ignore_ascii_case("null") {
+        return false;
     }
     let Ok(parsed) = Url::parse(trimmed) else {
         return false;
     };
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return false;
+    }
     let Some(host) = parsed.host_str() else {
         return false;
     };
@@ -371,10 +456,21 @@ mod tests {
         assert!(!is_allowed_loopback_host("attacker.local:47800"));
 
         assert!(is_allowed_origin(""));
-        assert!(is_allowed_origin("null"));
+        assert!(!is_allowed_origin("null"));
         assert!(is_allowed_origin("http://localhost:3000"));
         assert!(is_allowed_origin("http://127.0.0.1:47800"));
         assert!(!is_allowed_origin("https://evil.example"));
         assert!(!is_allowed_origin("http://127.0.0.1.evil.example"));
+        assert!(!is_allowed_origin("file://localhost/etc/passwd"));
+    }
+
+    #[test]
+    fn auth_failure_limiter_blocks_after_threshold() {
+        let limiter = AuthFailureLimiter::default();
+        for _ in 0..AUTH_FAILURE_LIMIT {
+            assert!(!limiter.is_limited());
+            limiter.record_failure();
+        }
+        assert!(limiter.is_limited());
     }
 }

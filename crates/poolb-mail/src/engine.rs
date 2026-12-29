@@ -31,6 +31,7 @@ use crate::mime::{MimeParser, ParseContext, ParsedEmail};
 use crate::oauth::{OAuthFlowConfig, OAuthLoopbackServer, OAuthTokenManager};
 use crate::providers::{DetectedProviderConfig, ProviderRegistry};
 use crate::proxy::{BookmarkFetcher, BookmarkMetadata, ImageProxy, ProxiedImage};
+use crate::resend::{RESEND_SMTP_HOST, RESEND_SMTP_PORT, RESEND_SMTP_USERNAME, ResendClient};
 use crate::rules::{RuleExecutionOutcome, RulesEngine};
 use crate::sanitize::{HtmlSanitizer, SanitizeOptions, SanitizedEmailHtml};
 use crate::smtp::{MailDispatcher, OutboxWorker, OutgoingAttachment, SendOutcome, SmtpAuth, SmtpSender};
@@ -73,11 +74,13 @@ impl MailStores {
     }
 }
 
-/// Default production [`MailDispatcher`] routing sends through either Microsoft Graph
-/// `/me/sendMail` (for `use_graph` accounts) or pooled `SmtpSender`.
+/// Default production [`MailDispatcher`] routing sends through Microsoft Graph
+/// `/me/sendMail` (for `use_graph` accounts), Resend SMTP (`smtp.resend.com` with automatic
+/// HTTPS `POST /emails` fallback), or pooled `SmtpSender`.
 struct DefaultMailDispatcher {
     smtp: SmtpSender,
     graph: Arc<GraphMailClient>,
+    resend: Arc<ResendClient>,
     vault: Arc<dyn SecretVault>,
     oauth: OAuthTokenManager,
 }
@@ -120,6 +123,78 @@ impl MailDispatcher for DefaultMailDispatcher {
             };
         }
 
+        let from = EmailAddress::new(
+            account.email.clone(),
+            (!account.display_name.is_empty()).then(|| account.display_name.clone()),
+        );
+
+        if account.provider == MailProvider::Resend {
+            let api_key = match self
+                .vault
+                .get_secret(&SecretScope::MailPassword, &account.id)
+                .await
+            {
+                Ok(Some(key)) => key,
+                Ok(None) => {
+                    return SendOutcome::NotSent {
+                        error: "missing Resend API key in SecretVault".to_string(),
+                        retryable: false,
+                    };
+                }
+                Err(e) => {
+                    return SendOutcome::NotSent {
+                        error: e.to_string(),
+                        retryable: false,
+                    };
+                }
+            };
+            let smtp_host = if account.smtp_host.trim().is_empty() {
+                RESEND_SMTP_HOST
+            } else {
+                account.smtp_host.trim()
+            };
+            let smtp_port = if account.smtp_port == 0 {
+                RESEND_SMTP_PORT
+            } else {
+                account.smtp_port
+            };
+            let resend_auth = SmtpAuth::Password {
+                username: RESEND_SMTP_USERNAME.to_string(),
+                password: api_key.clone(),
+            };
+            let smtp_outcome = self
+                .smtp
+                .send_via_smtp(
+                    smtp_host,
+                    smtp_port,
+                    account.smtp_tls,
+                    &resend_auth,
+                    &from,
+                    entry,
+                    attachments,
+                )
+                .await;
+            if matches!(smtp_outcome, SendOutcome::Sent { .. } | SendOutcome::MaybeSent { .. }) {
+                return smtp_outcome;
+            }
+            // If SMTP failed before DATA (e.g. corporate firewall blocking port 465/587),
+            // transparently fall back to Resend's official HTTPS REST API (`POST /emails`).
+            if matches!(smtp_outcome, SendOutcome::NotSent { retryable: true, .. }) {
+                return match self
+                    .resend
+                    .send_email_api(&api_key, &from, entry, attachments)
+                    .await
+                {
+                    Ok(rfc_message_id) => SendOutcome::Sent { rfc_message_id },
+                    Err(e) => SendOutcome::NotSent {
+                        retryable: e.is_retryable(),
+                        error: e.to_string(),
+                    },
+                };
+            }
+            return smtp_outcome;
+        }
+
         let auth = match account.auth_mode {
             AuthMode::OAuth2Pkce => match self.oauth.get_valid_access_token(&account.id).await {
                 Ok(access_token) => SmtpAuth::XOAuth2 {
@@ -157,10 +232,6 @@ impl MailDispatcher for DefaultMailDispatcher {
             },
         };
 
-        let from = EmailAddress::new(
-            account.email.clone(),
-            (!account.display_name.is_empty()).then(|| account.display_name.clone()),
-        );
         self.smtp
             .send_via_smtp(
                 &account.smtp_host,
@@ -185,6 +256,7 @@ pub struct MailEngine {
     pub providers: ProviderRegistry,
     pub oauth: OAuthTokenManager,
     pub graph: Arc<GraphMailClient>,
+    pub resend: Arc<ResendClient>,
     pub jmap: JmapIdentityClient,
     pub smtp: SmtpSender,
     pub outbox: Arc<OutboxWorker>,
@@ -218,12 +290,14 @@ impl MailEngine {
         let providers = ProviderRegistry::new();
         let oauth = OAuthTokenManager::new(Arc::clone(&vault));
         let graph = Arc::new(GraphMailClient::new());
+        let resend = Arc::new(ResendClient::new());
         let jmap = JmapIdentityClient::fastmail();
         let smtp = SmtpSender::new();
 
         let dispatcher: Arc<dyn MailDispatcher> = Arc::new(DefaultMailDispatcher {
             smtp: smtp.clone(),
             graph: Arc::clone(&graph),
+            resend: Arc::clone(&resend),
             vault: Arc::clone(&vault),
             oauth: oauth.clone(),
         });
@@ -251,6 +325,7 @@ impl MailEngine {
             providers,
             oauth,
             graph,
+            resend,
             jmap,
             smtp,
             outbox,
@@ -382,10 +457,36 @@ impl MailEngine {
 
         let use_graph =
             req.provider == MailProvider::Outlook && req.auth_mode == AuthMode::OAuth2Pkce;
+        let is_resend = req.provider == MailProvider::Resend;
+        let effective_auth_mode = if is_resend {
+            AuthMode::ApiKey
+        } else {
+            req.auth_mode
+        };
+        let default_smtp_host = if is_resend {
+            RESEND_SMTP_HOST.to_string()
+        } else {
+            detected.smtp_host
+        };
+        let default_smtp_port = if is_resend {
+            RESEND_SMTP_PORT
+        } else {
+            detected.smtp_port
+        };
+        let resolved_smtp_port = req.smtp_port.unwrap_or(default_smtp_port);
+        let default_smtp_tls = if is_resend {
+            if matches!(resolved_smtp_port, 587 | 2587) {
+                poolb_core::TlsMode::StartTls
+            } else {
+                poolb_core::TlsMode::ImplicitTls
+            }
+        } else {
+            detected.smtp_tls
+        };
 
         let account = if let Some(mut prev) = existing {
             prev.provider = req.provider;
-            prev.auth_mode = req.auth_mode;
+            prev.auth_mode = effective_auth_mode;
             prev.use_graph = use_graph;
             if let Some(dn) = req.display_name.clone().filter(|s| !s.is_empty()) {
                 prev.display_name = dn;
@@ -393,10 +494,15 @@ impl MailEngine {
             if let Some(an) = req.account_name.clone().filter(|s| !s.is_empty()) {
                 prev.account_name = an;
             }
-            if let Some(u) = req.username.clone().filter(|s| !s.is_empty()) {
+            if is_resend {
+                prev.username = RESEND_SMTP_USERNAME.to_string();
+                prev.imap_host = String::new();
+            } else if let Some(u) = req.username.clone().filter(|s| !s.is_empty()) {
                 prev.username = u;
             }
-            if let Some(h) = req.imap_host.clone().filter(|s| !s.is_empty()) {
+            if !is_resend
+                && let Some(h) = req.imap_host.clone().filter(|s| !s.is_empty())
+            {
                 prev.imap_host = h;
             }
             if let Some(p) = req.imap_port {
@@ -407,12 +513,16 @@ impl MailEngine {
             }
             if let Some(h) = req.smtp_host.clone().filter(|s| !s.is_empty()) {
                 prev.smtp_host = h;
+            } else if is_resend {
+                prev.smtp_host = RESEND_SMTP_HOST.to_string();
             }
             if let Some(p) = req.smtp_port {
                 prev.smtp_port = p;
             }
             if let Some(t) = req.smtp_tls {
                 prev.smtp_tls = t;
+            } else if is_resend {
+                prev.smtp_tls = default_smtp_tls;
             }
             if req.oauth_client_id_override.is_some() {
                 prev.oauth_client_id_override = req.oauth_client_id_override.clone();
@@ -427,23 +537,41 @@ impl MailEngine {
             MailAccount {
                 id: account_id,
                 provider: req.provider,
-                auth_mode: req.auth_mode,
+                auth_mode: effective_auth_mode,
                 email: normalized_email.clone(),
                 display_name: req.display_name.clone().unwrap_or_default(),
                 account_name: req
                     .account_name
                     .clone()
-                    .unwrap_or_else(|| normalized_email.clone()),
-                username: req
-                    .username
-                    .clone()
-                    .unwrap_or_else(|| normalized_email.clone()),
-                imap_host: req.imap_host.clone().unwrap_or(detected.imap_host),
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| {
+                        if is_resend {
+                            "Resend".to_string()
+                        } else {
+                            normalized_email.clone()
+                        }
+                    }),
+                username: if is_resend {
+                    RESEND_SMTP_USERNAME.to_string()
+                } else {
+                    req.username
+                        .clone()
+                        .unwrap_or_else(|| normalized_email.clone())
+                },
+                imap_host: if is_resend {
+                    String::new()
+                } else {
+                    req.imap_host.clone().unwrap_or(detected.imap_host)
+                },
                 imap_port: req.imap_port.unwrap_or(detected.imap_port),
                 imap_tls: req.imap_tls.unwrap_or(detected.imap_tls),
-                smtp_host: req.smtp_host.clone().unwrap_or(detected.smtp_host),
-                smtp_port: req.smtp_port.unwrap_or(detected.smtp_port),
-                smtp_tls: req.smtp_tls.unwrap_or(detected.smtp_tls),
+                smtp_host: req
+                    .smtp_host
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(default_smtp_host),
+                smtp_port: resolved_smtp_port,
+                smtp_tls: req.smtp_tls.unwrap_or(default_smtp_tls),
                 use_graph,
                 oauth_client_id_override: req.oauth_client_id_override.clone(),
                 oauth_tenant_id_override: req.oauth_tenant_id_override.clone(),
@@ -471,12 +599,112 @@ impl MailEngine {
         Ok(account)
     }
 
-    /// Tests IMAP & SMTP connectivity for an account (with automatic Outlook Graph fallback detection).
+    /// Tests IMAP & SMTP connectivity for an account (with Resend API+SMTP & Outlook Graph handling).
     pub async fn test_account_connection(
         &self,
         account: &MailAccount,
         password_override: Option<SecretString>,
     ) -> TestAccountConnectionResponse {
+        if account.provider == MailProvider::Resend {
+            let api_key = match password_override {
+                Some(p) => p,
+                None => match self
+                    .vault
+                    .get_secret(&SecretScope::MailPassword, &account.id)
+                    .await
+                {
+                    Ok(Some(p)) => p,
+                    Ok(None) => {
+                        return TestAccountConnectionResponse {
+                            imap_ok: false,
+                            smtp_ok: false,
+                            graph_fallback: false,
+                            error: Some(
+                                "Please paste your Resend API key (starts with re_).".to_string(),
+                            ),
+                        };
+                    }
+                    Err(e) => {
+                        return TestAccountConnectionResponse {
+                            imap_ok: false,
+                            smtp_ok: false,
+                            graph_fallback: false,
+                            error: Some(e.to_string()),
+                        };
+                    }
+                },
+            };
+
+            let smtp_host = if account.smtp_host.trim().is_empty() {
+                RESEND_SMTP_HOST
+            } else {
+                account.smtp_host.trim()
+            };
+            let smtp_port = if account.smtp_port == 0 {
+                RESEND_SMTP_PORT
+            } else {
+                account.smtp_port
+            };
+            let smtp_auth = SmtpAuth::Password {
+                username: RESEND_SMTP_USERNAME.to_string(),
+                password: api_key.clone(),
+            };
+
+            let (api_res, smtp_res) = tokio::join!(
+                self.resend.verify_api_key(&api_key),
+                SmtpSender::test_connection(smtp_host, smtp_port, account.smtp_tls, &smtp_auth),
+            );
+
+            return match (api_res, smtp_res) {
+                (Err(PoolbError::Unauthorized(msg)), _) => TestAccountConnectionResponse {
+                    imap_ok: false,
+                    smtp_ok: false,
+                    graph_fallback: false,
+                    error: Some(msg),
+                },
+                (_, Ok(true)) => TestAccountConnectionResponse {
+                    imap_ok: true,
+                    smtp_ok: true,
+                    graph_fallback: false,
+                    error: None,
+                },
+                (Ok(cap), _) if cap.valid => TestAccountConnectionResponse {
+                    imap_ok: true,
+                    smtp_ok: true,
+                    graph_fallback: false,
+                    error: None,
+                },
+                (Err(api_err), Err(smtp_err)) => TestAccountConnectionResponse {
+                    imap_ok: false,
+                    smtp_ok: false,
+                    graph_fallback: false,
+                    error: Some(friendly_connection_error(
+                        MailProvider::Resend,
+                        "SMTP",
+                        &format!("{api_err}; {smtp_err}"),
+                    )),
+                },
+                (_, Ok(false)) => TestAccountConnectionResponse {
+                    imap_ok: false,
+                    smtp_ok: false,
+                    graph_fallback: false,
+                    error: Some(
+                        "Resend rejected this API key on smtp.resend.com. Verify your key starts with re_ at resend.com/api-keys.".to_string(),
+                    ),
+                },
+                (Ok(_), Err(e)) => TestAccountConnectionResponse {
+                    imap_ok: false,
+                    smtp_ok: false,
+                    graph_fallback: false,
+                    error: Some(friendly_connection_error(
+                        MailProvider::Resend,
+                        "SMTP",
+                        &e.to_string(),
+                    )),
+                },
+            };
+        }
+
         let (imap_auth, smtp_auth) = match account.auth_mode {
             AuthMode::OAuth2Pkce => match self.oauth.get_valid_access_token(&account.id).await {
                 Ok(token) => (
@@ -735,6 +963,7 @@ fn friendly_connection_error(provider: MailProvider, proto: &str, raw: &str) -> 
             MailProvider::Yahoo | MailProvider::Aol => format!("{} rejected sign-in. Generate an App Password in your account security settings instead of your normal password.", provider.display_name()),
             MailProvider::Fastmail => "Fastmail rejected sign-in. Create an App Password with IMAP + SMTP access in Settings -> Privacy & Security -> Integrations.".to_string(),
             MailProvider::Zoho => "Zoho rejected sign-in. Enable IMAP access in Zoho Mail settings and use an App-Specific Password if 2FA is active.".to_string(),
+            MailProvider::Resend => "Resend rejected this API key. Copy a valid key starting with re_ from resend.com/api-keys (SMTP username is always 'resend' on smtp.resend.com:465).".to_string(),
             MailProvider::Other => format!("{proto} rejected these credentials. Double-check your username, password, and server settings."),
         };
     }

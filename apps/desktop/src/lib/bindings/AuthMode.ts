@@ -3,4 +3,4 @@
 /**
  * Account authentication method.
  */
-export type AuthMode = "o_auth2_pkce" | "app_password" | "custom_imap_smtp" | "jmap_token";
+export type AuthMode = "o_auth2_pkce" | "app_password" | "custom_imap_smtp" | "jmap_token" | "api_key";

@@ -708,9 +708,11 @@ export const AccountsPanel: React.FC = () => {
             title="Incoming Server"
             right={
               <span style={{ fontSize: 12, fontFamily: "var(--font-mono)", opacity: 0.72 }}>
-                {selectedAccount.useGraph
-                  ? "Microsoft Graph v1.0 (HTTPS)"
-                  : `${selectedAccount.imapHost}:${selectedAccount.imapPort} (${selectedAccount.imapTls})`}
+                {selectedAccount.provider === "resend"
+                  ? "Resend REST API (api.resend.com)"
+                  : selectedAccount.useGraph
+                    ? "Microsoft Graph v1.0 (HTTPS)"
+                    : `${selectedAccount.imapHost}:${selectedAccount.imapPort} (${selectedAccount.imapTls})`}
               </span>
             }
           />
@@ -874,34 +876,36 @@ export const AccountsPanel: React.FC = () => {
           }
         >
           <div style={{ display: "flex", flexDirection: "column", gap: 10 }}>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 90px 130px", gap: 8 }}>
-              <div>
-                <div style={{ fontSize: 11.5, marginBottom: 4, opacity: 0.7 }}>IMAP Host</div>
-                <SettingsInput
-                  value={editImapHost}
-                  onChange={(e) => setEditImapHost(e.target.value)}
-                />
+            {selectedAccount.provider !== "resend" && (
+              <div style={{ display: "grid", gridTemplateColumns: "1fr 90px 130px", gap: 8 }}>
+                <div>
+                  <div style={{ fontSize: 11.5, marginBottom: 4, opacity: 0.7 }}>IMAP Host</div>
+                  <SettingsInput
+                    value={editImapHost}
+                    onChange={(e) => setEditImapHost(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <div style={{ fontSize: 11.5, marginBottom: 4, opacity: 0.7 }}>Port</div>
+                  <SettingsInput
+                    value={editImapPort}
+                    onChange={(e) => setEditImapPort(e.target.value)}
+                  />
+                </div>
+                <div>
+                  <div style={{ fontSize: 11.5, marginBottom: 4, opacity: 0.7 }}>TLS</div>
+                  <SettingsSelect<TlsMode>
+                    width="100%"
+                    value={editImapTls}
+                    options={[
+                      { value: "implicit_tls", label: "Implicit TLS" },
+                      { value: "start_tls", label: "STARTTLS" },
+                    ]}
+                    onChange={setEditImapTls}
+                  />
+                </div>
               </div>
-              <div>
-                <div style={{ fontSize: 11.5, marginBottom: 4, opacity: 0.7 }}>Port</div>
-                <SettingsInput
-                  value={editImapPort}
-                  onChange={(e) => setEditImapPort(e.target.value)}
-                />
-              </div>
-              <div>
-                <div style={{ fontSize: 11.5, marginBottom: 4, opacity: 0.7 }}>TLS</div>
-                <SettingsSelect<TlsMode>
-                  width="100%"
-                  value={editImapTls}
-                  options={[
-                    { value: "implicit_tls", label: "Implicit TLS" },
-                    { value: "start_tls", label: "STARTTLS" },
-                  ]}
-                  onChange={setEditImapTls}
-                />
-              </div>
-            </div>
+            )}
             <div style={{ display: "grid", gridTemplateColumns: "1fr 90px 130px", gap: 8 }}>
               <div>
                 <div style={{ fontSize: 11.5, marginBottom: 4, opacity: 0.7 }}>SMTP Host</div>
@@ -931,7 +935,9 @@ export const AccountsPanel: React.FC = () => {
               </div>
             </div>
             <div>
-              <div style={{ fontSize: 11.5, marginBottom: 4, opacity: 0.7 }}>Username</div>
+              <div style={{ fontSize: 11.5, marginBottom: 4, opacity: 0.7 }}>
+                {selectedAccount.provider === "resend" ? "SMTP Username (Resend uses 'resend')" : "Username"}
+              </div>
               <SettingsInput
                 value={editUsername}
                 onChange={(e) => setEditUsername(e.target.value)}
@@ -939,12 +945,14 @@ export const AccountsPanel: React.FC = () => {
             </div>
             <div>
               <div style={{ fontSize: 11.5, marginBottom: 4, opacity: 0.7 }}>
-                New App Password (leave blank to keep existing)
+                {selectedAccount.provider === "resend"
+                  ? "New Resend API Key (leave blank to keep existing)"
+                  : "New App Password (leave blank to keep existing)"}
               </div>
               <SettingsPasswordInput
                 value={editPassword}
                 onChange={setEditPassword}
-                placeholder="••••••••••••••••"
+                placeholder={selectedAccount.provider === "resend" ? "re_••••••••••••••••" : "••••••••••••••••"}
               />
             </div>
           </div>

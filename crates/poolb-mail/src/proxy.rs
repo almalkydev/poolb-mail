@@ -231,7 +231,12 @@ impl BookmarkFetcher {
             .captures(&html)
             .and_then(|c| c.get(1))
             .and_then(|m| final_url.join(m.as_str().trim()).ok())
-            .filter(|u| matches!(u.scheme(), "http" | "https"))
+            .filter(|u| match self.ssrf_policy {
+                SsrfPolicy::Strict => {
+                    poolb_core::ssrf::validate_outbound_url(u.as_str(), false).is_ok()
+                }
+                SsrfPolicy::AllowLoopbackForTesting => matches!(u.scheme(), "http" | "https"),
+            })
             .map(|u| u.to_string());
 
         Ok(BookmarkMetadata {

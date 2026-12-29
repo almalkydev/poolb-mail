@@ -28,10 +28,11 @@ const PROVIDER_ORDER: MailProvider[] = [
   "aol",
   "fastmail",
   "zoho",
+  "resend",
   "other",
 ];
 
-type LoginMethod = "app_password" | "oauth";
+type LoginMethod = "app_password" | "oauth" | "api_key";
 
 const PROVIDER_GUIDES: Record<
   MailProvider,
@@ -105,6 +106,14 @@ const PROVIDER_GUIDES: Record<
     appPasswordHint:
       "Enable IMAP in Zoho Mail settings, generate an App-Specific Password, and poolb auto-detects your regional datacenter (US/EU/IN/AU).",
     defaultMethod: "app_password",
+    supportsOAuth: false,
+  },
+  resend: {
+    appPasswordUrl: "https://resend.com/api-keys",
+    appPasswordLabel: "Open Resend API Keys",
+    appPasswordHint:
+      "Connect with your Resend API key (starts with re_). Sends directly via smtp.resend.com:465 (TLS, username 'resend'); full-access keys also sync your Received & Sent emails via api.resend.com.",
+    defaultMethod: "api_key",
     supportsOAuth: false,
   },
   other: {
@@ -296,37 +305,59 @@ export const AccountSheet: React.FC = () => {
     }
 
     if (!email.trim().includes("@")) {
-      triggerError("Please enter a valid email address.");
+      triggerError(
+        selected === "resend"
+          ? "Please enter your verified Resend From email address (e.g. hello@yourdomain.com or onboarding@resend.dev)."
+          : "Please enter a valid email address."
+      );
       return;
     }
     if (!password.trim()) {
-      triggerError("Please paste your app password.");
+      triggerError(
+        selected === "resend"
+          ? "Please paste your Resend API key (starts with re_)."
+          : "Please paste your app password."
+      );
       return;
     }
 
+    const isResend = selected === "resend";
+    const resendSmtpTls =
+      smtpPort === 587 || smtpPort === 2587 ? ("start_tls" as const) : ("implicit_tls" as const);
+
     setBusy(true);
-    setStatusMsg({ kind: "info", text: "Verifying IMAP & SMTP connection…" });
+    setStatusMsg({
+      kind: "info",
+      text: isResend
+        ? "Verifying Resend API key & smtp.resend.com connection…"
+        : "Verifying IMAP & SMTP connection…",
+    });
     try {
       const req = {
         provider: selected,
-        authMode: "app_password" as const,
+        authMode: isResend ? ("api_key" as const) : ("app_password" as const),
         email: email.trim(),
         displayName: displayName.trim() || null,
         accountName: activePreset?.displayName ?? null,
-        username: email.trim(),
-        password: password.replace(/[\r\n]/g, ""),
-        imapHost: imapHost.trim() || null,
+        username: isResend ? "resend" : email.trim(),
+        password: password.replace(/[\r\n]/g, "").trim(),
+        imapHost: isResend ? "" : imapHost.trim() || null,
         imapPort,
         imapTls: activePreset?.imapTls ?? ("implicit_tls" as const),
-        smtpHost: smtpHost.trim() || null,
-        smtpPort,
-        smtpTls: activePreset?.smtpTls ?? ("start_tls" as const),
+        smtpHost: smtpHost.trim() || (isResend ? "smtp.resend.com" : null),
+        smtpPort: smtpPort || (isResend ? 465 : 465),
+        smtpTls: isResend ? resendSmtpTls : (activePreset?.smtpTls ?? ("start_tls" as const)),
         oauthClientIdOverride: null,
         oauthTenantIdOverride: null,
       };
       const test = await transport.testAccountConnection(req);
       if (!test.imapOk || !test.smtpOk) {
-        triggerError(test.error ?? "Could not verify IMAP/SMTP connection.");
+        triggerError(
+          test.error ??
+            (isResend
+              ? "Could not verify your Resend API key."
+              : "Could not verify IMAP/SMTP connection.")
+        );
         return;
       }
       await transport.addAccount(req);
@@ -410,9 +441,9 @@ export const AccountSheet: React.FC = () => {
             </div>
 
             <p className="mt-5 text-[11.5px] leading-relaxed text-[var(--text-secondary)]">
-              Sign in with an app password (works immediately with 2FA) or OAuth2 PKCE in your
-              browser for Gmail and Outlook. All credentials stay encrypted in Windows Credential
-              Manager on this PC.
+              Sign in with an app password, a Resend API key, or OAuth2 PKCE in your browser for
+              Gmail and Outlook. All credentials stay encrypted in Windows Credential Manager on
+              this PC.
             </p>
           </div>
         ) : (
@@ -490,7 +521,7 @@ export const AccountSheet: React.FC = () => {
                   <p className="leading-relaxed">
                     {method === "oauth" ? guide.oauthHint : guide.appPasswordHint}
                   </p>
-                  {method === "app_password" && guide.appPasswordUrl && (
+                  {(method === "app_password" || method === "api_key") && guide.appPasswordUrl && (
                     <a
                       href={guide.appPasswordUrl}
                       target="_blank"
@@ -523,7 +554,9 @@ export const AccountSheet: React.FC = () => {
             <div className="space-y-2.5">
               <label className="block">
                 <span className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">
-                  Email address {method === "oauth" ? "(optional hint)" : ""}
+                  {selected === "resend"
+                    ? "Verified From email address"
+                    : `Email address ${method === "oauth" ? "(optional hint)" : ""}`}
                 </span>
                 <div className="flex h-[38px] items-center gap-2 rounded-[10px] border border-[var(--border-separator)] bg-[var(--surface-input)] px-3 focus-within:border-[var(--accent)]">
                   <Mail size={14} className="text-[var(--text-tertiary)] shrink-0" />
@@ -533,7 +566,11 @@ export const AccountSheet: React.FC = () => {
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
                     onBlur={() => void handleEmailBlur()}
-                    placeholder={`you@${selected === "gmail" ? "gmail.com" : selected === "outlook" ? "outlook.com" : "example.com"}`}
+                    placeholder={
+                      selected === "resend"
+                        ? "you@yourdomain.com (or onboarding@resend.dev)"
+                        : `you@${selected === "gmail" ? "gmail.com" : selected === "outlook" ? "outlook.com" : "example.com"}`
+                    }
                     className="w-full bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
                   />
                 </div>
@@ -596,23 +633,34 @@ export const AccountSheet: React.FC = () => {
 
                   <label className="block">
                     <span className="mb-1 block text-[11.5px] font-medium text-[var(--text-secondary)]">
-                      App Password
+                      {selected === "resend" ? "Resend API Key" : "App Password"}
                     </span>
                     <div className="flex h-[38px] items-center gap-2 rounded-[10px] border border-[var(--border-separator)] bg-[var(--surface-input)] px-3 focus-within:border-[var(--accent)]">
-                      <Lock size={14} className="text-[var(--text-tertiary)] shrink-0" />
+                      {selected === "resend" ? (
+                        <KeyRound size={14} className="text-[var(--text-tertiary)] shrink-0" />
+                      ) : (
+                        <Lock size={14} className="text-[var(--text-tertiary)] shrink-0" />
+                      )}
                       <input
                         type={showPassword ? "text" : "password"}
                         value={password}
                         onChange={(e) => setPassword(e.target.value.replace(/[\r\n]/g, ""))}
                         placeholder={
-                          selected === "i_cloud" ? "xxxx-xxxx-xxxx-xxxx" : "Paste 16-char app password"
+                          selected === "resend"
+                            ? "re_123456789_..."
+                            : selected === "i_cloud"
+                              ? "xxxx-xxxx-xxxx-xxxx"
+                              : "Paste 16-char app password"
                         }
                         autoComplete="off"
-                        className="w-full bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none"
+                        className={cn(
+                          "w-full bg-transparent text-[13px] text-[var(--text-primary)] placeholder:text-[var(--text-tertiary)] focus:outline-none",
+                          selected === "resend" && "font-mono text-[12px]"
+                        )}
                       />
                       <button
                         type="button"
-                        aria-label={showPassword ? "Hide password" : "Show password"}
+                        aria-label={showPassword ? "Hide key" : "Show key"}
                         onClick={() => setShowPassword((v) => !v)}
                         className="text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                       >
@@ -630,10 +678,41 @@ export const AccountSheet: React.FC = () => {
                       size={13}
                       className={cn("transition-transform", showServerFields && "rotate-180")}
                     />
-                    <span>IMAP &amp; SMTP server settings</span>
+                    <span>
+                      {selected === "resend"
+                        ? "Resend SMTP & API server settings"
+                        : "IMAP & SMTP server settings"}
+                    </span>
                   </button>
 
-                  {showServerFields && (
+                  {showServerFields && selected === "resend" && (
+                    <div className="space-y-2 rounded-[10px] border border-[var(--border-separator)] bg-[var(--surface-settings-card)] p-3 text-[12px]">
+                      <div className="grid grid-cols-3 gap-2">
+                        <input
+                          type="text"
+                          value={smtpHost}
+                          onChange={(e) => setSmtpHost(e.target.value)}
+                          placeholder="smtp.resend.com"
+                          className="col-span-2 h-[32px] rounded-[7px] bg-[var(--surface-input)] px-2.5 font-mono text-[11.5px] focus:outline-none"
+                        />
+                        <input
+                          type="number"
+                          value={smtpPort}
+                          onChange={(e) => setSmtpPort(Number(e.target.value))}
+                          className="h-[32px] rounded-[7px] bg-[var(--surface-input)] px-2.5 font-mono text-[11.5px] focus:outline-none"
+                        />
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-[var(--text-secondary)]">
+                        <span>
+                          SMTP user: <code className="text-[var(--text-primary)]">resend</code> ·
+                          Ports: 465 (TLS), 587 (STARTTLS), 2465, 2587
+                        </span>
+                        <span>REST Sync: api.resend.com</span>
+                      </div>
+                    </div>
+                  )}
+
+                  {showServerFields && selected !== "resend" && (
                     <div className="grid grid-cols-3 gap-2 rounded-[10px] border border-[var(--border-separator)] bg-[var(--surface-settings-card)] p-3 text-[12px]">
                       <input
                         type="text"

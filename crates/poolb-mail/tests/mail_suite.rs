@@ -897,7 +897,7 @@ impl MxResolver for MockMxResolver {
 
 #[tokio::test]
 async fn provider_registry_presets_normalization_and_zoho_mx_discovery() {
-    assert_eq!(ProviderRegistry::all_presets().len(), 8);
+    assert_eq!(ProviderRegistry::all_presets().len(), 9);
 
     // iCloud preserves hyphens; Gmail strips whitespace
     assert_eq!(
@@ -1820,23 +1820,272 @@ async fn lan_sync_x25519_chacha20poly1305_sas_and_mail_engine_facade() {
         signatures: vec![],
         app_passwords: vec![("acc1".into(), "abcd-efgh-ijkl-mnop".into())],
     };
-    let mut sealed = sess_a.seal_envelope(&env).unwrap();
+    let sealed = sess_a.seal_envelope(&env).unwrap();
     let opened = sess_b.open_envelope(&sealed).unwrap();
     assert_eq!(opened.sender_device_id, "dev-a");
     assert_eq!(opened.accounts.len(), 1);
 
-    // Tampering with ciphertext MUST fail authentication!
-    let last = sealed.len() - 1;
-    sealed[last] ^= 0xFF;
+    // Replaying an already-accepted frame MUST fail monotonic counter replay check!
     assert!(sess_b.open_envelope(&sealed).is_err());
+
+    // Tampering with ciphertext MUST fail authentication!
+    let mut second = sess_a.seal_envelope(&env).unwrap();
+    let last = second.len() - 1;
+    second[last] ^= 0xFF;
+    assert!(sess_b.open_envelope(&second).is_err());
+
+    // Expired pairing QR payloads MUST be rejected!
+    let mut expired_qr = qr_a.clone();
+    expired_qr.expires_at = now_ms() - 60_000;
+    let expired_str = expired_qr.encode_qr().unwrap();
+    assert!(PairingQrPayload::decode_qr(&expired_str).is_err());
 
     // MailEngine facade smoke test
     let store = Arc::new(MockStore::default());
     let vault = Arc::new(InMemorySecretVault::new());
     let events = Arc::new(InMemoryEventBus::new());
     let engine = MailEngine::from_unified(store, vault, events);
-    assert_eq!(engine.provider_presets().len(), 8);
+    assert_eq!(engine.provider_presets().len(), 9);
     let _cal = CalendarSyncClient::new(Arc::clone(&engine.stores.calendar), Arc::clone(&engine.graph));
     let _stores_check = MailStores::from_unified(Arc::new(MockStore::default()));
     engine.shutdown();
+}
+
+#[test]
+fn security_hardening_attachment_paths_and_css_escaping() {
+    use poolb_mail::smtp::validate_outgoing_attachment_path;
+
+    // UNC / device paths blocked
+    assert!(validate_outgoing_attachment_path(r"\\attacker.example\share\a.txt", &[]).is_err());
+    assert!(validate_outgoing_attachment_path(r"\\.\PhysicalDrive0", &[]).is_err());
+
+    // Create temp directory with a normal file and a simulated Poolb data dir
+    let dir = std::env::temp_dir().join(format!("poolb-sec-test-{}", poolb_core::new_id()));
+    let data_dir = dir.join("appdata");
+    std::fs::create_dir_all(&data_dir).unwrap();
+    let ok_file = dir.join("report.txt");
+    let db_file = data_dir.join("poolb.db");
+    let inside_data = data_dir.join("notes.txt");
+    std::fs::write(&ok_file, b"quarterly summary").unwrap();
+    std::fs::write(&db_file, b"sqlite").unwrap();
+    std::fs::write(&inside_data, b"internal").unwrap();
+
+    assert!(validate_outgoing_attachment_path(ok_file.to_str().unwrap(), &[data_dir.clone()]).is_ok());
+    assert!(validate_outgoing_attachment_path(db_file.to_str().unwrap(), &[]).is_err());
+    assert!(validate_outgoing_attachment_path(inside_data.to_str().unwrap(), &[data_dir.clone()]).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // Sanitizer blocks CSS backslash escapes, absolute overlays, z-index, and encodes cid paths
+    let sanitizer = HtmlSanitizer::new();
+    let res = sanitizer.sanitize(
+        r#"<div style="color:red; background-color: u\72 l(https://evil.test/x)">hi</div><img src="cid:logo/../../secret?x=1">"#,
+        &SanitizeOptions {
+            message_id: Some("m1".into()),
+            ..SanitizeOptions::default()
+        },
+    );
+    assert!(!res.html.contains(r"u\72"));
+    assert!(res.html.contains("poolb-cid://m1/logo%2F..%2F..%2Fsecret%3Fx%3D1"));
+}
+
+#[tokio::test]
+async fn resend_provider_preset_account_and_rest_api_flow() {
+    use poolb_core::ipc::AddAccountRequest;
+    use poolb_core::{SecretScope, SecretVault};
+    use poolb_mail::{RESEND_SMTP_HOST, RESEND_SMTP_PORT, RESEND_SMTP_USERNAME, ResendClient};
+
+    // 1. Official Resend preset verification
+    let preset = MailProvider::Resend.preset();
+    assert_eq!(preset.smtp_host, RESEND_SMTP_HOST);
+    assert_eq!(preset.smtp_port, RESEND_SMTP_PORT);
+    assert_eq!(preset.smtp_tls, TlsMode::ImplicitTls);
+    assert_eq!(preset.default_auth_mode, AuthMode::ApiKey);
+    assert!(preset.auto_saves_sent);
+
+    // 2. MailEngine::add_account normalizes Resend username="resend" & stores API key in vault
+    let store = Arc::new(MockStore::default());
+    let vault: Arc<dyn SecretVault> = Arc::new(InMemorySecretVault::new());
+    let events = Arc::new(InMemoryEventBus::new());
+    let engine = MailEngine::from_unified(store, Arc::clone(&vault), events);
+    let added = engine
+        .add_account(&AddAccountRequest {
+            provider: MailProvider::Resend,
+            auth_mode: AuthMode::ApiKey,
+            email: "hello@acme.dev".into(),
+            display_name: Some("Acme".into()),
+            account_name: Some("Resend".into()),
+            username: Some("hello@acme.dev".into()),
+            password: Some("  re_test_1234567890abcdef  ".into()),
+            imap_host: None,
+            imap_port: None,
+            imap_tls: None,
+            smtp_host: None,
+            smtp_port: None,
+            smtp_tls: None,
+            oauth_client_id_override: None,
+            oauth_tenant_id_override: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(added.provider, MailProvider::Resend);
+    assert_eq!(added.auth_mode, AuthMode::ApiKey);
+    assert_eq!(added.username, RESEND_SMTP_USERNAME);
+    assert_eq!(added.smtp_host, RESEND_SMTP_HOST);
+    assert_eq!(added.smtp_port, RESEND_SMTP_PORT);
+    assert!(added.imap_host.is_empty());
+    let stored = vault
+        .get_secret(&SecretScope::MailPassword, &added.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(secrecy::ExposeSecret::expose_secret(&stored), "re_test_1234567890abcdef");
+    engine.shutdown();
+
+    // 3. Mock Resend REST API verifying full-access key, sending-only key, invalid key, sync & send
+    let app = Router::new()
+        .route(
+            "/domains",
+            get(|headers: axum::http::HeaderMap| async move {
+                let auth = headers
+                    .get(axum::http::header::AUTHORIZATION)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                if auth == "Bearer re_full_access_key_123456" {
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "data": [{ "name": "acme.dev", "status": "verified" }]
+                        })),
+                    )
+                } else if auth == "Bearer re_send_only_key_123456" {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "message": "This API key is restricted to only send emails"
+                        })),
+                    )
+                } else {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        Json(serde_json::json!({ "message": "API key is invalid" })),
+                    )
+                }
+            }),
+        )
+        .route(
+            "/emails/receiving",
+            get(|| async {
+                Json(serde_json::json!({
+                    "data": [{
+                        "id": "rec_001",
+                        "from": "Alice <alice@partner.dev>",
+                        "to": ["hello@acme.dev"],
+                        "subject": "Welcome to Resend",
+                        "created_at": "2026-04-08T14:32:10Z"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/emails/receiving/rec_001",
+            get(|| async {
+                Json(serde_json::json!({
+                    "id": "rec_001",
+                    "from": "Alice <alice@partner.dev>",
+                    "to": ["hello@acme.dev"],
+                    "subject": "Welcome to Resend",
+                    "html": "<p>Hello!</p><script>alert(1)</script>",
+                    "text": "Hello!",
+                    "created_at": "2026-04-08T14:32:10Z"
+                }))
+            }),
+        )
+        .route(
+            "/emails",
+            post(|| async {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({ "id": "sent_999" })),
+                )
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = ResendClient::with_base_url_and_policy(
+        format!("http://127.0.0.1:{}", addr.port()),
+        SsrfPolicy::AllowLoopbackForTesting,
+    );
+
+    let full_key = secrecy::SecretString::from("re_full_access_key_123456".to_string());
+    let send_only_key = secrecy::SecretString::from("re_send_only_key_123456".to_string());
+    let bad_key = secrecy::SecretString::from("re_invalid_key".to_string());
+
+    let cap_full = client.verify_api_key(&full_key).await.unwrap();
+    assert!(cap_full.valid && cap_full.full_access);
+    assert_eq!(cap_full.verified_domains, vec!["acme.dev"]);
+
+    let cap_send = client.verify_api_key(&send_only_key).await.unwrap();
+    assert!(cap_send.valid && !cap_send.full_access);
+
+    assert!(client.verify_api_key(&bad_key).await.is_err());
+
+    let received = client.list_received_emails(&full_key, 10).await.unwrap();
+    assert_eq!(received.len(), 1);
+    let detail = client.get_received_email(&full_key, "rec_001").await.unwrap();
+    let msg = client.to_poolb_message(
+        &detail,
+        &added.id,
+        &"inbox".to_string(),
+        false,
+        &SanitizeOptions::default(),
+    );
+    assert_eq!(msg.subject, "Welcome to Resend");
+    assert!(!msg.sanitized_html.as_deref().unwrap_or("").contains("<script"));
+
+    let outbox_entry = OutboxEntry {
+        id: "ob1".into(),
+        account_id: added.id.clone(),
+        alias_id: None,
+        draft_id: None,
+        status: OutboxStatus::Sending,
+        undo_until: None,
+        scheduled_at: None,
+        send_at: now_ms(),
+        attempts: 1,
+        last_attempt_at: None,
+        failure_reason: None,
+        reopens_compose: false,
+        to: vec![EmailAddress::new("bob@example.com", None)],
+        cc: vec![],
+        bcc: vec![],
+        subject: "API Fallback Test".into(),
+        html_body: "<p>Hi Bob</p>".into(),
+        plain_body: "Hi Bob".into(),
+        in_reply_to: None,
+        references: vec![],
+        answering_message_id: None,
+        attachments: vec![],
+        created_at: now_ms(),
+        updated_at: now_ms(),
+    };
+    let sent_id = client
+        .send_email_api(
+            &full_key,
+            &EmailAddress::new("hello@acme.dev", Some("Acme".into())),
+            &outbox_entry,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent_id, "<resend-sent_999@resend.dev>");
+
+    srv.abort();
 }

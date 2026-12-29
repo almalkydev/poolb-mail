@@ -195,12 +195,52 @@ export interface BuildEmailDocOptions {
   allowRemoteImages: boolean;
 }
 
+function isSafeRemoteImageUrl(raw: string): boolean {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== "https:" && u.protocol !== "http:") return false;
+    if (u.username || u.password) return false;
+    const h = u.hostname.toLowerCase();
+    if (
+      !h ||
+      h === "localhost" ||
+      h.endsWith(".localhost") ||
+      h.endsWith(".local") ||
+      h.endsWith(".internal") ||
+      h === "::1" ||
+      h === "[::1]" ||
+      h === "0.0.0.0" ||
+      h.startsWith("127.") ||
+      h.startsWith("10.") ||
+      h.startsWith("192.168.") ||
+      h.startsWith("169.254.") ||
+      /^172\.(1[6-9]|2\d|3[01])\./.test(h)
+    ) {
+      return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function sanitizeCssColor(raw: string, fallback: string): string {
+  const trimmed = raw.trim();
+  if (
+    /^#[0-9a-fA-F]{3,8}$/.test(trimmed) ||
+    /^rgba?\(\s*\d{1,3}\s*,\s*\d{1,3}\s*,\s*\d{1,3}(?:\s*,\s*(?:0|1|0?\.\d+))?\s*\)$/.test(trimmed)
+  ) {
+    return trimmed;
+  }
+  return fallback;
+}
+
 function decodeProxyTarget(raw: string): string | null {
   try {
     const clean = raw.replace(/&amp;/g, "&");
     const u = new URL(clean.startsWith("http") ? clean : `http://poolb-proxy.localhost/${clean.replace(/^poolb-proxy:\/\//i, "")}`);
     const target = u.searchParams.get("url");
-    if (target && /^https?:\/\//i.test(target)) {
+    if (target && isSafeRemoteImageUrl(target)) {
       return target;
     }
   } catch {
@@ -227,24 +267,26 @@ export function buildSandboxedEmailDocument(opts: BuildEmailDocOptions): string 
   }
 
   if (allowRemoteImages) {
-    // Load tracker-stripped remote images directly with no-referrer inside the zero-JS sandboxed iframe.
-    // This avoids WebView2 Private Network Access blocks on *.localhost from opaque null-origin srcdoc
-    // iframes and works reliably with Cloudflare/CDN-fronted email assets.
+    // Load tracker-stripped public remote images directly with no-referrer inside the zero-JS
+    // sandboxed iframe (strictly rejecting private/loopback/non-http(s) URLs).
     body = body.replace(
       /data-poolb-remote-src="([^"]+)"/gi,
       (_match, rawUrl: string) => {
         const cleanUrl = rawUrl.replace(/&amp;/g, "&");
+        if (!isSafeRemoteImageUrl(cleanUrl)) {
+          return 'data-poolb-blocked-unsafe="1"';
+        }
         return `src="${cleanUrl.replace(/"/g, "&quot;")}" referrerpolicy="no-referrer"`;
       }
     );
     body = body.replace(
       /\bsrc="((?:poolb-proxy:\/\/|http:\/\/poolb-proxy\.localhost\/)[^"]+)"/gi,
-      (match, rawProxy: string) => {
+      (_match, rawProxy: string) => {
         const target = decodeProxyTarget(rawProxy);
         if (target) {
           return `src="${target.replace(/"/g, "&quot;")}" referrerpolicy="no-referrer"`;
         }
-        return match;
+        return 'data-poolb-blocked-unsafe="1"';
       }
     );
   } else {
@@ -265,16 +307,23 @@ export function buildSandboxedEmailDocument(opts: BuildEmailDocOptions): string 
     body = rewriteInlineStylesForDark(body);
   }
 
-  const bg = darkMode ? readerBg || "#1A1A1A" : "#FFFFFF";
+  const bg = darkMode ? sanitizeCssColor(readerBg || "#1A1A1A", "#1A1A1A") : "#FFFFFF";
   const fg = darkMode ? "#EAEAEF" : "#1A1A1F";
   const linkColor = darkMode ? "#58A6FF" : "#0A66C2";
   const quoteBorder = darkMode ? "rgba(255,255,255,0.18)" : "rgba(0,0,0,0.16)";
   const codeBg = darkMode ? "rgba(255,255,255,0.08)" : "rgba(0,0,0,0.05)";
+  const safeScale = Number.isFinite(emailScale) ? Math.max(0.6, Math.min(2.0, emailScale)) : 1;
+  const imgSrcPolicy = allowRemoteImages
+    ? "https: http: data: poolb-cid: http://poolb-cid.localhost"
+    : "data: poolb-cid: http://poolb-cid.localhost";
+  const cspMeta = `default-src 'none'; style-src 'unsafe-inline'; img-src ${imgSrcPolicy}; font-src 'self' data:; form-action 'none'; base-uri 'none';`;
 
   return `<!doctype html>
 <html>
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="${cspMeta}" />
+<meta name="referrer" content="no-referrer" />
 <meta name="color-scheme" content="${darkMode ? "dark" : "light"}" />
 <base target="_blank" />
 <style>
@@ -287,7 +336,7 @@ export function buildSandboxedEmailDocument(opts: BuildEmailDocOptions): string 
     background: ${bg};
     color: ${fg};
     font-family: "Inter", "Segoe UI Variable Text", "Segoe UI", -apple-system, sans-serif;
-    font-size: ${Math.round(14 * emailScale)}px;
+    font-size: ${Math.round(14 * safeScale)}px;
     line-height: 1.55;
     word-break: break-word;
     overflow-wrap: anywhere;

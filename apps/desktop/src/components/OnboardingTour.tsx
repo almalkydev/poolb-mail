@@ -78,6 +78,7 @@ const PROVIDERS: Array<{ id: MailProvider; name: string; tag: string }> = [
   { id: "fastmail", name: "Fastmail", tag: "IMAP · Aliases" },
   { id: "aol", name: "AOL", tag: "App Password" },
   { id: "zoho", name: "Zoho", tag: "Auto Region" },
+  { id: "resend", name: "Resend", tag: "API Key · SMTP" },
   { id: "other", name: "Other", tag: "IMAP / SMTP" },
 ];
 

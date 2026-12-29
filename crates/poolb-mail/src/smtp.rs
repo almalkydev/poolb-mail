@@ -3,6 +3,7 @@
 //! `MaybeSent`!), and the 1-second `OutboxWorker` handling Undo Send, Scheduled Send,
 //! crash-safe transient retries, and graceful shutdown flushing.
 
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -33,6 +34,112 @@ pub const OUTBOX_RETRY_INTERVAL_MS: i64 = 60_000;
 
 /// Graceful shutdown flush deadline for due/in-flight unscheduled messages (15 seconds).
 pub const OUTBOX_SHUTDOWN_FLUSH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Maximum size of a single outgoing email attachment read from disk (25 MiB).
+pub const MAX_OUTGOING_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Maximum combined attachment size across a single outgoing email (50 MiB).
+pub const MAX_TOTAL_OUTGOING_ATTACHMENTS_BYTES: usize = 50 * 1024 * 1024;
+
+/// Validates a local attachment file path before reading it into an outgoing MIME message.
+///
+/// Defends against arbitrary file exfiltration (e.g., Poolb's own SQLite DB, OS credential stores,
+/// SSH/cloud keys, UNC/device paths, symlinks, and oversized memory exhaustion reads).
+pub fn validate_outgoing_attachment_path(
+    raw_path: &str,
+    forbidden_roots: &[PathBuf],
+) -> PoolbResult<PathBuf> {
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err(PoolbError::InvalidInput(
+            "attachment file path cannot be empty".to_string(),
+        ));
+    }
+
+    // Reject Windows UNC shares (\\server\share) and Win32 device namespaces (\\.\..., \\?\PIPE\...).
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(PoolbError::PermissionDenied(
+            "UNC and device paths are not permitted as email attachments".to_string(),
+        ));
+    }
+
+    let path = Path::new(trimmed);
+    let sym_meta = std::fs::symlink_metadata(path).map_err(|e| {
+        PoolbError::InvalidInput(format!("attachment path is unreadable ({trimmed}): {e}"))
+    })?;
+    if sym_meta.file_type().is_symlink() {
+        return Err(PoolbError::PermissionDenied(
+            "symbolic links cannot be attached directly to outgoing mail".to_string(),
+        ));
+    }
+    if !sym_meta.is_file() {
+        return Err(PoolbError::InvalidInput(
+            "attachment path must point to a regular file".to_string(),
+        ));
+    }
+    if sym_meta.len() > MAX_OUTGOING_ATTACHMENT_BYTES {
+        return Err(PoolbError::InvalidInput(format!(
+            "attachment exceeds {} MiB size limit",
+            MAX_OUTGOING_ATTACHMENT_BYTES / (1024 * 1024)
+        )));
+    }
+
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        PoolbError::InvalidInput(format!("failed to resolve attachment path: {e}"))
+    })?;
+    for root in forbidden_roots {
+        if let Ok(canon_root) = std::fs::canonicalize(root)
+            && canonical.starts_with(&canon_root)
+        {
+            return Err(PoolbError::PermissionDenied(
+                "attaching files from Poolb Mail internal data directory is blocked".to_string(),
+            ));
+        }
+    }
+
+    let norm = canonical
+        .to_string_lossy()
+        .replace('\\', "/")
+        .to_ascii_lowercase();
+    let filename = canonical
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if matches!(
+        filename.as_str(),
+        "poolb.db" | "poolb.db-wal" | "poolb.db-shm" | "id_rsa" | "id_ed25519" | "id_ecdsa"
+    ) || filename.ends_with(".poolbbackup")
+        || filename.ends_with(".bloopbackup")
+    {
+        return Err(PoolbError::PermissionDenied(
+            "attaching sensitive database, backup, or private key files is blocked".to_string(),
+        ));
+    }
+
+    const FORBIDDEN_PATH_SEGMENTS: &[&str] = &[
+        "/.ssh/",
+        "/.gnupg/",
+        "/.aws/",
+        "/.kube/",
+        "/.azure/",
+        "/poolbmail/",
+        "/appdata/roaming/microsoft/credentials/",
+        "/appdata/roaming/microsoft/protect/",
+        "/appdata/local/google/chrome/user data/",
+        "/appdata/local/microsoft/edge/user data/",
+        "/windows/system32/config/",
+    ];
+    if FORBIDDEN_PATH_SEGMENTS.iter().any(|seg| norm.contains(seg)) {
+        return Err(PoolbError::PermissionDenied(
+            "attaching files from protected system or credential directories is blocked"
+                .to_string(),
+        ));
+    }
+
+    Ok(canonical)
+}
 
 /// SMTP authentication credentials.
 #[derive(Clone)]
@@ -520,26 +627,75 @@ impl OutboxWorker {
                 entry: Box::new(entry.clone()),
             });
 
-            // Load attachment bytes from CAS blob store or file path.
+            // Load attachment bytes from CAS blob store or validated local file path.
             let mut resolved_atts = Vec::new();
+            let mut total_att_bytes: usize = 0;
+            let mut att_error: Option<String> = None;
             for att in &entry.attachments {
                 if let Some(ref hash) = att.blob_hash
                     && let Ok(Some(bytes)) = self.mail_store.get_blob(hash).await
                 {
+                    if bytes.len() as u64 > MAX_OUTGOING_ATTACHMENT_BYTES
+                        || total_att_bytes.saturating_add(bytes.len())
+                            > MAX_TOTAL_OUTGOING_ATTACHMENTS_BYTES
+                    {
+                        att_error = Some("Attachment size exceeds maximum outgoing limit".to_string());
+                        break;
+                    }
+                    total_att_bytes = total_att_bytes.saturating_add(bytes.len());
                     resolved_atts.push(OutgoingAttachment {
                         filename: att.filename.clone(),
                         content_type: att.content_type.clone(),
                         bytes,
                     });
-                } else if let Some(ref path) = att.file_path
-                    && let Ok(bytes) = tokio::fs::read(path).await
-                {
-                    resolved_atts.push(OutgoingAttachment {
-                        filename: att.filename.clone(),
-                        content_type: att.content_type.clone(),
-                        bytes,
-                    });
+                } else if let Some(ref path) = att.file_path {
+                    match validate_outgoing_attachment_path(path, &[]) {
+                        Ok(safe_path) => match tokio::fs::read(&safe_path).await {
+                            Ok(bytes) => {
+                                if bytes.len() as u64 > MAX_OUTGOING_ATTACHMENT_BYTES
+                                    || total_att_bytes.saturating_add(bytes.len())
+                                        > MAX_TOTAL_OUTGOING_ATTACHMENTS_BYTES
+                                {
+                                    att_error = Some(
+                                        "Attachment size exceeds maximum outgoing limit".to_string(),
+                                    );
+                                    break;
+                                }
+                                total_att_bytes = total_att_bytes.saturating_add(bytes.len());
+                                resolved_atts.push(OutgoingAttachment {
+                                    filename: att.filename.clone(),
+                                    content_type: att.content_type.clone(),
+                                    bytes,
+                                });
+                            }
+                            Err(e) => {
+                                att_error = Some(format!(
+                                    "Could not read attachment '{}': {e}",
+                                    att.filename
+                                ));
+                                break;
+                            }
+                        },
+                        Err(e) => {
+                            att_error = Some(e.to_string());
+                            break;
+                        }
+                    }
                 }
+            }
+
+            if let Some(reason) = att_error {
+                warn!(outbox_id = %entry.id, error = %reason, "Blocked or invalid outgoing attachment");
+                entry.status = OutboxStatus::Failed;
+                entry.failure_reason = Some(reason);
+                entry.reopens_compose = true;
+                entry.updated_at = now_ms();
+                self.mail_store.upsert_outbox_entry(&entry).await?;
+                self.events.emit(AppEvent::OutboxUpdated {
+                    entry: Box::new(entry),
+                });
+                processed = processed.saturating_add(1);
+                continue;
             }
 
             let outcome = self

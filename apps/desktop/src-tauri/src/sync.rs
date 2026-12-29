@@ -14,8 +14,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use poolb_core::{
-    AccountStore, AccountSyncState, AppEvent, AuthMode, EventBus, Folder, MailAccount, MailStore,
-    MailboxRole, PoolbError, PoolbResult, SecretScope, SyncStatus, now_ms,
+    AccountStore, AccountSyncState, AppEvent, AuthMode, EventBus, Folder, MailAccount,
+    MailProvider, MailStore, MailboxRole, PoolbError, PoolbResult, SecretScope, SyncStatus,
+    new_id, now_ms,
 };
 use poolb_mail::{ImapAuth, ImapClient, ImapFetchedMessage, ParseContext, SanitizeOptions};
 
@@ -101,7 +102,9 @@ async fn sync_single_account(state: Arc<AppState>, account: MailAccount) {
     };
     publish(&state, &account.id, &sync_state).await;
 
-    let result = if account.use_graph {
+    let result = if account.provider == MailProvider::Resend {
+        sync_resend_account(&state, &account).await
+    } else if account.use_graph {
         sync_graph_account(&state, &account).await
     } else {
         sync_imap_account(&state, &account).await
@@ -164,6 +167,175 @@ async fn auth_for(state: &AppState, account: &MailAccount) -> PoolbResult<ImapAu
             })
         }
     }
+}
+
+/// Syncs a Resend API-key account via Resend's official REST API (`GET /emails/receiving` for
+/// Inbox and `GET /emails` for Sent). Sending-only keys gracefully finish as `Idle` with 0 errors.
+async fn sync_resend_account(
+    state: &AppState,
+    account: &MailAccount,
+) -> PoolbResult<(u64, Option<u32>)> {
+    let api_key = state
+        .vault
+        .get_secret(&SecretScope::MailPassword, &account.id)
+        .await?
+        .ok_or_else(|| {
+            PoolbError::Unauthorized("No Resend API key stored for this account.".into())
+        })?;
+
+    let local = state.db.list_folders(Some(&account.id)).await?;
+    let mut inbox = local
+        .iter()
+        .find(|f| f.role == MailboxRole::Inbox)
+        .cloned()
+        .unwrap_or_else(|| Folder {
+            id: new_id(),
+            account_id: account.id.clone(),
+            path: "INBOX".to_string(),
+            name: "Inbox".to_string(),
+            delimiter: Some("/".to_string()),
+            role: MailboxRole::Inbox,
+            is_selectable: true,
+            show_in_sidebar: true,
+            uid_validity: 0,
+            uid_next: 1,
+            highest_modseq: None,
+            delta_link: None,
+            unread_count: 0,
+            total_count: 0,
+            sort_order: 0,
+        });
+    let mut sent = local
+        .iter()
+        .find(|f| f.role == MailboxRole::Sent)
+        .cloned()
+        .unwrap_or_else(|| Folder {
+            id: new_id(),
+            account_id: account.id.clone(),
+            path: "Sent".to_string(),
+            name: "Sent".to_string(),
+            delimiter: Some("/".to_string()),
+            role: MailboxRole::Sent,
+            is_selectable: true,
+            show_in_sidebar: true,
+            uid_validity: 0,
+            uid_next: 1,
+            highest_modseq: None,
+            delta_link: None,
+            unread_count: 0,
+            total_count: 0,
+            sort_order: 1,
+        });
+
+    state.db.upsert_folder(&inbox).await?;
+    state.db.upsert_folder(&sent).await?;
+    state.bus.emit(AppEvent::FoldersChanged {
+        account_id: account.id.clone(),
+    });
+
+    let sanitize_opts = SanitizeOptions::default();
+    let is_initial = account.sync_state.is_initial_sync || account.sync_state.last_sync_at.is_none();
+    let mut total_synced = 0u64;
+
+    // 1. Sync Received (Inbound) emails into Inbox
+    let received_list = state.mail.resend.list_received_emails(&api_key, 25).await?;
+    let mut received_msgs = Vec::new();
+    for item in received_list {
+        let local_id = format!("resend_{}", item.id);
+        if state.db.get_message(&local_id).await?.is_some() {
+            continue;
+        }
+        match state.mail.resend.get_received_email(&api_key, &item.id).await {
+            Ok(detail) => {
+                let mut msg = state.mail.resend.to_poolb_message(
+                    &detail,
+                    &account.id,
+                    &inbox.id,
+                    false,
+                    &sanitize_opts,
+                );
+                if is_initial && msg.date < account.created_at {
+                    msg.is_read = true;
+                }
+                received_msgs.push(msg);
+            }
+            Err(e) => {
+                tracing::debug!("resend sync: skipping received email {}: {e}", item.id);
+            }
+        }
+    }
+    if !received_msgs.is_empty() {
+        total_synced += u64::try_from(received_msgs.len()).unwrap_or(0);
+        let thread_ids = state.db.upsert_messages(&received_msgs).await?;
+        inbox.unread_count = state
+            .db
+            .count_local_unread(&account.id, Some(&inbox.id))
+            .await
+            .unwrap_or(0);
+        inbox.total_count = inbox
+            .total_count
+            .max(u32::try_from(received_msgs.len()).unwrap_or(0));
+        state.db.upsert_folder(&inbox).await?;
+        state.bus.emit(AppEvent::ThreadsDelta {
+            account_id: account.id.clone(),
+            folder_id: inbox.id.clone(),
+            upserted_ids: thread_ids,
+            removed_ids: Vec::new(),
+            unread_count: inbox.unread_count,
+        });
+    } else {
+        inbox.unread_count = state
+            .db
+            .count_local_unread(&account.id, Some(&inbox.id))
+            .await
+            .unwrap_or(0);
+        state.db.upsert_folder(&inbox).await?;
+    }
+
+    // 2. Sync Sent emails into Sent
+    let sent_list = state.mail.resend.list_sent_emails(&api_key, 25).await?;
+    let mut sent_msgs = Vec::new();
+    for item in sent_list {
+        let local_id = format!("resend_{}", item.id);
+        if state.db.get_message(&local_id).await?.is_some() {
+            continue;
+        }
+        match state.mail.resend.get_sent_email(&api_key, &item.id).await {
+            Ok(detail) => {
+                let msg = state.mail.resend.to_poolb_message(
+                    &detail,
+                    &account.id,
+                    &sent.id,
+                    true,
+                    &sanitize_opts,
+                );
+                sent_msgs.push(msg);
+            }
+            Err(e) => {
+                tracing::debug!("resend sync: skipping sent email {}: {e}", item.id);
+            }
+        }
+    }
+    if !sent_msgs.is_empty() {
+        total_synced += u64::try_from(sent_msgs.len()).unwrap_or(0);
+        let thread_ids = state.db.upsert_messages(&sent_msgs).await?;
+        sent.total_count = sent
+            .total_count
+            .max(u32::try_from(sent_msgs.len()).unwrap_or(0));
+        state.db.upsert_folder(&sent).await?;
+        state.bus.emit(AppEvent::ThreadsDelta {
+            account_id: account.id.clone(),
+            folder_id: sent.id.clone(),
+            upserted_ids: thread_ids,
+            removed_ids: Vec::new(),
+            unread_count: 0,
+        });
+    }
+
+    state.bus.emit(AppEvent::FoldersChanged {
+        account_id: account.id.clone(),
+    });
+    Ok((total_synced, Some(inbox.unread_count)))
 }
 
 /// Syncs an Outlook OAuth2 account via Microsoft Graph v1.0 delta API.

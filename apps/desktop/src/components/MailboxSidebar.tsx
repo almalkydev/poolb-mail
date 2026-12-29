@@ -675,7 +675,9 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
               ? "Google"
               : brokenAccount.provider === "i_cloud"
                 ? "iCloud"
-                : brokenAccount.accountName || brokenAccount.email;
+                : brokenAccount.provider === "resend"
+                  ? "Resend"
+                  : brokenAccount.accountName || brokenAccount.email;
         const detail =
           brokenAccount.syncState.lastError ||
           `${providerLabel} signed this account out — sign in again to resume sync.`;

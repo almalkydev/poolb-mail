@@ -81,6 +81,12 @@ async fn resolve_cid(state: &AppState, uri: &str) -> Resolved {
         .get(&inline.blob_hash)
         .map_err(|e| bad(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .ok_or_else(|| bad(StatusCode::NOT_FOUND, "blob missing from store"))?;
+    if !poolb_mail::mime::is_safe_inline_image_magic(&bytes, &inline.content_type) {
+        return Err(bad(
+            StatusCode::FORBIDDEN,
+            "inline attachment failed raster image magic-byte check",
+        ));
+    }
     Ok((inline.content_type.clone(), bytes))
 }
 
@@ -111,14 +117,15 @@ fn to_response(result: Resolved) -> Response<Vec<u8>> {
             .header("Content-Type", mime)
             .header("Cache-Control", "private, max-age=3600")
             .header("X-Content-Type-Options", "nosniff")
+            .header("Content-Security-Policy", "default-src 'none'; sandbox")
             .header("Cross-Origin-Resource-Policy", "cross-origin")
-            .header("Access-Control-Allow-Origin", "*")
             .body(bytes)
             .unwrap_or_default(),
         Err((status, msg)) => Response::builder()
             .status(status)
             .header("Content-Type", "text/plain; charset=utf-8")
             .header("X-Content-Type-Options", "nosniff")
+            .header("Content-Security-Policy", "default-src 'none'; sandbox")
             .body(msg.into_bytes())
             .unwrap_or_default(),
     }

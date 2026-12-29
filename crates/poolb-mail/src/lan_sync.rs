@@ -11,6 +11,7 @@
 //! - Security invariant: OAuth access/refresh tokens are NEVER included in LAN sync payloads
 //!   (only settings, account configs, signatures, and app passwords).
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64::Engine as _;
@@ -94,6 +95,11 @@ impl PairingQrPayload {
                 payload.version
             )));
         }
+        if payload.expires_at > 0 && payload.expires_at < now_ms() {
+            return Err(PoolbError::Unauthorized(
+                "Poolb pairing QR payload has expired; generate a fresh code".to_string(),
+            ));
+        }
         Ok(payload)
     }
 }
@@ -133,6 +139,7 @@ pub struct LanSyncSession {
     recv_key: Zeroizing<[u8; 32]>,
     transcript_hash: [u8; 32],
     send_nonce_counter: AtomicU64,
+    recv_nonce_high_water: Mutex<Option<u64>>,
 }
 
 impl std::fmt::Debug for LanSyncSession {
@@ -174,7 +181,10 @@ impl LanSyncSession {
 
     /// Encrypts arbitrary bytes with ChaCha20-Poly1305.
     pub fn seal_bytes(&self, plaintext: &[u8]) -> PoolbResult<Vec<u8>> {
-        let ctr = self.send_nonce_counter.fetch_add(1, Ordering::Relaxed);
+        let ctr = self
+            .send_nonce_counter
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |cur| cur.checked_add(1))
+            .map_err(|_| PoolbError::Crypto("LAN sync nonce counter exhausted; re-pair session".to_string()))?;
         let nonce_bytes = make_nonce(ctr);
         let cipher = ChaCha20Poly1305::new((&*self.send_key).into());
         let nonce = Nonce::from(nonce_bytes);
@@ -194,7 +204,8 @@ impl LanSyncSession {
         Ok(frame)
     }
 
-    /// Decrypts and authenticates a frame `[8-byte counter || ciphertext || 16-byte tag]`.
+    /// Decrypts and authenticates a frame `[8-byte counter || ciphertext || 16-byte tag]`
+    /// with strict monotonic counter replay protection.
     pub fn open_bytes(&self, frame: &[u8]) -> PoolbResult<Zeroizing<Vec<u8>>> {
         if frame.len() < 8 + 16 {
             return Err(PoolbError::Crypto("LAN sync frame too short".to_string()));
@@ -202,6 +213,21 @@ impl LanSyncSession {
         let mut ctr_bytes = [0u8; 8];
         ctr_bytes.copy_from_slice(&frame[..8]);
         let ctr = u64::from_be_bytes(ctr_bytes);
+
+        {
+            let guard = self
+                .recv_nonce_high_water
+                .lock()
+                .map_err(|_| PoolbError::Internal("LAN sync replay guard poisoned".to_string()))?;
+            if let Some(prev) = *guard
+                && ctr <= prev
+            {
+                return Err(PoolbError::Crypto(
+                    "replayed or out-of-order LAN sync frame rejected".to_string(),
+                ));
+            }
+        }
+
         let nonce = Nonce::from(make_nonce(ctr));
         let cipher = ChaCha20Poly1305::new((&*self.recv_key).into());
         let pt = cipher
@@ -215,6 +241,14 @@ impl LanSyncSession {
             .map_err(|_| {
                 PoolbError::Crypto("LAN sync decryption/authentication failed".to_string())
             })?;
+
+        // Advance replay watermark ONLY after Poly1305 authentication succeeds!
+        if let Ok(mut guard) = self.recv_nonce_high_water.lock()
+            && guard.is_none_or(|prev| ctr > prev)
+        {
+            *guard = Some(ctr);
+        }
+
         Ok(Zeroizing::new(pt))
     }
 }
@@ -396,6 +430,7 @@ impl PoolbLanSync {
             recv_key,
             transcript_hash,
             send_nonce_counter: AtomicU64::new(0),
+            recv_nonce_high_water: Mutex::new(None),
         })
     }
 }

@@ -374,6 +374,28 @@ export const ProviderBadge: React.FC<{
           </svg>
         </div>
       );
+    case "resend":
+      return (
+        <div
+          style={{
+            width: size,
+            height: size,
+            borderRadius: radius,
+            boxShadow: "inset 0 0 0 1px rgba(255,255,255,0.16)",
+          }}
+          className={cn(
+            "inline-flex items-center justify-center bg-[#09090B] text-white shadow-sm select-none shrink-0",
+            className
+          )}
+        >
+          <svg width={size * 0.62} height={size * 0.62} viewBox="0 0 24 24" fill="none">
+            <path
+              d="M6.5 19V5H13.4C16.3 5 18.2 6.6 18.2 9.2C18.2 11.2 17.0 12.6 15.0 13.1L18.5 19H15.2L12.1 13.6H9.4V19H6.5ZM9.4 11.1H13.1C14.5 11.1 15.3 10.4 15.3 9.25C15.3 8.1 14.5 7.45 13.1 7.45H9.4V11.1Z"
+              fill="currentColor"
+            />
+          </svg>
+        </div>
+      );
     case "other":
     default:
       return (

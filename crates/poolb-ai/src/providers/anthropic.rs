@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use poolb_core::{PoolbError, PoolbResult};
 
-use super::openai::{classify_reqwest_error, extract_error_message};
+use super::openai::{classify_reqwest_error, extract_error_message, read_bounded_error_text};
 use super::{
     LlmMessage, LlmRequest, LlmResponse, LlmRole, LlmStreamDelta, LlmToolCall, ProviderError,
     ToolChoice,
@@ -21,6 +21,7 @@ use super::{
 
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_PROMPT_CACHE_BETA: &str = "prompt-caching-2024-07-31";
+const MAX_SSE_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 #[derive(Debug, Default)]
 struct PendingToolBlock {
@@ -68,7 +69,7 @@ pub async fn stream_anthropic(
 
     let status = response.status().as_u16();
     if !(200..300).contains(&status) {
-        let err_body = response.text().await.unwrap_or_default();
+        let err_body = read_bounded_error_text(response).await;
         return Err(ProviderError::Http {
             status,
             message: extract_error_message(&err_body),
@@ -109,6 +110,11 @@ pub async fn stream_anthropic(
         };
 
         let text_chunk = String::from_utf8_lossy(&next_chunk);
+        if line_buf.len().saturating_add(text_chunk.len()) > MAX_SSE_LINE_BYTES {
+            return Err(ProviderError::Internal(
+                "Anthropic SSE event exceeded 2 MiB safety limit".to_string(),
+            ));
+        }
         line_buf.push_str(&text_chunk);
 
         while let Some(newline_pos) = line_buf.find('\n') {

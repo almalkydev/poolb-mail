@@ -88,6 +88,8 @@ impl SecretHint {
                 "sk-ant-"
             } else if trimmed.starts_with("sk-") {
                 "sk-"
+            } else if trimmed.starts_with("re_") {
+                "re_"
             } else if trimmed.starts_with("AIza") {
                 "AIza"
             } else if trimmed.starts_with("xai-") {

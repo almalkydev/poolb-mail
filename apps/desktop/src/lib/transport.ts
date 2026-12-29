@@ -651,6 +651,7 @@ class MockTransport implements PoolbTransport {
     if (domain === "aol.com") return byDomain("aol");
     if (domain === "fastmail.com" || domain === "fastmail.fm") return byDomain("fastmail");
     if (domain.startsWith("zoho.") || domain.startsWith("zohomail.")) return byDomain("zoho");
+    if (domain === "resend.dev" || domain.endsWith(".resend.app")) return byDomain("resend");
     const otherPreset =
       DEMO_PROVIDER_PRESETS.find((p) => p.provider === "other") ?? DEMO_PROVIDER_PRESETS[0];
     return {

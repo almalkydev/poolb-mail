@@ -171,26 +171,63 @@ pub async fn test_account_connection(
         });
     }
     let detected = state.mail.detect_provider(&request.email).await;
+    let is_resend = request.provider == MailProvider::Resend;
+    let resolved_smtp_port = request.smtp_port.unwrap_or(if is_resend {
+        poolb_mail::RESEND_SMTP_PORT
+    } else {
+        detected.smtp_port
+    });
+    let default_smtp_tls = if is_resend {
+        if matches!(resolved_smtp_port, 587 | 2587) {
+            TlsMode::StartTls
+        } else {
+            TlsMode::ImplicitTls
+        }
+    } else {
+        detected.smtp_tls
+    };
     let account = MailAccount {
         id: new_id(),
         provider: request.provider,
-        auth_mode: request.auth_mode,
+        auth_mode: if is_resend {
+            AuthMode::ApiKey
+        } else {
+            request.auth_mode
+        },
         email: request.email.trim().to_string(),
         display_name: request.display_name.clone().unwrap_or_default(),
         account_name: request
             .account_name
             .clone()
             .unwrap_or_else(|| request.email.clone()),
-        username: request
-            .username
-            .clone()
-            .unwrap_or_else(|| request.email.trim().to_string()),
-        imap_host: request.imap_host.clone().unwrap_or(detected.imap_host),
+        username: if is_resend {
+            poolb_mail::RESEND_SMTP_USERNAME.to_string()
+        } else {
+            request
+                .username
+                .clone()
+                .unwrap_or_else(|| request.email.trim().to_string())
+        },
+        imap_host: if is_resend {
+            String::new()
+        } else {
+            request.imap_host.clone().unwrap_or(detected.imap_host)
+        },
         imap_port: request.imap_port.unwrap_or(detected.imap_port),
         imap_tls: request.imap_tls.unwrap_or(detected.imap_tls),
-        smtp_host: request.smtp_host.clone().unwrap_or(detected.smtp_host),
-        smtp_port: request.smtp_port.unwrap_or(detected.smtp_port),
-        smtp_tls: request.smtp_tls.unwrap_or(detected.smtp_tls),
+        smtp_host: request
+            .smtp_host
+            .clone()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| {
+                if is_resend {
+                    poolb_mail::RESEND_SMTP_HOST.to_string()
+                } else {
+                    detected.smtp_host
+                }
+            }),
+        smtp_port: resolved_smtp_port,
+        smtp_tls: request.smtp_tls.unwrap_or(default_smtp_tls),
         use_graph: false,
         oauth_client_id_override: request.oauth_client_id_override.clone(),
         oauth_tenant_id_override: request.oauth_tenant_id_override.clone(),
@@ -319,25 +356,79 @@ fn extract_identity_from_id_token(id_token: &str) -> (Option<String>, Option<Str
     (email, name)
 }
 
+/// Validates an external URL prior to handing it to the OS shell/browser.
+fn validate_external_launch_url(raw: &str) -> PoolbResult<url::Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 8192
+        || trimmed
+            .chars()
+            .any(|c| c.is_control() || c == '"' || c == '\0')
+    {
+        return Err(PoolbError::InvalidInput("Invalid URL characters".into()));
+    }
+    let parsed = url::Url::parse(trimmed)
+        .map_err(|_| PoolbError::InvalidInput("Invalid URL".into()))?;
+    match parsed.scheme() {
+        "https" | "http" => {
+            if parsed.host().is_none() {
+                return Err(PoolbError::InvalidInput("URL missing host".into()));
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return Err(PoolbError::InvalidInput(
+                    "URLs with embedded credentials cannot be opened externally".into(),
+                ));
+            }
+        }
+        "mailto" => {
+            // Reject sneaky whitespace/options or empty target in mailto URIs.
+            if parsed.path().trim().is_empty() {
+                return Err(PoolbError::InvalidInput("Empty mailto recipient".into()));
+            }
+        }
+        other => {
+            return Err(PoolbError::InvalidInput(format!(
+                "Refusing to open unsupported URL scheme: {other}"
+            )));
+        }
+    }
+    Ok(parsed)
+}
+
 /// Opens `url` in the default system browser. Strictly allowlists `https://`, `http://`, and `mailto:`.
 fn open_in_browser(url: &str) {
-    let Ok(parsed) = url::Url::parse(url.trim()) else {
+    let Ok(parsed) = validate_external_launch_url(url) else {
         return;
     };
-    let scheme = parsed.scheme();
-    let allowed = match scheme {
-        "https" | "http" => parsed.host().is_some(),
-        "mailto" => true,
-        _ => false,
-    };
-    if !allowed {
-        return;
-    }
     #[cfg(windows)]
     {
-        let _ = std::process::Command::new("rundll32")
-            .args(["url.dll,FileProtocolHandler", parsed.as_str()])
-            .spawn();
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use ::windows::Win32::Foundation::HWND;
+        use ::windows::Win32::UI::Shell::ShellExecuteW;
+        use ::windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use ::windows::core::PCWSTR;
+
+        let verb: Vec<u16> = OsStr::new("open")
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let target: Vec<u16> = OsStr::new(parsed.as_str())
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: Both `verb` and `target` are NUL-terminated UTF-16 strings valid for the call,
+        // and `parsed` is a validated `http(s)` or `mailto:` URI (no `rundll32` argument quirks).
+        unsafe {
+            let _ = ShellExecuteW(
+                Some(HWND::default()),
+                PCWSTR(verb.as_ptr()),
+                PCWSTR(target.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            );
+        }
     }
     #[cfg(target_os = "macos")]
     {
@@ -355,20 +446,7 @@ fn open_in_browser(url: &str) {
 
 #[tauri::command]
 pub async fn open_external_url(url: String) -> CmdResult<()> {
-    let parsed = url::Url::parse(url.trim())
-        .map_err(|_| PoolbError::InvalidInput("Invalid URL".into()))?;
-    let allowed = match parsed.scheme() {
-        "https" | "http" => parsed.host().is_some(),
-        "mailto" => true,
-        _ => false,
-    };
-    if !allowed {
-        return Err(PoolbError::InvalidInput(format!(
-            "Refusing to open unsupported URL scheme: {}",
-            parsed.scheme()
-        ))
-        .into());
-    }
+    let parsed = validate_external_launch_url(&url)?;
     open_in_browser(parsed.as_str());
     Ok(())
 }
@@ -509,6 +587,18 @@ fn is_safe_raster_image_mime(mime: &str) -> bool {
     )
 }
 
+fn percent_encode_cid_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'@') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 /// Replaces `poolb-cid://` / `http://poolb-cid.localhost/` / `cid:` references in a message's
 /// sanitized HTML with inline `data:<mime>;base64,...` URIs read from the local CAS blob store.
 /// This ensures inline email logos and screenshots render 100% reliably inside sandboxed
@@ -545,12 +635,20 @@ fn inline_message_cids(state: &AppState, msg: &mut Message) {
             .next()
             .unwrap_or("image/png")
             .trim();
+        if !poolb_mail::mime::is_safe_inline_image_magic(&bytes, mime) {
+            continue;
+        }
         let data_uri = format!(
             "data:{mime};base64,{}",
             base64::engine::general_purpose::STANDARD.encode(&bytes)
         );
+        let encoded_cid = percent_encode_cid_segment(clean_cid);
 
         let candidates = [
+            format!("poolb-cid://{}/{encoded_cid}", msg.id),
+            format!("http://poolb-cid.localhost/{}/{encoded_cid}", msg.id),
+            format!("poolb-cid://msg/{encoded_cid}"),
+            format!("http://poolb-cid.localhost/msg/{encoded_cid}"),
             format!("poolb-cid://{}/{clean_cid}", msg.id),
             format!("http://poolb-cid.localhost/{}/{clean_cid}", msg.id),
             format!("poolb-cid://msg/{clean_cid}"),
@@ -986,6 +1084,14 @@ pub async fn send_message(
     state: S<'_>,
     request: SendMessageRequest,
 ) -> CmdResult<SendMessageResponse> {
+    // Validate every file-backed attachment against sensitive directory & symlink exfiltration
+    // right at the IPC boundary before enqueueing into the durable Outbox.
+    let forbidden_roots = [state.data_dir.clone()];
+    for att in &request.attachments {
+        if let Some(ref path) = att.file_path {
+            poolb_mail::smtp::validate_outgoing_attachment_path(path, &forbidden_roots)?;
+        }
+    }
     let entry = state.mail.send_message(&request).await?;
     let undo_available = entry.status == OutboxStatus::PendingUndo;
     if let Some(draft_id) = &request.draft_id {
@@ -1584,6 +1690,13 @@ pub async fn export_contacts_vcard(state: S<'_>) -> CmdResult<String> {
 
 #[tauri::command]
 pub async fn import_contacts_vcard(state: S<'_>, vcard_text: String) -> CmdResult<Vec<Contact>> {
+    const MAX_VCARD_IMPORT_BYTES: usize = 16 * 1024 * 1024;
+    if vcard_text.len() > MAX_VCARD_IMPORT_BYTES {
+        return Err(PoolbError::InvalidInput(
+            "vCard import payload exceeds 16 MiB safety limit".into(),
+        )
+        .into());
+    }
     Ok(state.mail.import_vcards(&vcard_text).await?)
 }
 
@@ -1651,6 +1764,19 @@ pub async fn add_bookmark_from_url(
 
 #[tauri::command]
 pub async fn save_bookmark(state: S<'_>, mut bookmark: Bookmark) -> CmdResult<Bookmark> {
+    if let Some(ref raw_url) = bookmark.url
+        && !raw_url.trim().is_empty()
+    {
+        let parsed = poolb_core::ssrf::validate_outbound_url(raw_url.trim(), false)?;
+        bookmark.url = Some(parsed.to_string());
+    }
+    if let Some(ref fav) = bookmark.favicon_url
+        && !fav.trim().is_empty()
+    {
+        if poolb_core::ssrf::validate_outbound_url(fav.trim(), false).is_err() {
+            bookmark.favicon_url = None;
+        }
+    }
     bookmark.updated_at = now_ms();
     state.db.upsert_bookmark(&bookmark).await?;
     Ok(bookmark)
@@ -1752,11 +1878,47 @@ pub async fn vacuum_database(state: S<'_>) -> CmdResult<StorageStats> {
     Ok(state.db.storage_stats().await?)
 }
 
+fn ensure_outside_data_dir(data_dir: &std::path::Path, candidate: &str) -> PoolbResult<()> {
+    let trimmed = candidate.trim();
+    if trimmed.is_empty() {
+        return Err(PoolbError::InvalidInput("Backup file path cannot be empty".into()));
+    }
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") {
+        return Err(PoolbError::PermissionDenied(
+            "UNC and device paths are not permitted for backups".into(),
+        ));
+    }
+    let path = std::path::Path::new(trimmed);
+    let canon_data = std::fs::canonicalize(data_dir).unwrap_or_else(|_| data_dir.to_path_buf());
+    let resolved = std::fs::canonicalize(path).or_else(|_| {
+        path.parent()
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidInput, "no parent"))
+            .and_then(std::fs::canonicalize)
+            .map(|p| p.join(path.file_name().unwrap_or_default()))
+    });
+    if let Ok(resolved_path) = resolved
+        && resolved_path.starts_with(&canon_data)
+    {
+        return Err(PoolbError::PermissionDenied(
+            "Backup files cannot be stored inside or restored from Poolb Mail's live data directory"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn create_backup(
     state: S<'_>,
     request: CreateBackupRequest,
 ) -> CmdResult<CreateBackupResponse> {
+    if request.passphrase.trim().len() < 8 {
+        return Err(PoolbError::InvalidInput(
+            "Backup passphrase must be at least 8 characters long".into(),
+        )
+        .into());
+    }
+    ensure_outside_data_dir(&state.data_dir, &request.destination_path)?;
     let result = state
         .db
         .export_poolb_backup(
@@ -1780,6 +1942,7 @@ pub async fn create_backup(
 
 #[tauri::command]
 pub async fn restore_backup(state: S<'_>, request: RestoreBackupRequest) -> CmdResult<Value> {
+    ensure_outside_data_dir(&state.data_dir, &request.source_path)?;
     match request.format {
         BackupFormat::Poolb1 => {
             state

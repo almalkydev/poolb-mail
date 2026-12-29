@@ -18,8 +18,8 @@ use std::process::Stdio;
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use axum::extract::State;
-use axum::http::{HeaderMap, StatusCode};
+use axum::extract::{DefaultBodyLimit, State};
+use axum::http::{HeaderMap, StatusCode, header};
 use axum::routing::post;
 use axum::{Json, Router};
 use regex::Regex;
@@ -503,6 +503,7 @@ async fn start_ephemeral_mcp_server(
 
     let router = Router::new()
         .route("/mcp", post(handle_ephemeral_mcp))
+        .layer(DefaultBodyLimit::max(10 * 1024 * 1024))
         .with_state(state);
 
     let shutdown = CancellationToken::new();
@@ -522,11 +523,70 @@ async fn start_ephemeral_mcp_server(
     })
 }
 
+fn is_ephemeral_loopback_host(raw: &str) -> bool {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = trimmed.strip_prefix("[::1]") {
+        return rest.is_empty() || rest.strip_prefix(':').is_some_and(|p| p.parse::<u16>().is_ok());
+    }
+    let host_only = match trimmed.split_once(':') {
+        Some((h, port)) => {
+            if port.parse::<u16>().is_err() {
+                return false;
+            }
+            h
+        }
+        None => trimmed.as_str(),
+    };
+    matches!(host_only, "127.0.0.1" | "localhost")
+}
+
+fn is_ephemeral_allowed_origin(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+    if trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(u) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    matches!(u.scheme(), "http" | "https")
+        && u.host_str().is_some_and(|h| {
+            matches!(
+                h.to_ascii_lowercase().as_str(),
+                "127.0.0.1" | "localhost" | "::1" | "[::1]"
+            )
+        })
+}
+
 async fn handle_ephemeral_mcp(
     State(state): State<EphemeralMcpState>,
     headers: HeaderMap,
     Json(body): Json<Value>,
 ) -> (StatusCode, Json<Value>) {
+    let host_ok = headers
+        .get(header::HOST)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(is_ephemeral_loopback_host);
+    if !host_ok {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden host" })),
+        );
+    }
+    if let Some(origin_hdr) = headers.get(header::ORIGIN)
+        && !origin_hdr
+            .to_str()
+            .ok()
+            .is_some_and(is_ephemeral_allowed_origin)
+    {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({ "error": "forbidden origin" })),
+        );
+    }
+
     let auth_ok = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())

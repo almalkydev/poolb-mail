@@ -65,7 +65,7 @@ mod tests {
 
     #[test]
     fn domain_enums_and_presets_complete() {
-        assert_eq!(MailProvider::all().len(), 8);
+        assert_eq!(MailProvider::all().len(), 9);
         assert_eq!(MailProvider::detect_from_email("user@gmail.com"), MailProvider::Gmail);
         assert_eq!(MailProvider::detect_from_email("user@outlook.com"), MailProvider::Outlook);
         assert_eq!(MailProvider::detect_from_email("user@icloud.com"), MailProvider::ICloud);
@@ -73,6 +73,8 @@ mod tests {
         assert_eq!(MailProvider::detect_from_email("user@aol.com"), MailProvider::Aol);
         assert_eq!(MailProvider::detect_from_email("user@fastmail.fm"), MailProvider::Fastmail);
         assert_eq!(MailProvider::detect_from_email("user@zoho.com"), MailProvider::Zoho);
+        assert_eq!(MailProvider::detect_from_email("onboarding@resend.dev"), MailProvider::Resend);
+        assert_eq!(MailProvider::detect_from_email("inbox@acme.resend.app"), MailProvider::Resend);
         assert_eq!(MailProvider::detect_from_email("user@example.org"), MailProvider::Other);
 
         assert_eq!(MailLabel::defaults().len(), 7);

@@ -275,27 +275,79 @@ pub fn detect_url_phishing_mismatch(display_text: &str, href: &str) -> Option<Ph
     }
 
     let trimmed = display_text.trim();
-    if (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
-        && let Ok(display_url) = Url::parse(trimmed)
-        && let Some(display_host) = display_url.host_str()
+    let display_host_opt = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        Url::parse(trimmed)
+            .ok()
+            .and_then(|u| u.host_str().map(str::to_ascii_lowercase))
+    } else {
+        extract_schemeless_display_host(trimmed)
+    };
+
+    if let Some(d_host) = display_host_opt
+        && d_host != target_host
+        && !target_host.ends_with(&format!(".{d_host}"))
+        && !d_host.ends_with(&format!(".{target_host}"))
     {
-        let d_host = display_host.to_ascii_lowercase();
-        if d_host != target_host
-            && !target_host.ends_with(&format!(".{d_host}"))
-            && !d_host.ends_with(&format!(".{target_host}"))
-        {
-            return Some(PhishingWarning {
-                kind: PhishingWarningKind::DisplayUrlMismatch,
-                message: format!(
-                    "Link displays '{d_host}' but actually opens '{target_host}'"
-                ),
-                detail: Some(href.to_string()),
-                href: Some(href.to_string()),
-            });
-        }
+        return Some(PhishingWarning {
+            kind: PhishingWarningKind::DisplayUrlMismatch,
+            message: format!("Link displays '{d_host}' but actually opens '{target_host}'"),
+            detail: Some(href.to_string()),
+            href: Some(href.to_string()),
+        });
     }
 
     None
+}
+
+/// Extracts a hostname when an anchor's display text looks like a bare domain or URL
+/// without a scheme (e.g., `paypal.com/verify` or `login.microsoft.com`), ignoring
+/// normal prose or email addresses.
+fn extract_schemeless_display_host(trimmed: &str) -> Option<String> {
+    if trimmed.is_empty()
+        || trimmed.contains(char::is_whitespace)
+        || trimmed.contains('@')
+        || trimmed.contains("://")
+    {
+        return None;
+    }
+    let candidate = trimmed
+        .trim_end_matches(|c: char| matches!(c, '.' | ',' | ';' | ':' | '!' | '?' | ')'));
+    let host_part = candidate
+        .split(['/', '?', '#'])
+        .next()?
+        .split(':')
+        .next()?
+        .to_ascii_lowercase();
+    let labels: Vec<&str> = host_part.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let tld = *labels.last()?;
+    // Require realistic alphabetic TLD (2..=24 chars) and valid DNS labels to avoid false
+    // positives on version numbers like `v1.0.4` or filenames like `report.pdf`.
+    if tld.len() < 2
+        || tld.len() > 24
+        || !tld.bytes().all(|b| b.is_ascii_alphabetic())
+        || matches!(
+            tld,
+            "pdf" | "png" | "jpg" | "jpeg" | "gif" | "svg" | "zip" | "tar" | "gz" | "exe"
+                | "msi" | "dmg" | "doc" | "docx" | "xls" | "xlsx" | "ppt" | "pptx" | "txt"
+                | "csv" | "json" | "xml" | "html" | "css" | "js" | "ts" | "rs" | "py" | "md"
+        )
+    {
+        return None;
+    }
+    if !labels.iter().all(|label| {
+        !label.is_empty()
+            && !label.starts_with('-')
+            && !label.ends_with('-')
+            && label
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    }) {
+        return None;
+    }
+    Some(host_part)
 }
 
 #[cfg(test)]
@@ -390,6 +442,15 @@ mod tests {
             Some(PhishingWarningKind::PunycodeHomograph)
         ));
 
+        // Schemeless deceptive domain display text
+        let bare = detect_url_phishing_mismatch("paypal.com/verify", "https://evil.invalid/phish");
+        assert!(matches!(
+            bare.map(|x| x.kind),
+            Some(PhishingWarningKind::DisplayUrlMismatch)
+        ));
+        // Normal filenames / matching subdomains / email addresses must not false-positive
+        assert!(detect_url_phishing_mismatch("invoice.pdf", "https://cdn.example.com/1").is_none());
+        assert!(detect_url_phishing_mismatch("support@paypal.com", "https://help.example.com").is_none());
         assert!(detect_url_phishing_mismatch("https://example.com/docs", "https://docs.example.com/x").is_none());
     }
 }

@@ -14,6 +14,7 @@ pub mod mime;
 pub mod oauth;
 pub mod providers;
 pub mod proxy;
+pub mod resend;
 pub mod rules;
 pub mod sanitize;
 pub mod smtp;
@@ -31,6 +32,7 @@ pub use mime::{ExtractedBlob, MimeParser, ParseContext, ParsedEmail, compute_thr
 pub use oauth::{OAuthCallbackResult, OAuthFlowConfig, OAuthLoopbackServer, OAuthTokenManager, PkceChallenge, StoredOAuthTokens, format_xoauth2_sasl_base64, format_xoauth2_sasl_bytes};
 pub use providers::{DetectedProviderConfig, MxRecord, MxResolver, OAuthProviderEndpoints, ProviderRegistry, SystemMxResolver, ZohoRegion, detect_from_mx_records};
 pub use proxy::{BookmarkFetcher, BookmarkMetadata, ImageProxy, ProxiedImage};
+pub use resend::{RESEND_API_BASE, RESEND_SMTP_HOST, RESEND_SMTP_PORT, RESEND_SMTP_USERNAME, ResendClient, ResendEmailDetail, ResendEmailSummary, ResendKeyVerification};
 pub use rules::{AiRuleEvaluator, RuleExecutionOutcome, RulesEngine, classify_category, is_mailing_list, is_noreply_or_bounce, is_self_or_plus_alias};
 pub use sanitize::{HtmlSanitizer, SanitizeOptions, SanitizedEmailHtml, is_tracker_url};
 pub use smtp::{MailDispatcher, OutboxWorker, OutgoingAttachment, SendOutcome, SmtpAuth, SmtpSender};

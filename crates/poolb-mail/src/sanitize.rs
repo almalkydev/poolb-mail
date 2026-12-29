@@ -115,7 +115,7 @@ static RE_ATTR_STYLE: LazyLock<Regex> = LazyLock::new(|| {
 static RE_HTML_TAGS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?is)<[^>]+>").expect("valid html tag strip regex"));
 static RE_DANGEROUS_CSS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)(?:expression\s*\(|behavior\s*:|-moz-binding|@import|url\s*\(|javascript\s*:|vbscript\s*:|position\s*:\s*fixed)")
+    Regex::new(r"(?i)(?:\\|expression\s*\(|behavior\s*:|-moz-binding|@import|url\s*\(|javascript\s*:|vbscript\s*:|position\s*:\s*(?:fixed|absolute|sticky)|z-index\s*:)")
         .expect("valid dangerous css regex")
 });
 
@@ -346,13 +346,19 @@ impl HtmlSanitizer {
                 let src_trimmed = src.trim();
                 let src_lower = src_trimmed.to_ascii_lowercase();
 
-                // Inline CID image -> local poolb-cid://<msg_id>/<cid>
+                // Inline CID image -> local poolb-cid://<msg_id>/<percent-encoded cid>
                 if let Some(cid) = src_trimmed
                     .strip_prefix("cid:")
                     .or_else(|| src_trimmed.strip_prefix("CID:"))
                 {
                     let clean_cid = cid.trim().trim_start_matches('<').trim_end_matches('>');
-                    let rewritten = format!("poolb-cid://{msg_id_prefix}/{clean_cid}");
+                    if clean_cid.is_empty() {
+                        return String::new();
+                    }
+                    let rewritten = format!(
+                        "poolb-cid://{msg_id_prefix}/{}",
+                        percent_encode_cid_segment(clean_cid)
+                    );
                     return replace_img_src(tag, &rewritten, false);
                 }
 
@@ -511,6 +517,19 @@ fn is_safe_data_image_uri(lower: &str) -> bool {
         "data:image/webp;base64,",
     ];
     ALLOWED_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
+fn percent_encode_cid_segment(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        // RFC 3986 pchar safe subset for CID path segments (keeps '@' intact while encoding '/', '?', '#', '%', etc.)
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~' | b'@') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 fn percent_encode_url(raw: &str) -> String {

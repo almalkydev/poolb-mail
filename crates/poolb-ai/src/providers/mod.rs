@@ -564,6 +564,10 @@ impl LlmRouter {
                 ))
             })?;
 
+        if provider == AiProviderKind::Custom {
+            validate_ai_base_url(&base_url)?;
+        }
+
         let key = cache_key(provider, &base_url);
         if !force_refresh && let Some(cached) = self.model_catalog_cache.get(&key) {
             return Ok(cached);
@@ -673,6 +677,10 @@ impl LlmRouter {
                 resolved.provider.display_name()
             ))
         })?;
+
+        if resolved.provider == AiProviderKind::Custom {
+            validate_ai_base_url(base_url)?;
+        }
 
         if resolved.provider != AiProviderKind::Custom
             && resolved.api_key.is_none()
@@ -906,6 +914,98 @@ impl LlmRouter {
 
 fn cache_key(provider: AiProviderKind, base_url: &str) -> String {
     format!("{}:{}", provider.raw_key(), base_url.trim_end_matches('/'))
+}
+
+/// Validates a Custom AI provider base URL before outbound requests:
+/// - Allows `https://` public endpoints and intentional loopback endpoints (`localhost`, `127.0.0.1`, `[::1]`)
+///   for local LLM servers (Ollama, LM Studio, vLLM) and LAN `.local` hosts.
+/// - Strictly rejects non-http(s) schemes (`file://`, `gopher://`), embedded credentials,
+///   unspecified `0.0.0.0`, cloud metadata IMDS (`169.254.0.0/16`, `metadata.google.internal`,
+///   `fd00:ec2::254`), and IPv6 link-local `fe80::/10`.
+pub fn validate_ai_base_url(raw_url: &str) -> PoolbResult<Url> {
+    let parsed = Url::parse(raw_url.trim())
+        .map_err(|e| PoolbError::InvalidInput(format!("Invalid AI provider base URL: {e}")))?;
+
+    if !matches!(parsed.scheme(), "https" | "http") {
+        return Err(PoolbError::SsrfBlocked(format!(
+            "AI base URL must use http or https (rejected scheme '{}')",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(PoolbError::SsrfBlocked(
+            "AI base URL cannot contain embedded credentials".to_string(),
+        ));
+    }
+
+    let host = parsed
+        .host()
+        .ok_or_else(|| PoolbError::InvalidInput("AI base URL missing host".to_string()))?;
+
+    match host {
+        url::Host::Ipv4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            if a == 0 || (a == 169 && b == 254) {
+                return Err(PoolbError::SsrfBlocked(format!(
+                    "AI base URL rejected reserved/metadata IPv4 address: {v4}"
+                )));
+            }
+            if parsed.scheme() == "http" && a != 127 && a != 10 && !(a == 172 && (16..=31).contains(&b)) && !(a == 192 && b == 168) {
+                return Err(PoolbError::SsrfBlocked(
+                    "Remote AI base URLs must use HTTPS".to_string(),
+                ));
+            }
+        }
+        url::Host::Ipv6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                let [a, b, _, _] = v4.octets();
+                if a == 0 || (a == 169 && b == 254) {
+                    return Err(PoolbError::SsrfBlocked(format!(
+                        "AI base URL rejected mapped metadata IPv6 address: {v6}"
+                    )));
+                }
+            }
+            let segs = v6.segments();
+            // Reject unspecified (::), link-local (fe80::/10), and AWS IMDS IPv6 (fd00:ec2::254)
+            if v6.is_unspecified()
+                || (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
+            {
+                return Err(PoolbError::SsrfBlocked(format!(
+                    "AI base URL rejected reserved/link-local IPv6 address: {v6}"
+                )));
+            }
+            if parsed.scheme() == "http" && !v6.is_loopback() && (segs[0] & 0xfe00) != 0xfc00 {
+                return Err(PoolbError::SsrfBlocked(
+                    "Remote AI base URLs must use HTTPS".to_string(),
+                ));
+            }
+        }
+        url::Host::Domain(domain) => {
+            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
+            if lower == "metadata.google.internal"
+                || lower == "metadata.goog"
+                || lower == "instance-data"
+                || lower.ends_with(".metadata.google.internal")
+            {
+                return Err(PoolbError::SsrfBlocked(format!(
+                    "AI base URL rejected cloud metadata hostname: {domain}"
+                )));
+            }
+            if parsed.scheme() == "http"
+                && lower != "localhost"
+                && !lower.ends_with(".localhost")
+                && !lower.ends_with(".local")
+            {
+                return Err(PoolbError::SsrfBlocked(
+                    "Remote AI base URLs must use HTTPS (use http:// only for localhost or .local servers)"
+                        .to_string(),
+                ));
+            }
+        }
+    }
+
+    Ok(parsed)
 }
 
 /// Normalizes a user-supplied Custom OpenAI-compatible base URL per `spec-ai.md` Section 1.1.
@@ -1214,6 +1314,17 @@ mod tests {
         assert!(is_local_url("http://localhost:11434/v1"));
         assert!(is_local_url("http://127.0.0.1:1234/v1"));
         assert!(!is_local_url("https://openrouter.ai/api/v1"));
+
+        // SSRF protection on custom AI base URLs
+        assert!(validate_ai_base_url("http://localhost:11434/v1").is_ok());
+        assert!(validate_ai_base_url("http://127.0.0.1:1234/v1").is_ok());
+        assert!(validate_ai_base_url("https://openrouter.ai/api/v1").is_ok());
+        assert!(validate_ai_base_url("http://169.254.169.254/latest/meta-data").is_err());
+        assert!(validate_ai_base_url("http://metadata.google.internal/computeMetadata/v1").is_err());
+        assert!(validate_ai_base_url("http://0.0.0.0:11434/v1").is_err());
+        assert!(validate_ai_base_url("file:///etc/passwd").is_err());
+        assert!(validate_ai_base_url("http://api.example.com/v1").is_err());
+        assert!(validate_ai_base_url("https://user:pass@openrouter.ai/api/v1").is_err());
     }
 
     #[test]

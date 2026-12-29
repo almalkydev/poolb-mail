@@ -19,7 +19,7 @@ static RE_JWT: LazyLock<Regex> = LazyLock::new(|| {
         .expect("valid jwt regex")
 });
 static RE_API_KEYS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"\b(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|AIza[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{16,}|poolb_[0-9a-fA-F]{16,}|gh[po]_[A-Za-z0-9]{20,})\b")
+    Regex::new(r"\b(?:sk-ant-[A-Za-z0-9_-]{10,}|sk-[A-Za-z0-9_-]{16,}|re_[A-Za-z0-9_]{16,}|AIza[A-Za-z0-9_-]{20,}|xai-[A-Za-z0-9_-]{16,}|poolb_[0-9a-fA-F]{16,}|gh[po]_[A-Za-z0-9]{20,})\b")
         .expect("valid api key regex")
 });
 static RE_IMAP_AUTH: LazyLock<Regex> = LazyLock::new(|| {
@@ -104,7 +104,8 @@ mod tests {
             "A001 LOGIN alice@example.com supersecretpassword\n",
             "GET http://127.0.0.1:4123/callback?code=4/0AfJohX_secret&state=xyz987\n",
             r#"{"refresh_token":"rt_super_secret_token","id":"01944c12-1234-7abc-8def-1234567890ab"}"#,
-            "\nPoolb token: poolb_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n"
+            "\nPoolb token: poolb_0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\n",
+            "Resend key: re_123456789_ABCDEFGHIJKLMNOPQRST\n"
         );
 
         let redacted = DiagnosticsRedactor::redact(sample);
@@ -114,6 +115,7 @@ mod tests {
         assert!(!redacted.contains("AfJohX_secret"));
         assert!(!redacted.contains("rt_super_secret_token"));
         assert!(!redacted.contains("0123456789abcdef0123456789abcdef"));
+        assert!(!redacted.contains("ABCDEFGHIJKLMNOPQRST"));
         assert!(redacted.contains("C:\\Users\\[USER]\\AppData"));
         assert!(redacted.contains("A001 LOGIN [REDACTED]"));
         // Preserves harmless UUIDv7 correlation IDs
