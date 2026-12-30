@@ -263,10 +263,15 @@ impl McpDispatcher {
                 started.elapsed().as_millis() as u64,
             )
             .await;
-            return tool_error_result(
-                id,
-                "MCP server is disabled in Poolb Mail Settings -> MCP.",
-            );
+            let msg = match ctx.source {
+                McpAuditSource::Cli => {
+                    "CLI IPC is disabled in Poolb Mail Settings -> Command Line."
+                }
+                McpAuditSource::McpHttp | McpAuditSource::McpStdio => {
+                    "MCP server is disabled in Poolb Mail Settings -> MCP."
+                }
+            };
+            return tool_error_result(id, msg);
         }
 
         // 2. Lookup tool definition

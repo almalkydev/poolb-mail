@@ -4,8 +4,13 @@
 //! Capabilities:
 //! - API key verification (`GET /domains`) distinguishing invalid keys (`401`) from valid
 //!   sending-only keys (`403`) and full-access keys (`200`).
-//! - Full-access Inbox (Inbound / Receiving) sync via `GET /emails/receiving` & `GET /emails/receiving/{id}`.
-//! - Full-access Sent email sync via `GET /emails` & `GET /emails/{id}`.
+//! - Full-access cursor-paginated Inbox (Inbound / Receiving) sync via
+//!   `GET /emails/receiving?limit=100&after=<id>` & `GET /emails/receiving/{id}`.
+//! - Full-access cursor-paginated Sent email sync via
+//!   `GET /emails?limit=100&after=<id>` & `GET /emails/{id}`.
+//! - Automatic HTTP `429 Too Many Requests` backoff respecting `retry-after` / `ratelimit-reset`.
+//! - Null-safe deserialization for Resend's explicit `null` JSON fields (`cc`, `bcc`, `reply_to`,
+//!   `attachments`, `html`, `text`, etc.).
 //! - Optional HTTPS send fallback (`POST /emails`) when outbound SMTP ports are blocked by a firewall.
 //!
 //! Security guarantees:
@@ -23,7 +28,7 @@ use poolb_core::{
 };
 use reqwest::StatusCode;
 use secrecy::{ExposeSecret, SecretString};
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer};
 use serde_json::{Value, json};
 
 use crate::sanitize::{HtmlSanitizer, SanitizeOptions};
@@ -39,12 +44,25 @@ pub const RESEND_SMTP_PORT: u16 = 465;
 /// Official Resend SMTP fixed username (password is the `re_...` API key).
 pub const RESEND_SMTP_USERNAME: &str = "resend";
 
+/// Maximum retries on HTTP `429 Too Many Requests` per Resend REST call.
+const MAX_RATE_LIMIT_RETRIES: usize = 3;
+
 /// Verified capabilities for a Resend API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResendKeyVerification {
     pub valid: bool,
     pub full_access: bool,
     pub verified_domains: Vec<String>,
+}
+
+/// One cursor-paginated page returned by `GET /emails` or `GET /emails/receiving`.
+#[derive(Debug, Clone, Default)]
+pub struct ResendEmailPage {
+    pub data: Vec<ResendEmailSummary>,
+    pub has_more: bool,
+    /// Optional delay suggested by Resend's `ratelimit-remaining`/`ratelimit-reset` headers
+    /// before issuing the next request.
+    pub suggested_pace_ms: u64,
 }
 
 /// Resend REST API client backed by SSRF-pinned HTTPS (`rustls` + `ring`).
@@ -133,7 +151,10 @@ impl ResendClient {
                 // for valid sending-only keys!
                 let body = resp.text().await.unwrap_or_default();
                 let lower = body.to_ascii_lowercase();
-                if lower.contains("restricted") || lower.contains("only send") || lower.contains("sending") {
+                if lower.contains("restricted")
+                    || lower.contains("only send")
+                    || lower.contains("sending")
+                {
                     Ok(ResendKeyVerification {
                         valid: true,
                         full_access: false,
@@ -234,7 +255,9 @@ impl ResendClient {
             let body = resp.text().await.unwrap_or_default();
             let msg = extract_resend_error(status, &body);
             return match status {
-                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(PoolbError::Unauthorized(msg)),
+                StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => {
+                    Err(PoolbError::Unauthorized(msg))
+                }
                 StatusCode::TOO_MANY_REQUESTS => Err(PoolbError::RateLimited(msg)),
                 _ => Err(PoolbError::Protocol(msg)),
             };
@@ -249,17 +272,32 @@ impl ResendClient {
         Ok(format!("<resend-{id}@resend.dev>"))
     }
 
-    /// Lists recent **Received (Inbound)** emails via `GET /emails/receiving?limit=<limit>`.
+    /// Lists one cursor-paginated page of **Received (Inbound)** emails via
+    /// `GET /emails/receiving?limit=<limit>[&after=<cursor>]`.
     ///
-    /// Returns `Ok(Vec::new())` gracefully for sending-only API keys (`403`) or accounts without
+    /// Returns an empty page gracefully for sending-only API keys (`403`) or accounts without
     /// Resend Inbound enabled (`404`).
+    pub async fn list_received_emails_page(
+        &self,
+        api_key: &SecretString,
+        limit: usize,
+        after: Option<&str>,
+    ) -> PoolbResult<ResendEmailPage> {
+        let mut path = format!("/emails/receiving?limit={}", limit.clamp(1, 100));
+        if let Some(cursor) = after.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = sanitize_path_id(cursor)?;
+            path.push_str(&format!("&after={safe}"));
+        }
+        self.list_endpoint(api_key, &path).await
+    }
+
+    /// Lists recent **Received (Inbound)** emails (single page convenience wrapper).
     pub async fn list_received_emails(
         &self,
         api_key: &SecretString,
         limit: usize,
     ) -> PoolbResult<Vec<ResendEmailSummary>> {
-        self.list_endpoint(api_key, &format!("/emails/receiving?limit={}", limit.clamp(1, 100)))
-            .await
+        Ok(self.list_received_emails_page(api_key, limit, None).await?.data)
     }
 
     /// Fetches full body/headers for a single Received email via `GET /emails/receiving/{id}`.
@@ -268,20 +306,38 @@ impl ResendClient {
         api_key: &SecretString,
         email_id: &str,
     ) -> PoolbResult<ResendEmailDetail> {
-        self.get_detail(api_key, &format!("/emails/receiving/{}", sanitize_path_id(email_id)?))
-            .await
+        self.get_detail(
+            api_key,
+            &format!("/emails/receiving/{}", sanitize_path_id(email_id)?),
+        )
+        .await
     }
 
-    /// Lists recent **Sent** emails via `GET /emails?limit=<limit>`.
+    /// Lists one cursor-paginated page of **Sent** emails via
+    /// `GET /emails?limit=<limit>[&after=<cursor>]`.
     ///
-    /// Returns `Ok(Vec::new())` gracefully for sending-only API keys (`403`).
+    /// Returns an empty page gracefully for sending-only API keys (`403`).
+    pub async fn list_sent_emails_page(
+        &self,
+        api_key: &SecretString,
+        limit: usize,
+        after: Option<&str>,
+    ) -> PoolbResult<ResendEmailPage> {
+        let mut path = format!("/emails?limit={}", limit.clamp(1, 100));
+        if let Some(cursor) = after.map(str::trim).filter(|s| !s.is_empty()) {
+            let safe = sanitize_path_id(cursor)?;
+            path.push_str(&format!("&after={safe}"));
+        }
+        self.list_endpoint(api_key, &path).await
+    }
+
+    /// Lists recent **Sent** emails (single page convenience wrapper).
     pub async fn list_sent_emails(
         &self,
         api_key: &SecretString,
         limit: usize,
     ) -> PoolbResult<Vec<ResendEmailSummary>> {
-        self.list_endpoint(api_key, &format!("/emails?limit={}", limit.clamp(1, 100)))
-            .await
+        Ok(self.list_sent_emails_page(api_key, limit, None).await?.data)
     }
 
     /// Fetches full body/headers for a single Sent email via `GET /emails/{id}`.
@@ -294,44 +350,74 @@ impl ResendClient {
             .await
     }
 
-    async fn list_endpoint(
+    async fn get_with_rate_limit_retry(
         &self,
         api_key: &SecretString,
         path_and_query: &str,
-    ) -> PoolbResult<Vec<ResendEmailSummary>> {
+    ) -> PoolbResult<(StatusCode, u64, String)> {
         let url = format!("{}{path_and_query}", self.base_url);
         let (parsed, client) =
             build_ssrf_pinned_client(&url, self.require_https(), self.timeout, self.ssrf_policy)
                 .await?;
+        let key = api_key.expose_secret().trim();
 
-        let resp = client
-            .get(parsed)
-            .bearer_auth(api_key.expose_secret().trim())
-            .send()
-            .await
-            .map_err(|e| PoolbError::Network(format!("Resend sync failed: {e}")))?;
+        for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
+            let resp = client
+                .get(parsed.clone())
+                .bearer_auth(key)
+                .send()
+                .await
+                .map_err(|e| PoolbError::Network(format!("Resend request failed: {e}")))?;
 
-        match resp.status() {
+            let status = resp.status();
+            let suggested_pace_ms = compute_pace_delay_ms(resp.headers());
+            let retry_after_ms = compute_retry_after_ms(resp.headers());
+            let body = resp.text().await.unwrap_or_default();
+
+            if status == StatusCode::TOO_MANY_REQUESTS && attempt < MAX_RATE_LIMIT_RETRIES {
+                let wait = retry_after_ms.unwrap_or(1100 * (attempt as u64 + 1)).min(5000);
+                tokio::time::sleep(Duration::from_millis(wait)).await;
+                continue;
+            }
+            return Ok((status, suggested_pace_ms, body));
+        }
+
+        Err(PoolbError::RateLimited(
+            "Resend API rate limit reached; will retry on next sync.".to_string(),
+        ))
+    }
+
+    async fn list_endpoint(
+        &self,
+        api_key: &SecretString,
+        path_and_query: &str,
+    ) -> PoolbResult<ResendEmailPage> {
+        let (status, suggested_pace_ms, body) = self
+            .get_with_rate_limit_retry(api_key, path_and_query)
+            .await?;
+
+        match status {
             StatusCode::OK => {
-                let list: ResendEmailList = resp.json().await.unwrap_or_default();
-                Ok(list.data)
+                let list: ResendEmailList = serde_json::from_str(&body).map_err(|e| {
+                    tracing::warn!("Resend list JSON parse failed on {path_and_query}: {e}");
+                    PoolbError::Protocol(format!("invalid Resend list JSON: {e}"))
+                })?;
+                Ok(ResendEmailPage {
+                    data: list.data,
+                    has_more: list.has_more,
+                    suggested_pace_ms,
+                })
             }
-            // Sending-only key (403) or inbound receiving not enabled (404) -> quiet empty list.
-            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Ok(Vec::new()),
-            StatusCode::UNAUTHORIZED => {
-                let body = resp.text().await.unwrap_or_default();
-                Err(PoolbError::Unauthorized(extract_resend_error(
-                    StatusCode::UNAUTHORIZED,
-                    &body,
-                )))
-            }
+            // Sending-only key (403) or inbound receiving not enabled (404) -> quiet empty page.
+            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Ok(ResendEmailPage::default()),
+            StatusCode::UNAUTHORIZED => Err(PoolbError::Unauthorized(extract_resend_error(
+                StatusCode::UNAUTHORIZED,
+                &body,
+            ))),
             StatusCode::TOO_MANY_REQUESTS => Err(PoolbError::RateLimited(
                 "Resend API rate limit reached; will retry on next sync.".to_string(),
             )),
-            status => {
-                let body = resp.text().await.unwrap_or_default();
-                Err(PoolbError::Network(extract_resend_error(status, &body)))
-            }
+            other => Err(PoolbError::Network(extract_resend_error(other, &body))),
         }
     }
 
@@ -340,21 +426,9 @@ impl ResendClient {
         api_key: &SecretString,
         path: &str,
     ) -> PoolbResult<ResendEmailDetail> {
-        let url = format!("{}{path}", self.base_url);
-        let (parsed, client) =
-            build_ssrf_pinned_client(&url, self.require_https(), self.timeout, self.ssrf_policy)
-                .await?;
+        let (status, _pace, body) = self.get_with_rate_limit_retry(api_key, path).await?;
 
-        let resp = client
-            .get(parsed)
-            .bearer_auth(api_key.expose_secret().trim())
-            .send()
-            .await
-            .map_err(|e| PoolbError::Network(format!("Resend message fetch failed: {e}")))?;
-
-        let status = resp.status();
         if !status.is_success() {
-            let body = resp.text().await.unwrap_or_default();
             return match status {
                 StatusCode::UNAUTHORIZED => {
                     Err(PoolbError::Unauthorized(extract_resend_error(status, &body)))
@@ -366,9 +440,36 @@ impl ResendClient {
             };
         }
 
-        resp.json()
-            .await
+        serde_json::from_str(&body)
             .map_err(|e| PoolbError::Protocol(format!("invalid Resend email JSON: {e}")))
+    }
+
+    /// Converts a list [`ResendEmailSummary`] directly into a Poolb [`Message`] so all older and
+    /// newer messages render in Inbox/Sent immediately without waiting on per-message detail calls.
+    #[must_use]
+    pub fn to_poolb_message_from_summary(
+        &self,
+        summary: &ResendEmailSummary,
+        account_id: &AccountId,
+        folder_id: &FolderId,
+        is_sent_folder: bool,
+        sanitize_opts: &SanitizeOptions,
+    ) -> Message {
+        let detail = ResendEmailDetail {
+            id: summary.id.clone(),
+            from: summary.from.clone(),
+            to: summary.to.clone(),
+            cc: summary.cc.clone(),
+            bcc: summary.bcc.clone(),
+            reply_to: summary.reply_to.clone(),
+            subject: summary.subject.clone(),
+            html: summary.html.clone(),
+            text: summary.text.clone(),
+            created_at: summary.created_at.clone(),
+            message_id: summary.message_id.clone(),
+            attachments: summary.attachments.clone(),
+        };
+        self.to_poolb_message(&detail, account_id, folder_id, is_sent_folder, sanitize_opts)
     }
 
     /// Converts a [`ResendEmailDetail`] into a sanitized Poolb [`Message`].
@@ -451,7 +552,13 @@ impl ResendClient {
             .as_deref()
             .map(normalize_thread_subject)
             .filter(|s| !s.is_empty())
-            .map(|norm| format!("resend_thr_{}_{}", account_id, blake3::hash(norm.as_bytes()).to_hex()))
+            .map(|norm| {
+                format!(
+                    "resend_thr_{}_{}",
+                    account_id,
+                    blake3::hash(norm.as_bytes()).to_hex()
+                )
+            })
             .unwrap_or_else(|| format!("resend_thr_{}", detail.id));
 
         Message {
@@ -511,9 +618,72 @@ impl ResendClient {
     }
 }
 
+/// Deserializes a JSON field that may be missing, `null`, a single string, or an array of strings.
+fn deserialize_string_vec_or_null<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val = Option::<Value>::deserialize(deserializer)?;
+    Ok(match val {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                Vec::new()
+            } else {
+                vec![s]
+            }
+        }
+        Some(Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| match v {
+                Value::String(s) if !s.trim().is_empty() => Some(s),
+                _ => None,
+            })
+            .collect(),
+        _ => Vec::new(),
+    })
+}
+
+/// Deserializes a JSON array that may be missing or explicitly `null`.
+fn deserialize_vec_or_null<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    Ok(Option::<Vec<T>>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn compute_retry_after_ms(headers: &reqwest::header::HeaderMap) -> Option<u64> {
+    let raw = headers
+        .get("retry-after")
+        .or_else(|| headers.get("ratelimit-reset"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)?;
+    let secs = raw.parse::<f64>().ok()?;
+    if secs.is_finite() && secs > 0.0 {
+        Some(((secs * 1000.0).ceil() as u64).clamp(250, 5000))
+    } else {
+        None
+    }
+}
+
+fn compute_pace_delay_ms(headers: &reqwest::header::HeaderMap) -> u64 {
+    let remaining = headers
+        .get("ratelimit-remaining")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<u64>().ok());
+    if remaining == Some(0) {
+        return compute_retry_after_ms(headers).unwrap_or(1100);
+    }
+    if remaining.is_some_and(|r| r <= 1) {
+        return 550;
+    }
+    150
+}
+
 #[derive(Debug, Default, Deserialize)]
 struct ResendDomainsList {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     data: Vec<ResendDomain>,
 }
 
@@ -533,8 +703,10 @@ struct ResendSendResponse {
 
 #[derive(Debug, Default, Deserialize)]
 struct ResendEmailList {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     data: Vec<ResendEmailSummary>,
+    #[serde(default)]
+    has_more: bool,
 }
 
 /// Summary record returned by `GET /emails` or `GET /emails/receiving`.
@@ -544,28 +716,13 @@ pub struct ResendEmailSummary {
     pub id: String,
     #[serde(default)]
     pub from: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
     pub to: Vec<String>,
-    #[serde(default)]
-    pub subject: Option<String>,
-    #[serde(default)]
-    pub created_at: String,
-}
-
-/// Full email record returned by `GET /emails/{id}` or `GET /emails/receiving/{id}`.
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct ResendEmailDetail {
-    #[serde(default)]
-    pub id: String,
-    #[serde(default)]
-    pub from: Option<String>,
-    #[serde(default)]
-    pub to: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
     pub cc: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
     pub bcc: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
     pub reply_to: Vec<String>,
     #[serde(default)]
     pub subject: Option<String>,
@@ -577,7 +734,36 @@ pub struct ResendEmailDetail {
     pub created_at: String,
     #[serde(default)]
     pub message_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
+    pub attachments: Vec<Value>,
+}
+
+/// Full email record returned by `GET /emails/{id}` or `GET /emails/receiving/{id}`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ResendEmailDetail {
     #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub to: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub cc: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub bcc: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub reply_to: Vec<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     pub attachments: Vec<Value>,
 }
 
@@ -597,7 +783,11 @@ fn sanitize_path_id(raw: &str) -> PoolbResult<&str> {
 
 fn format_resend_address(addr: &EmailAddress) -> String {
     match addr.name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-        Some(name) => format!("{} <{}>", name.replace(['"', '\r', '\n'], ""), addr.email.trim()),
+        Some(name) => format!(
+            "{} <{}>",
+            name.replace(['"', '\r', '\n'], ""),
+            addr.email.trim()
+        ),
         None => addr.email.trim().to_string(),
     }
 }
@@ -622,12 +812,25 @@ fn parse_resend_timestamp(raw: &str) -> Option<TimestampMs> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
         return Some(dt.timestamp_millis());
     }
-    // Resend frequently returns `"2025-04-08 14:32:10.123456+00"` (space separator + short tz).
+    // Resend frequently returns `"2025-04-08 14:32:10.123456+00"` or `"+0000"`.
     let normalized = t.replace(' ', "T");
-    let with_colon_tz = if normalized.ends_with("+00") {
+    let with_colon_tz = if normalized.ends_with("+00") || normalized.ends_with("-00") {
         format!("{normalized}:00")
-    } else if normalized.ends_with("-00") {
-        format!("{normalized}:00")
+    } else if normalized.len() > 5
+        && (normalized.as_bytes()[normalized.len() - 5] == b'+'
+            || normalized.as_bytes()[normalized.len() - 5] == b'-')
+        && normalized[normalized.len() - 4..]
+            .bytes()
+            .all(|b| b.is_ascii_digit())
+    {
+        let split = normalized.len() - 2;
+        format!("{}:{}", &normalized[..split], &normalized[split..])
+    } else if !normalized.ends_with('Z')
+        && !normalized.ends_with('z')
+        && !normalized.contains('+')
+        && normalized.matches('-').count() == 2
+    {
+        format!("{normalized}Z")
     } else {
         normalized
     };
@@ -673,9 +876,58 @@ mod tests {
     fn parses_resend_timestamps_and_addresses() {
         assert!(parse_resend_timestamp("2026-04-08T14:32:10.123Z").is_some());
         assert!(parse_resend_timestamp("2026-04-08 14:32:10.123456+00").is_some());
+        assert!(parse_resend_timestamp("2026-04-08 14:32:10+0000").is_some());
+        assert!(parse_resend_timestamp("2026-04-08 14:32:10").is_some());
         let addr = parse_single_address("Acme Team <hello@acme.dev>");
         assert_eq!(addr.email, "hello@acme.dev");
         assert_eq!(addr.name.as_deref(), Some("Acme Team"));
+    }
+
+    #[test]
+    fn deserializes_explicit_null_fields_from_real_resend_payloads() {
+        let list_json = r#"{
+            "object": "list",
+            "has_more": true,
+            "data": [{
+                "id": "4ef9a417-02e9-4d39-ad75-9611e0fcc33c",
+                "from": "Acme <hello@acme.dev>",
+                "to": ["user@example.com"],
+                "cc": null,
+                "bcc": null,
+                "reply_to": null,
+                "subject": "Welcome",
+                "html": null,
+                "text": null,
+                "attachments": null,
+                "created_at": "2026-04-08 14:32:10.123456+00"
+            }]
+        }"#;
+        let list: ResendEmailList = serde_json::from_str(list_json).expect("null fields must parse");
+        assert!(list.has_more);
+        assert_eq!(list.data.len(), 1);
+        assert!(list.data[0].cc.is_empty());
+        assert!(list.data[0].bcc.is_empty());
+        assert!(list.data[0].reply_to.is_empty());
+        assert!(list.data[0].attachments.is_empty());
+
+        let detail_json = r#"{
+            "id": "4ef9a417-02e9-4d39-ad75-9611e0fcc33c",
+            "from": "Acme <hello@acme.dev>",
+            "to": "user@example.com",
+            "cc": null,
+            "bcc": null,
+            "reply_to": null,
+            "subject": "Welcome",
+            "html": "<p>Hi</p>",
+            "text": null,
+            "attachments": null,
+            "created_at": "2026-04-08T14:32:10.123Z"
+        }"#;
+        let detail: ResendEmailDetail =
+            serde_json::from_str(detail_json).expect("detail null fields must parse");
+        assert_eq!(detail.to, vec!["user@example.com".to_string()]);
+        assert!(detail.cc.is_empty());
+        assert!(detail.attachments.is_empty());
     }
 
     #[test]

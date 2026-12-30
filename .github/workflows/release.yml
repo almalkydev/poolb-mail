@@ -106,12 +106,17 @@ jobs:
       - name: Build release CLI (poolb.exe)
         run: cargo build --release -p poolb-cli
 
+      - name: Stage poolb.exe into Tauri bundle resources
+        shell: pwsh
+        run: |
+          Copy-Item -Path "target/release/poolb.exe" -Destination "apps/desktop/src-tauri/resources/poolb.exe" -Force
+
       - name: Build Tauri NSIS Windows installer
         shell: pwsh
         env:
           POOLB_UPDATE_PUBKEY: ${{ vars.POOLB_UPDATE_PUBKEY }}
         run: |
-          pnpm --dir apps/desktop tauri build --bundles nsis
+          pnpm --dir apps/desktop tauri build --bundles nsis --config src-tauri/tauri.release.conf.json
 
       - name: Stage release artifacts, SHA256SUMS.txt, and latest.json
         shell: pwsh
@@ -134,29 +139,54 @@ jobs:
           }
 
           $cli = Get-Item "target/release/poolb.exe"
+          $desktopExe = Get-Item "target/release/poolb-desktop.exe"
+          $webviewDll = Get-Item "apps/desktop/src-tauri/resources/WebView2Loader.dll"
+
           # Use a hyphenated filename without spaces so GitHub Release download URLs match latest.json verbatim.
           $canonicalSetupName = "Poolb-Mail-$env:RELEASE_VERSION-x64-setup.exe"
+          $canonicalFastZipName = "Poolb-Mail-$env:RELEASE_VERSION-x64-update.zip"
           $stagedSetup = Copy-Item -Path $setup.FullName -Destination (Join-Path $outDir $canonicalSetupName) -PassThru
           $stagedCli = Copy-Item -Path $cli.FullName -Destination (Join-Path $outDir "poolb.exe") -PassThru
 
+          # Build fast-update ZIP payload (CompressionLevel::Fastest -> sub-second native atomic swap on Restart to Update)
+          Add-Type -AssemblyName System.IO.Compression
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
+          $fastZipPath = Join-Path $outDir $canonicalFastZipName
+          if (Test-Path $fastZipPath) { Remove-Item -Force $fastZipPath }
+          $zip = [System.IO.Compression.ZipFile]::Open($fastZipPath, [System.IO.Compression.ZipArchiveMode]::Create)
+          try {
+            $level = [System.IO.Compression.CompressionLevel]::Fastest
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $desktopExe.FullName, "poolb-desktop.exe", $level) | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $cli.FullName, "poolb.exe", $level) | Out-Null
+            [System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $webviewDll.FullName, "WebView2Loader.dll", $level) | Out-Null
+          } finally {
+            $zip.Dispose()
+          }
+          $stagedFastZip = Get-Item $fastZipPath
+
           $setupHash = (Get-FileHash -Algorithm SHA256 -Path $stagedSetup.FullName).Hash.ToLowerInvariant()
+          $fastZipHash = (Get-FileHash -Algorithm SHA256 -Path $stagedFastZip.FullName).Hash.ToLowerInvariant()
           $cliHash = (Get-FileHash -Algorithm SHA256 -Path $stagedCli.FullName).Hash.ToLowerInvariant()
 
           $sums = @(
             "$setupHash *$($stagedSetup.Name)",
+            "$fastZipHash *$($stagedFastZip.Name)",
             "$cliHash *$($stagedCli.Name)"
           ) -join "`n"
           $utf8NoBom = [System.Text.UTF8Encoding]::new($false)
           [System.IO.File]::WriteAllText((Join-Path $outDir "SHA256SUMS.txt"), ($sums + "`n"), $utf8NoBom)
 
           $downloadUrl = "https://github.com/$env:GITHUB_REPO/releases/download/$env:RELEASE_TAG/$($stagedSetup.Name)"
+          $fastZipUrl = "https://github.com/$env:GITHUB_REPO/releases/download/$env:RELEASE_TAG/$($stagedFastZip.Name)"
           $releaseUrl = "https://github.com/$env:GITHUB_REPO/releases/tag/$env:RELEASE_TAG"
 
           # Optional Ed25519 manifest signature (canonical payload verified by updater.rs).
           $signature = ""
+          $fastZipSignature = ""
           if ($env:POOLB_UPDATE_SIGNING_KEY -and $env:POOLB_UPDATE_SIGNING_KEY.Trim().Length -gt 0) {
             $signScript = "const crypto=require('crypto');const pem=process.env.POOLB_UPDATE_SIGNING_KEY.replace(/\\n/g,'\n');const payload=Buffer.from(['poolb-mail-update:v1',process.env.RELEASE_VERSION,process.argv[1],process.argv[2]].join('\n'),'utf8');const key=crypto.createPrivateKey(pem);process.stdout.write(crypto.sign(null,payload,key).toString('base64'));"
             $signature = node -e $signScript $downloadUrl $setupHash
+            $fastZipSignature = node -e $signScript $fastZipUrl $fastZipHash
           }
 
           $pubDate = (Get-Date).ToUniversalTime().ToString("yyyy-MM-ddTHH:mm:ssZ")
@@ -176,6 +206,13 @@ jobs:
             url          = $downloadUrl
             sha256       = $setupHash
             signature    = $signature
+            fast_update  = [ordered]@{
+              url        = $fastZipUrl
+              sha256     = $fastZipHash
+              signature  = $fastZipSignature
+              asset_name = $stagedFastZip.Name
+              asset_size = [int64]$stagedFastZip.Length
+            }
             platforms    = [ordered]@{
               "windows-x86_64" = [ordered]@{
                 url        = $downloadUrl
@@ -201,5 +238,6 @@ jobs:
           prerelease: ${{ steps.version.outputs.prerelease == 'true' }}
           files: |
             release-artifacts/*.exe
+            release-artifacts/*.zip
             release-artifacts/SHA256SUMS.txt
             release-artifacts/latest.json

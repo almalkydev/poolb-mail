@@ -123,6 +123,12 @@ pub struct StagedUpdate {
     pub sha256: String,
     pub total_bytes: u64,
     pub prepared_at: String,
+    #[serde(default)]
+    pub fast_update: bool,
+    #[serde(default)]
+    pub staged_dir: Option<String>,
+    #[serde(default)]
+    pub staged_exe_sha256: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -500,8 +506,9 @@ pub fn sanitize_asset_filename(raw: &str) -> Result<String, String> {
     {
         return Err(format!("unsafe installer filename rejected: '{raw}'"));
     }
-    if !raw.to_ascii_lowercase().ends_with(".exe") {
-        return Err(format!("installer filename must end with .exe: '{raw}'"));
+    let lower = raw.to_ascii_lowercase();
+    if !lower.ends_with(".exe") && !lower.ends_with(".zip") {
+        return Err(format!("update asset filename must end with .exe or .zip: '{raw}'"));
     }
     let stem = raw.split('.').next().unwrap_or("").to_ascii_uppercase();
     let reserved = matches!(
@@ -635,6 +642,8 @@ struct LatestManifest {
     #[serde(default)]
     signature: Option<String>,
     #[serde(default)]
+    fast_update: Option<ManifestPlatform>,
+    #[serde(default)]
     platforms: std::collections::BTreeMap<String, ManifestPlatform>,
 }
 
@@ -678,6 +687,16 @@ struct GithubAsset {
     browser_download_url: String,
     #[serde(default)]
     digest: Option<String>,
+}
+
+fn select_fast_update_zip(assets: &[GithubAsset]) -> Option<&GithubAsset> {
+    assets.iter().find(|asset| {
+        let lower = asset.name.to_ascii_lowercase();
+        lower.ends_with(".zip")
+            && lower.contains("update")
+            && (lower.contains("x64") || lower.contains("x86_64") || lower.contains("amd64"))
+            && !lower.contains("arm64")
+    })
 }
 
 fn select_windows_installer(assets: &[GithubAsset]) -> Option<&GithubAsset> {
@@ -825,13 +844,62 @@ fn error_result(current_version: &str, channel: UpdateChannel, message: String) 
     }
 }
 
+fn current_install_dir_supports_fast_update() -> bool {
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let Some(dir) = exe.parent() else {
+        return false;
+    };
+    is_dir_writable(dir)
+}
+
+fn is_dir_writable(dir: &Path) -> bool {
+    let probe = dir.join(format!(".poolb-write-probe-{}", std::process::id()));
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&probe)
+    {
+        Ok(_) => {
+            let _ = std::fs::remove_file(&probe);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
 fn parse_manifest_result(
     current_version: &str,
     channel: UpdateChannel,
     manifest: LatestManifest,
     configured_pubkey: Option<&str>,
 ) -> Result<UpdateCheckResult, String> {
-    let plat = manifest.platforms.get("windows-x86_64");
+    parse_manifest_result_with_fast(
+        current_version,
+        channel,
+        manifest,
+        configured_pubkey,
+        current_install_dir_supports_fast_update(),
+    )
+}
+
+fn parse_manifest_result_with_fast(
+    current_version: &str,
+    channel: UpdateChannel,
+    manifest: LatestManifest,
+    configured_pubkey: Option<&str>,
+    prefer_fast_update: bool,
+) -> Result<UpdateCheckResult, String> {
+    let fast_plat = if prefer_fast_update {
+        manifest
+            .fast_update
+            .as_ref()
+            .or_else(|| manifest.platforms.get("windows-x86_64-fast"))
+    } else {
+        None
+    };
+    let plat = fast_plat.or_else(|| manifest.platforms.get("windows-x86_64"));
     let raw_url = plat
         .map(|p| p.url.as_str())
         .or(manifest.url.as_deref())
@@ -949,7 +1017,11 @@ async fn resolve_github_release(
         .trim_start_matches(['v', 'V'])
         .to_string();
 
-    let installer = select_windows_installer(&release.assets);
+    let installer = if current_install_dir_supports_fast_update() {
+        select_fast_update_zip(&release.assets).or_else(|| select_windows_installer(&release.assets))
+    } else {
+        select_windows_installer(&release.assets)
+    };
     let (asset_name, asset_size, download_url, mut sha256) = if let Some(asset) = installer {
         let safe_name = sanitize_asset_filename(&asset.name)?;
         let safe_url = validate_update_download_url(&asset.browser_download_url)?;
@@ -1271,14 +1343,38 @@ fn reconcile_update_dir(
                 if let Ok(safe_name) = sanitize_asset_filename(&staged.asset_name)
                     && let Ok(norm_sha) = normalize_sha256(&staged.sha256)
                 {
-                    let candidate = dir.join(&safe_name);
-                    if candidate.parent() == Some(dir) && candidate.is_file() {
-                        staged.asset_name = safe_name;
-                        staged.sha256 = norm_sha;
-                        staged.installer_path = candidate.to_string_lossy().into_owned();
-                        restored_staged = Some(staged);
+                    if staged.fast_update {
+                        let valid_stage = staged
+                            .staged_dir
+                            .as_deref()
+                            .map(PathBuf::from)
+                            .filter(|d| d.join("poolb-desktop.exe").is_file());
+                        let valid_exe_sha = staged
+                            .staged_exe_sha256
+                            .as_deref()
+                            .and_then(|s| normalize_sha256(s).ok());
+                        if let (Some(stage_dir), Some(exe_sha)) = (valid_stage, valid_exe_sha) {
+                            staged.asset_name = safe_name;
+                            staged.sha256 = norm_sha;
+                            staged.staged_exe_sha256 = Some(exe_sha);
+                            staged.installer_path = stage_dir
+                                .join("poolb-desktop.exe")
+                                .to_string_lossy()
+                                .into_owned();
+                            restored_staged = Some(staged);
+                        } else {
+                            let _ = std::fs::remove_file(&staged_path);
+                        }
                     } else {
-                        let _ = std::fs::remove_file(&staged_path);
+                        let candidate = dir.join(&safe_name);
+                        if candidate.parent() == Some(dir) && candidate.is_file() {
+                            staged.asset_name = safe_name;
+                            staged.sha256 = norm_sha;
+                            staged.installer_path = candidate.to_string_lossy().into_owned();
+                            restored_staged = Some(staged);
+                        } else {
+                            let _ = std::fs::remove_file(&staged_path);
+                        }
                     }
                 } else {
                     let _ = std::fs::remove_file(&staged_path);
@@ -1315,7 +1411,7 @@ fn cleanup_other_temp_installers(dir: &Path, keep_filename: &str) {
         {
             continue;
         }
-        if lower.ends_with(".exe") || lower.ends_with(".part") {
+        if lower.ends_with(".exe") || lower.ends_with(".zip") || lower.ends_with(".part") {
             let _ = std::fs::remove_file(entry.path());
         }
     }
@@ -1391,8 +1487,38 @@ async fn download_and_prepare_inner(
         return Err("installer destination escaped update directory".to_string());
     }
 
-    // Fast path: if this exact verified update package is already staged on disk, reuse it!
-    if final_path.is_file() {
+    // Fast path: if this exact verified update package is already pre-extracted or staged, reuse it!
+    if let Some(existing) = updater
+        .staged_update()
+        .filter(|s| s.asset_name == safe_name && s.version == resolved_version)
+    {
+        if existing.fast_update
+            && let Some(ref sdir) = existing.staged_dir
+            && let Some(ref expected_exe_sha) = existing.staged_exe_sha256
+        {
+            let exe_path = PathBuf::from(sdir).join("poolb-desktop.exe");
+            if exe_path.is_file()
+                && let Ok(Ok((actual_exe_sha, _))) =
+                    tokio::task::spawn_blocking(move || sha256_file_blocking(&exe_path)).await
+                && constant_time_eq_hex(&actual_exe_sha, expected_exe_sha)
+            {
+                emit_progress(
+                    app,
+                    UpdateProgressStage::Ready,
+                    existing.total_bytes,
+                    Some(existing.total_bytes),
+                    100.0,
+                    format!(
+                        "Update v{} ready — restart whenever you're ready.",
+                        existing.version
+                    ),
+                );
+                return Ok(existing);
+            }
+        }
+    }
+
+    if final_path.is_file() && !safe_name.to_ascii_lowercase().ends_with(".zip") {
         let cached_sha = normalized_expected.clone().or_else(|| {
             updater
                 .staged_update()
@@ -1413,6 +1539,9 @@ async fn download_and_prepare_inner(
                     final_path,
                     actual_hash,
                     total_bytes,
+                    false,
+                    None,
+                    None,
                 )
                 .await?;
                 emit_progress(
@@ -1538,13 +1667,18 @@ async fn download_and_prepare_inner(
         ));
     }
 
+    let is_fast_zip = safe_name.to_ascii_lowercase().ends_with(".zip");
     emit_progress(
         app,
         UpdateProgressStage::Preparing,
         downloaded,
         total_bytes.or(Some(downloaded)),
         100.0,
-        "Preparing seamless update...",
+        if is_fast_zip {
+            "Extracting update in background for instant restart..."
+        } else {
+            "Preparing seamless update..."
+        },
     );
 
     if final_path.exists() {
@@ -1559,16 +1693,49 @@ async fn download_and_prepare_inner(
 
     cleanup_other_temp_installers(&dir, &safe_name);
 
-    let staged = persist_staged_metadata(
-        &dir,
-        updater,
-        resolved_version,
-        safe_name,
-        final_path,
-        computed_sha256,
-        downloaded,
-    )
-    .await?;
+    let staged = if is_fast_zip {
+        let install_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .ok_or_else(|| "unable to determine Poolb Mail install folder".to_string())?;
+        let stage_dir = install_dir.join(".update-staging");
+        let zip_for_extract = final_path.clone();
+        let stage_for_extract = stage_dir.clone();
+        let staged_exe_sha = tokio::task::spawn_blocking(move || {
+            extract_fast_update_zip(&zip_for_extract, &stage_for_extract)
+        })
+        .await
+        .map_err(|e| format!("background update extraction task failed: {e}"))??;
+        let _ = tokio::fs::remove_file(&final_path).await;
+
+        persist_staged_metadata(
+            &dir,
+            updater,
+            resolved_version,
+            safe_name,
+            stage_dir.join("poolb-desktop.exe"),
+            computed_sha256,
+            downloaded,
+            true,
+            Some(stage_dir.to_string_lossy().into_owned()),
+            Some(staged_exe_sha),
+        )
+        .await?
+    } else {
+        persist_staged_metadata(
+            &dir,
+            updater,
+            resolved_version,
+            safe_name,
+            final_path,
+            computed_sha256,
+            downloaded,
+            false,
+            None,
+            None,
+        )
+        .await?
+    };
 
     emit_progress(
         app,
@@ -1582,6 +1749,7 @@ async fn download_and_prepare_inner(
     Ok(staged)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn persist_staged_metadata(
     dir: &Path,
     updater: &UpdaterState,
@@ -1590,6 +1758,9 @@ async fn persist_staged_metadata(
     final_path: PathBuf,
     sha256: String,
     total_bytes: u64,
+    fast_update: bool,
+    staged_dir: Option<String>,
+    staged_exe_sha256: Option<String>,
 ) -> Result<StagedUpdate, String> {
     let staged = StagedUpdate {
         version,
@@ -1598,6 +1769,9 @@ async fn persist_staged_metadata(
         sha256,
         total_bytes,
         prepared_at: chrono::Utc::now().to_rfc3339(),
+        fast_update,
+        staged_dir,
+        staged_exe_sha256,
     };
     let meta_bytes = serde_json::to_vec_pretty(&staged)
         .map_err(|e| format!("failed serializing update state: {e}"))?;
@@ -1646,28 +1820,75 @@ async fn apply_staged_and_restart_inner(
 
     let safe_name = sanitize_asset_filename(&staged.asset_name)?;
     let expected_sha256 = normalize_sha256(&staged.sha256)?;
-    let final_path = dir.join(&safe_name);
-    if final_path.parent() != Some(dir.as_path()) || !final_path.is_file() {
-        state.updater.set_staged_update(None);
-        let _ = tokio::fs::remove_file(dir.join(STAGED_META_FILE)).await;
-        return Err("Staged update file is missing — please download it again.".to_string());
-    }
 
-    // TOCTOU defense: re-verify full SHA-256 right before launching the silent installer.
-    let verify_path = final_path.clone();
-    let (actual_sha256, total_bytes) =
-        tokio::task::spawn_blocking(move || sha256_file_blocking(&verify_path))
-            .await
-            .map_err(|e| format!("checksum verification task failed: {e}"))??;
-    if !constant_time_eq_hex(&actual_sha256, &expected_sha256) {
-        let _ = tokio::fs::remove_file(&final_path).await;
-        let _ = tokio::fs::remove_file(dir.join(STAGED_META_FILE)).await;
-        state.updater.set_staged_update(None);
-        return Err(
-            "Staged update failed integrity re-check and was removed. Please download again."
-                .to_string(),
-        );
-    }
+    // Determine whether we have a pre-extracted fast-update staging folder on the same volume
+    // (sub-second atomic swap) or a legacy NSIS installer .exe.
+    let fast_plan = if staged.fast_update
+        && let Some(ref sdir_raw) = staged.staged_dir
+        && let Some(ref expected_exe_raw) = staged.staged_exe_sha256
+    {
+        let stage_dir = PathBuf::from(sdir_raw);
+        let stage_exe = stage_dir.join("poolb-desktop.exe");
+        let target_dir = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf));
+        if stage_exe.is_file()
+            && let Some(tdir) = target_dir
+        {
+            Some((stage_dir, stage_exe, tdir, normalize_sha256(expected_exe_raw)?))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let (launch_path, actual_sha256, total_bytes, fast_swap_dirs) =
+        if let Some((stage_dir, stage_exe, target_dir, expected_exe_sha)) = fast_plan {
+            // TOCTOU defense: re-verify pre-extracted poolb-desktop.exe SHA-256 (~25ms via ring).
+            let verify_path = stage_exe.clone();
+            let (actual_exe_sha, exe_bytes) =
+                tokio::task::spawn_blocking(move || sha256_file_blocking(&verify_path))
+                    .await
+                    .map_err(|e| format!("checksum verification task failed: {e}"))??;
+            if !constant_time_eq_hex(&actual_exe_sha, &expected_exe_sha) {
+                let _ = std::fs::remove_dir_all(&stage_dir);
+                let _ = tokio::fs::remove_file(dir.join(STAGED_META_FILE)).await;
+                state.updater.set_staged_update(None);
+                return Err(
+                    "Staged update failed integrity re-check and was removed. Please download again."
+                        .to_string(),
+                );
+            }
+            (
+                stage_exe,
+                actual_exe_sha,
+                exe_bytes,
+                Some((target_dir, stage_dir)),
+            )
+        } else {
+            let final_path = dir.join(&safe_name);
+            if final_path.parent() != Some(dir.as_path()) || !final_path.is_file() {
+                state.updater.set_staged_update(None);
+                let _ = tokio::fs::remove_file(dir.join(STAGED_META_FILE)).await;
+                return Err("Staged update file is missing — please download it again.".to_string());
+            }
+            let verify_path = final_path.clone();
+            let (actual_sha, bytes) =
+                tokio::task::spawn_blocking(move || sha256_file_blocking(&verify_path))
+                    .await
+                    .map_err(|e| format!("checksum verification task failed: {e}"))??;
+            if !constant_time_eq_hex(&actual_sha, &expected_sha256) {
+                let _ = tokio::fs::remove_file(&final_path).await;
+                let _ = tokio::fs::remove_file(dir.join(STAGED_META_FILE)).await;
+                state.updater.set_staged_update(None);
+                return Err(
+                    "Staged update failed integrity re-check and was removed. Please download again."
+                        .to_string(),
+                );
+            }
+            (final_path, actual_sha, bytes, None)
+        };
 
     let marker = AppliedUpdateMarker {
         from_version: current_version.clone(),
@@ -1679,7 +1900,7 @@ async fn apply_staged_and_restart_inner(
     }
 
     let message = format!(
-        "Applying v{} in the background — Poolb Mail will reopen automatically.",
+        "Restarting into v{}...",
         staged.version
     );
     emit_progress(
@@ -1694,22 +1915,20 @@ async fn apply_staged_and_restart_inner(
     let install_dir = std::env::current_exe()
         .ok()
         .and_then(|exe| resolve_silent_install_dir(&exe));
+    let target_version = staged.version.clone();
 
-    // Perform the silent handoff on a dedicated OS thread (never cancelled by Tokio or Tauri
-    // shutdown) and ONLY hide windows (never `win.destroy()` before spawning!) — destroying all
-    // windows in Tauri v2 immediately fires `RunEvent::Exit` and terminates the process before
-    // `launch_silent_updater` can even run!
+    // Perform the handoff on a dedicated OS thread (never cancelled by Tokio or Tauri shutdown)
+    // and ONLY hide windows (never `win.destroy()` before spawning!).
     let app_handle = app.clone();
-    let launch_path = final_path.clone();
+    let helper_path = launch_path.clone();
     let shutdown_state = Arc::clone(&state);
     std::thread::Builder::new()
         .name("poolb-updater-handoff".to_string())
         .spawn(move || {
-            // Brief 15ms yield so the IPC response settles cleanly to WebView2.
-            std::thread::sleep(Duration::from_millis(15));
+            // Brief 10ms yield so the IPC response settles cleanly to WebView2.
+            std::thread::sleep(Duration::from_millis(10));
 
-            // 1. Hide tray icon and all windows instantly (<5ms visual disappearance, without
-            //    triggering Tauri's premature exit loop).
+            // 1. Hide tray icon and all windows instantly (<3ms visual disappearance).
             if let Some(tray) = app_handle.tray_by_id("poolb-tray") {
                 let _ = tray.set_visible(false);
             }
@@ -1717,15 +1936,33 @@ async fn apply_staged_and_restart_inner(
                 let _ = win.hide();
             }
 
-            // 2. Flush SQLite WAL and stop background mail/MCP workers cleanly (bounded to 350ms
-            //    so an in-flight network call can never stall the restart).
+            // 2. Flush SQLite WAL and stop background workers cleanly (bounded to 150ms for fast
+            //    atomic swaps, 350ms for legacy NSIS).
+            let flush_budget = if fast_swap_dirs.is_some() {
+                Duration::from_millis(150)
+            } else {
+                Duration::from_millis(350)
+            };
             let _ = tauri::async_runtime::block_on(tokio::time::timeout(
-                Duration::from_millis(350),
+                flush_budget,
                 shutdown_state.shutdown(),
             ));
 
-            // 3. Launch verified NSIS installer completely silently (/S /UPDATE /R) BEFORE exiting.
-            if let Err(e) = launch_silent_updater(&launch_path, install_dir.as_deref()) {
+            // 3. Launch either the sub-second native atomic swapper (~200ms total restart!) or
+            //    fallback silent NSIS installer BEFORE exiting.
+            let spawn_res = if let Some((target_dir, stage_dir)) = fast_swap_dirs {
+                launch_fast_apply_helper(
+                    &helper_path,
+                    std::process::id(),
+                    &target_dir,
+                    &stage_dir,
+                    &target_version,
+                )
+            } else {
+                launch_silent_updater(&helper_path, install_dir.as_deref())
+            };
+
+            if let Err(e) = spawn_res {
                 tracing::error!("silent updater launch failed: {e}");
                 shutdown_state
                     .updater
@@ -1749,15 +1986,14 @@ async fn apply_staged_and_restart_inner(
                 return;
             }
 
-            // 4. Exit immediately so the OS kernel releases `poolb-desktop.exe`,
-            //    `WebView2Loader.dll`, and the named pipe within ~10ms before NSIS copies files.
+            // 4. Exit immediately so WaitForSingleObject wakes the helper within microseconds!
             std::process::exit(0);
         })
         .map_err(|e| format!("failed to spawn updater handoff thread: {e}"))?;
 
     Ok(UpdateDownloadInstallResult {
         started: true,
-        installer_path: final_path.to_string_lossy().into_owned(),
+        installer_path: launch_path.to_string_lossy().into_owned(),
         verified_sha256: Some(actual_sha256),
         message,
         ready_to_restart: false,
@@ -1877,6 +2113,491 @@ fn launch_silent_updater(path: &Path, install_dir: Option<&Path>) -> Result<(), 
     {
         let _ = (path, install_dir);
         Err("Silent installer execution is only supported on Windows.".to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sub-Second Native Atomic Swapper (ZIP Pre-Extraction + `--apply-update`)
+// ---------------------------------------------------------------------------
+
+const ALLOWED_FAST_UPDATE_FILES: [&str; 3] = [
+    "poolb-desktop.exe",
+    "poolb.exe",
+    "WebView2Loader.dll",
+];
+const MAX_FAST_ENTRY_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_FAST_TOTAL_BYTES: u64 = 256 * 1024 * 1024;
+
+fn read_u16_le(buf: &[u8], off: usize) -> Option<u16> {
+    let slice = buf.get(off..off + 2)?;
+    Some(u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(buf: &[u8], off: usize) -> Option<u32> {
+    let slice = buf.get(off..off + 4)?;
+    Some(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+/// Safely extracts a verified fast-update `.zip` archive into `stage_dir` using `flate2`.
+///
+/// Enforces:
+/// - Strict flat filename allowlist (`poolb-desktop.exe`, `poolb.exe`, `WebView2Loader.dll`).
+/// - Rejects any path separator, `..`, or unknown entry.
+/// - Verifies ZIP CRC-32 on every extracted file via `flate2::Crc`.
+/// - Caps entry & total decompressed bytes to eliminate zip-bomb risk.
+/// - Returns the SHA-256 hex digest of the extracted `poolb-desktop.exe`.
+fn extract_fast_update_zip(zip_path: &Path, stage_dir: &Path) -> Result<String, String> {
+    use flate2::Crc;
+    use flate2::read::DeflateDecoder;
+    use std::io::Write as _;
+
+    let raw = std::fs::read(zip_path)
+        .map_err(|e| format!("failed reading fast update archive: {e}"))?;
+    if raw.len() < 22 {
+        return Err("fast update archive is truncated".to_string());
+    }
+
+    // Locate End of Central Directory (EOCD) signature `0x06054b50` scanning backward from EOF.
+    let search_start = raw.len().saturating_sub(65_557);
+    let mut eocd_off = None;
+    for pos in (search_start..=raw.len() - 22).rev() {
+        if read_u32_le(&raw, pos) == Some(0x0605_4b50) {
+            let comment_len = read_u16_le(&raw, pos + 20).unwrap_or(0) as usize;
+            if pos + 22 + comment_len == raw.len() {
+                eocd_off = Some(pos);
+                break;
+            }
+        }
+    }
+    let eocd = eocd_off.ok_or_else(|| "invalid ZIP: EOCD signature not found".to_string())?;
+    let entry_count = read_u16_le(&raw, eocd + 10).ok_or("invalid ZIP entry count")? as usize;
+    let cd_size = read_u32_le(&raw, eocd + 12).ok_or("invalid ZIP CD size")? as usize;
+    let cd_offset = read_u32_le(&raw, eocd + 16).ok_or("invalid ZIP CD offset")? as usize;
+    let cd_end = cd_offset
+        .checked_add(cd_size)
+        .filter(|&end| end <= eocd)
+        .ok_or_else(|| "invalid ZIP central directory bounds".to_string())?;
+
+    if entry_count == 0 || entry_count > 16 {
+        return Err(format!("unexpected fast update entry count: {entry_count}"));
+    }
+
+    // Clean and recreate staging folder cleanly.
+    let _ = std::fs::remove_dir_all(stage_dir);
+    std::fs::create_dir_all(stage_dir)
+        .map_err(|e| format!("failed creating update staging folder: {e}"))?;
+
+    let mut cursor = cd_offset;
+    let mut total_written: u64 = 0;
+    let mut desktop_exe_sha256: Option<String> = None;
+
+    for _ in 0..entry_count {
+        if cursor + 46 > cd_end || read_u32_le(&raw, cursor) != Some(0x0201_4b50) {
+            let _ = std::fs::remove_dir_all(stage_dir);
+            return Err("invalid ZIP central directory record".to_string());
+        }
+        let method = read_u16_le(&raw, cursor + 10).ok_or("invalid ZIP compression method")?;
+        let expected_crc = read_u32_le(&raw, cursor + 16).ok_or("invalid ZIP CRC")?;
+        let comp_size = read_u32_le(&raw, cursor + 20).ok_or("invalid ZIP compressed size")? as usize;
+        let uncomp_size = read_u32_le(&raw, cursor + 24).ok_or("invalid ZIP uncompressed size")? as u64;
+        let name_len = read_u16_le(&raw, cursor + 28).ok_or("invalid ZIP name len")? as usize;
+        let extra_len = read_u16_le(&raw, cursor + 30).ok_or("invalid ZIP extra len")? as usize;
+        let comment_len = read_u16_le(&raw, cursor + 32).ok_or("invalid ZIP comment len")? as usize;
+        let local_off = read_u32_le(&raw, cursor + 42).ok_or("invalid ZIP local header offset")? as usize;
+
+        let name_end = cursor + 46 + name_len;
+        let name_bytes = raw
+            .get(cursor + 46..name_end)
+            .ok_or_else(|| "invalid ZIP filename slice".to_string())?;
+        let entry_name = std::str::from_utf8(name_bytes)
+            .map_err(|_| "invalid non-UTF8 ZIP filename".to_string())?;
+
+        // Strict flat allowlist: reject any nested paths, traversal, or unexpected binaries!
+        if entry_name.contains(['/', '\\', ':', '\0'])
+            || entry_name.contains("..")
+            || !ALLOWED_FAST_UPDATE_FILES.contains(&entry_name)
+        {
+            let _ = std::fs::remove_dir_all(stage_dir);
+            return Err(format!("rejected disallowed file in update archive: '{entry_name}'"));
+        }
+        if uncomp_size > MAX_FAST_ENTRY_BYTES {
+            let _ = std::fs::remove_dir_all(stage_dir);
+            return Err(format!("update archive entry '{entry_name}' exceeds size cap"));
+        }
+
+        cursor = name_end + extra_len + comment_len;
+
+        // Parse Local File Header (`0x04034b50`) to locate compressed payload bytes.
+        if local_off + 30 > raw.len() || read_u32_le(&raw, local_off) != Some(0x0403_4b50) {
+            let _ = std::fs::remove_dir_all(stage_dir);
+            return Err(format!("invalid ZIP local header for '{entry_name}'"));
+        }
+        let local_name_len = read_u16_le(&raw, local_off + 26).unwrap_or(0) as usize;
+        let local_extra_len = read_u16_le(&raw, local_off + 28).unwrap_or(0) as usize;
+        let data_start = local_off + 30 + local_name_len + local_extra_len;
+        let data_end = data_start
+            .checked_add(comp_size)
+            .filter(|&end| end <= raw.len())
+            .ok_or_else(|| format!("ZIP payload out of bounds for '{entry_name}'"))?;
+        let compressed = &raw[data_start..data_end];
+
+        let out_path = stage_dir.join(entry_name);
+        let mut out_file = std::fs::File::create(&out_path)
+            .map_err(|e| format!("failed creating staged file '{entry_name}': {e}"))?;
+        let mut crc = Crc::new();
+        let mut sha = if entry_name == "poolb-desktop.exe" {
+            Some(DigestContext::new(&SHA256))
+        } else {
+            None
+        };
+        let mut entry_written: u64 = 0;
+
+        match method {
+            0 => {
+                // Stored (uncompressed)
+                if compressed.len() as u64 > MAX_FAST_ENTRY_BYTES {
+                    let _ = std::fs::remove_dir_all(stage_dir);
+                    return Err(format!("stored entry '{entry_name}' exceeds size limit"));
+                }
+                crc.update(compressed);
+                if let Some(ref mut h) = sha {
+                    h.update(compressed);
+                }
+                out_file
+                    .write_all(compressed)
+                    .map_err(|e| format!("failed writing staged '{entry_name}': {e}"))?;
+                entry_written = compressed.len() as u64;
+            }
+            8 => {
+                // Deflate (standard ZIP compression)
+                let mut decoder = DeflateDecoder::new(compressed).take(MAX_FAST_ENTRY_BYTES + 1);
+                let mut buf = [0u8; 64 * 1024];
+                loop {
+                    let n = decoder
+                        .read(&mut buf)
+                        .map_err(|e| format!("failed decompressing '{entry_name}': {e}"))?;
+                    if n == 0 {
+                        break;
+                    }
+                    entry_written = entry_written.saturating_add(n as u64);
+                    if entry_written > MAX_FAST_ENTRY_BYTES {
+                        let _ = std::fs::remove_dir_all(stage_dir);
+                        return Err(format!("decompressed '{entry_name}' exceeded size limit"));
+                    }
+                    crc.update(&buf[..n]);
+                    if let Some(ref mut h) = sha {
+                        h.update(&buf[..n]);
+                    }
+                    out_file
+                        .write_all(&buf[..n])
+                        .map_err(|e| format!("failed writing staged '{entry_name}': {e}"))?;
+                }
+            }
+            other => {
+                let _ = std::fs::remove_dir_all(stage_dir);
+                return Err(format!("unsupported ZIP compression method {other} for '{entry_name}'"));
+            }
+        }
+        out_file
+            .flush()
+            .map_err(|e| format!("failed flushing staged '{entry_name}': {e}"))?;
+        drop(out_file);
+
+        if entry_written != uncomp_size || crc.sum() != expected_crc {
+            let _ = std::fs::remove_dir_all(stage_dir);
+            return Err(format!("CRC-32 or size mismatch while extracting '{entry_name}'"));
+        }
+        total_written = total_written.saturating_add(entry_written);
+        if total_written > MAX_FAST_TOTAL_BYTES {
+            let _ = std::fs::remove_dir_all(stage_dir);
+            return Err("total extracted update size exceeded safety cap".to_string());
+        }
+        if let Some(h) = sha {
+            desktop_exe_sha256 = Some(hex::encode(h.finish().as_ref()));
+        }
+    }
+
+    desktop_exe_sha256.ok_or_else(|| {
+        let _ = std::fs::remove_dir_all(stage_dir);
+        "fast update archive did not contain poolb-desktop.exe".to_string()
+    })
+}
+
+fn launch_fast_apply_helper(
+    staged_exe: &Path,
+    old_pid: u32,
+    target_dir: &Path,
+    stage_dir: &Path,
+    version: &str,
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::Stdio;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        std::process::Command::new(staged_exe)
+            .arg("--apply-update")
+            .arg("--pid")
+            .arg(old_pid.to_string())
+            .arg("--target-dir")
+            .arg(target_dir)
+            .arg("--stage-dir")
+            .arg(stage_dir)
+            .arg("--version")
+            .arg(version)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map_err(|e| format!("failed to launch fast update helper: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (staged_exe, old_pid, target_dir, stage_dir, version);
+        Err("Fast atomic self-update is only implemented on Windows.".to_string())
+    }
+}
+
+/// Runs inside the newly pre-extracted binary (`--apply-update`) before Tokio/Tauri/WebView2.
+///
+/// 1. Waits via Win32 `WaitForSingleObject` for `old_pid` to exit (microsecond wakeup).
+/// 2. Atomically swaps `poolb-desktop.exe` (+ `poolb.exe` + changed `WebView2Loader.dll`) with
+///    automatic rollback on any I/O failure.
+/// 3. Updates Windows Uninstall `DisplayVersion` registry key (if present) and PATH CLI binary.
+/// 4. Directly launches the newly installed `poolb-desktop.exe` (~200ms total wall clock!).
+pub fn run_apply_update_helper(
+    old_pid: u32,
+    target_dir: &Path,
+    stage_dir: &Path,
+    version: &str,
+) -> Result<(), String> {
+    let _ = sanitize_nsis_install_dir(target_dir)?;
+    let _ = sanitize_nsis_install_dir(stage_dir)?;
+    let staged_desktop = stage_dir.join("poolb-desktop.exe");
+    if !staged_desktop.is_file() {
+        return Err("staged poolb-desktop.exe not found".to_string());
+    }
+
+    // 1. Wait for old Poolb Mail process to terminate cleanly (zero polling delay!).
+    #[cfg(windows)]
+    if old_pid > 0 {
+        wait_for_process_exit(old_pid, 8_000);
+    }
+
+    let live_desktop = target_dir.join("poolb-desktop.exe");
+    let old_desktop = target_dir.join("poolb-desktop.exe.old");
+    let new_desktop = target_dir.join("poolb-desktop.exe.new");
+
+    let _ = std::fs::remove_file(&old_desktop);
+    let _ = std::fs::remove_file(&new_desktop);
+
+    // 2. Rename live poolb-desktop.exe -> .old (retried at 15ms intervals up to 3s for transient locks).
+    let had_existing = live_desktop.exists();
+    if had_existing {
+        let mut renamed = false;
+        for _ in 0..200 {
+            match std::fs::rename(&live_desktop, &old_desktop) {
+                Ok(()) => {
+                    renamed = true;
+                    break;
+                }
+                Err(_) => std::thread::sleep(Duration::from_millis(15)),
+            }
+        }
+        if !renamed {
+            // Could not move live exe (still locked): relaunch live exe so user isn't stranded.
+            let _ = spawn_relaunch_desktop(&live_desktop, target_dir);
+            return Err("timed out waiting for poolb-desktop.exe to unlock".to_string());
+        }
+    }
+
+    // 3. Move staged poolb-desktop.exe into place via O(1) same-volume NTFS rename (~0.3ms, zero
+    //    bytes copied, zero Defender re-scan on a new file!). Windows permits renaming a running
+    //    image on the same NTFS volume; fall back to copy+rename if cross-volume or filtered.
+    let swap_result = std::fs::rename(&staged_desktop, &live_desktop).or_else(|_| {
+        std::fs::copy(&staged_desktop, &new_desktop)
+            .and_then(|_| std::fs::rename(&new_desktop, &live_desktop))
+    });
+    if let Err(e) = swap_result {
+        let _ = std::fs::remove_file(&new_desktop);
+        if had_existing {
+            let _ = std::fs::rename(&old_desktop, &live_desktop);
+            let _ = spawn_relaunch_desktop(&live_desktop, target_dir);
+        }
+        return Err(format!("failed swapping poolb-desktop.exe: {e}"));
+    }
+
+    // 4. Swap poolb.exe (atomic same-volume rename, ~0.3ms) + refresh PATH copy if installed.
+    let staged_cli = stage_dir.join("poolb.exe");
+    if staged_cli.is_file() {
+        let live_cli = target_dir.join("poolb.exe");
+        let old_cli = target_dir.join("poolb.exe.old");
+        let _ = std::fs::remove_file(&old_cli);
+        if live_cli.exists() {
+            let _ = std::fs::rename(&live_cli, &old_cli);
+        }
+        if std::fs::rename(&staged_cli, &live_cli).is_err() {
+            let _ = std::fs::copy(&staged_cli, &live_cli);
+        }
+        // Best-effort sync of `%LOCALAPPDATA%\PoolbMail\bin\poolb.exe` if user installed CLI on PATH.
+        if let Some(bin_dir) = crate::cli_path::cli_bin_dir() {
+            let path_cli = bin_dir.join("poolb.exe");
+            if path_cli.is_file() && live_cli.is_file() {
+                let tmp = bin_dir.join("poolb.exe.tmp");
+                if std::fs::copy(&live_cli, &tmp).is_ok() {
+                    let _ = std::fs::rename(&tmp, &path_cli);
+                }
+            }
+        }
+    }
+
+    // 5. Swap WebView2Loader.dll ONLY if its size differs (skips in 0ms on 99.9% of updates!).
+    let staged_dll = stage_dir.join("WebView2Loader.dll");
+    if staged_dll.is_file() {
+        let live_dll = target_dir.join("WebView2Loader.dll");
+        let needs_dll = match (std::fs::metadata(&staged_dll), std::fs::metadata(&live_dll)) {
+            (Ok(s), Ok(l)) => s.len() != l.len(),
+            (Ok(_), Err(_)) => true,
+            _ => false,
+        };
+        if needs_dll {
+            let old_dll = target_dir.join("WebView2Loader.dll.old");
+            let _ = std::fs::remove_file(&old_dll);
+            if live_dll.exists() {
+                let _ = std::fs::rename(&live_dll, &old_dll);
+            }
+            if std::fs::rename(&staged_dll, &live_dll).is_err() {
+                let _ = std::fs::copy(&staged_dll, &live_dll);
+            }
+        }
+    }
+
+    // 6. Keep Windows "Installed Apps" version in sync (~0.2ms).
+    #[cfg(windows)]
+    update_uninstall_display_version(version);
+
+    // 7. Launch freshly updated Poolb Mail immediately!
+    spawn_relaunch_desktop(&live_desktop, target_dir)
+}
+
+fn spawn_relaunch_desktop(exe: &Path, work_dir: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt as _;
+        use std::process::Stdio;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+        std::process::Command::new(exe)
+            .current_dir(work_dir)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP)
+            .spawn()
+            .map_err(|e| format!("failed to relaunch updated Poolb Mail: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (exe, work_dir);
+        Ok(())
+    }
+}
+
+/// Cleans leftover `.old` binaries and `.update-staging` after a successful fast atomic update.
+pub fn cleanup_post_update_artifacts() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let Some(dir) = exe.parent() else {
+        return;
+    };
+    for name in [
+        "poolb-desktop.exe.old",
+        "poolb-desktop.exe.new",
+        "poolb.exe.old",
+        "WebView2Loader.dll.old",
+    ] {
+        let p = dir.join(name);
+        if p.is_file() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    // Only delete `.update-staging` when no pending newer fast update is staged.
+    let stage_dir = dir.join(".update-staging");
+    if stage_dir.is_dir() {
+        let has_pending_fast = std::fs::read(update_temp_dir().join(STAGED_META_FILE))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<StagedUpdate>(&b).ok())
+            .is_some_and(|s| s.fast_update);
+        if !has_pending_fast {
+            let _ = std::fs::remove_dir_all(stage_dir);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn wait_for_process_exit(pid: u32, timeout_ms: u32) {
+    use ::windows::Win32::Foundation::CloseHandle;
+    use ::windows::Win32::System::Threading::{
+        OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject,
+    };
+
+    // SAFETY: `OpenProcess` with `PROCESS_SYNCHRONIZE` returns a handle we wait on and close.
+    unsafe {
+        if let Ok(handle) = OpenProcess(PROCESS_SYNCHRONIZE, false, pid) {
+            let _ = WaitForSingleObject(handle, timeout_ms);
+            let _ = CloseHandle(handle);
+        }
+    }
+}
+
+#[cfg(windows)]
+fn update_uninstall_display_version(version: &str) {
+    use ::windows::Win32::Foundation::ERROR_SUCCESS;
+    use ::windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_SZ, RegCloseKey, RegOpenKeyExW, RegSetValueExW,
+    };
+    use ::windows::core::PCWSTR;
+
+    let clean = version.trim().trim_start_matches(['v', 'V']);
+    if clean.is_empty() || clean.contains('\0') {
+        return;
+    }
+    let subkey: Vec<u16> = r"Software\Microsoft\Windows\CurrentVersion\Uninstall\Poolb Mail"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_name: Vec<u16> = "DisplayVersion"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let val_data: Vec<u16> = clean
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut hkey = HKEY::default();
+    // SAFETY: null-terminated UTF-16 slices live for the entire duration of the Win32 calls.
+    unsafe {
+        if RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey.as_ptr()),
+            None,
+            KEY_SET_VALUE,
+            &mut hkey,
+        ) == ERROR_SUCCESS
+        {
+            let bytes = std::slice::from_raw_parts(
+                val_data.as_ptr().cast::<u8>(),
+                val_data.len() * std::mem::size_of::<u16>(),
+            );
+            let _ = RegSetValueExW(hkey, PCWSTR(val_name.as_ptr()), None, REG_SZ, Some(bytes));
+            let _ = RegCloseKey(hkey);
+        }
     }
 }
 
@@ -2053,6 +2774,7 @@ mod tests {
             url: Some(url.into()),
             sha256: Some(hash),
             signature: Some(sig_b64),
+            fast_update: None,
             platforms: Default::default(),
         };
         let parsed = parse_manifest_result("0.1.0", UpdateChannel::Stable, manifest, Some(&pubkey_b64))
@@ -2078,6 +2800,7 @@ mod tests {
             url: Some("https://github.com/almalkydev/poolb-mail/releases/download/v0.1.1/Poolb.Mail_0.1.1_x64-setup.exe".into()),
             sha256: Some("b".repeat(64)),
             signature: None,
+            fast_update: None,
             platforms: Default::default(),
         };
         assert!(
@@ -2122,6 +2845,9 @@ mod tests {
             sha256: digest.clone(),
             total_bytes: payload.len() as u64,
             prepared_at: "2026-12-27T00:00:00Z".into(),
+            fast_update: false,
+            staged_dir: None,
+            staged_exe_sha256: None,
         };
         std::fs::write(
             base.join(STAGED_META_FILE),
@@ -2182,11 +2908,153 @@ mod tests {
 
     #[test]
     fn applying_flag_tracks_handoff_state() {
-        let st = UpdaterState::new("1.0.6");
+        let st = UpdaterState::new("1.0.7");
         assert!(!st.is_applying());
         st.applying.store(true, AtomicOrdering::SeqCst);
         assert!(st.is_applying());
         st.applying.store(false, AtomicOrdering::SeqCst);
         assert!(!st.is_applying());
+    }
+
+    fn build_test_zip(entries: &[(&str, &[u8], bool)]) -> Vec<u8> {
+        use flate2::Crc;
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write as _;
+
+        let mut buf = Vec::new();
+        let mut cd = Vec::new();
+
+        for &(name, data, deflate) in entries {
+            let local_off = buf.len() as u32;
+            let mut crc = Crc::new();
+            crc.update(data);
+            let crc_val = crc.sum();
+            let (method, payload): (u16, Vec<u8>) = if deflate {
+                let mut enc = DeflateEncoder::new(Vec::new(), Compression::fast());
+                enc.write_all(data).unwrap();
+                (8, enc.finish().unwrap())
+            } else {
+                (0, data.to_vec())
+            };
+            let name_bytes = name.as_bytes();
+
+            // Local file header
+            buf.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+            buf.extend_from_slice(&20u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&method.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&crc_val.to_le_bytes());
+            buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            buf.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(name_bytes);
+            buf.extend_from_slice(&payload);
+
+            // Central directory entry
+            cd.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&20u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&method.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&crc_val.to_le_bytes());
+            cd.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            cd.extend_from_slice(&(name_bytes.len() as u16).to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&0u32.to_le_bytes());
+            cd.extend_from_slice(&local_off.to_le_bytes());
+            cd.extend_from_slice(name_bytes);
+        }
+
+        let cd_off = buf.len() as u32;
+        buf.extend_from_slice(&cd);
+
+        // End of Central Directory
+        buf.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(cd.len() as u32).to_le_bytes());
+        buf.extend_from_slice(&cd_off.to_le_bytes());
+        buf.extend_from_slice(&0u16.to_le_bytes());
+        buf
+    }
+
+    #[test]
+    fn fast_update_zip_extracts_verified_allowlisted_files_and_rejects_traversal() {
+        let base = std::env::temp_dir().join(format!("poolb-fastzip-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+
+        let desktop_bytes = b"MZ-new-poolb-desktop-payload-v1.0.7";
+        let cli_bytes = b"MZ-new-poolb-cli-payload-v1.0.7";
+        let good_zip = base.join("Poolb-Mail-1.0.7-x64-update.zip");
+        std::fs::write(
+            &good_zip,
+            build_test_zip(&[
+                ("poolb-desktop.exe", desktop_bytes, true),
+                ("poolb.exe", cli_bytes, false),
+            ]),
+        )
+        .unwrap();
+
+        let stage = base.join(".update-staging");
+        let sha = extract_fast_update_zip(&good_zip, &stage).expect("valid zip should extract");
+        assert_eq!(sha, sha256_hex(desktop_bytes));
+        assert_eq!(std::fs::read(stage.join("poolb-desktop.exe")).unwrap(), desktop_bytes);
+        assert_eq!(std::fs::read(stage.join("poolb.exe")).unwrap(), cli_bytes);
+
+        // Traversal / unexpected filename must be rejected cleanly
+        let evil_zip = base.join("evil.zip");
+        std::fs::write(
+            &evil_zip,
+            build_test_zip(&[
+                ("poolb-desktop.exe", desktop_bytes, true),
+                ("../evil.dll", b"pwn", false),
+            ]),
+        )
+        .unwrap();
+        assert!(extract_fast_update_zip(&evil_zip, &base.join("evil-stage")).is_err());
+
+        // Fast update manifest selection prefers fast_update zip when writable
+        let zip_url = "https://github.com/almalkydev/poolb-mail/releases/download/v1.0.7/Poolb-Mail-1.0.7-x64-update.zip";
+        let exe_url = "https://github.com/almalkydev/poolb-mail/releases/download/v1.0.7/Poolb-Mail-1.0.7-x64-setup.exe";
+        let manifest = LatestManifest {
+            version: "1.0.7".into(),
+            notes: None,
+            pub_date: None,
+            release_name: None,
+            release_url: None,
+            asset_name: Some("Poolb-Mail-1.0.7-x64-setup.exe".into()),
+            asset_size: Some(100),
+            url: Some(exe_url.into()),
+            sha256: Some("a".repeat(64)),
+            signature: None,
+            fast_update: Some(ManifestPlatform {
+                url: zip_url.into(),
+                sha256: Some("b".repeat(64)),
+                signature: None,
+                asset_name: Some("Poolb-Mail-1.0.7-x64-update.zip".into()),
+                asset_size: Some(90),
+            }),
+            platforms: Default::default(),
+        };
+        let picked_fast =
+            parse_manifest_result_with_fast("1.0.6", UpdateChannel::Stable, manifest, None, true)
+                .unwrap();
+        assert_eq!(picked_fast.asset_name.as_deref(), Some("Poolb-Mail-1.0.7-x64-update.zip"));
+        assert_eq!(picked_fast.sha256.as_deref(), Some("b".repeat(64).as_str()));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

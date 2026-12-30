@@ -165,6 +165,8 @@ export interface AppState {
   // Threads & Messages
   threads: Thread[];
   threadsById: Record<string, Thread>;
+  threadsNextCursor: string | null;
+  loadingMoreThreads: boolean;
   unreadInboxThreads: Thread[];
   inboxTabUnreadCounts: Record<"primary" | "updates" | "promotions" | "social", number>;
   selectedThreadIds: string[];
@@ -220,6 +222,7 @@ export interface AppState {
 
   // Actions — Threads & Messages
   refreshThreads: () => Promise<void>;
+  loadMoreThreads: () => Promise<void>;
   openThread: (threadId: string | null) => Promise<void>;
   jumpToUnreadThread: (thread: Thread) => Promise<void>;
   toggleThreadSelection: (threadId: string, multi?: boolean, range?: boolean) => void;
@@ -398,6 +401,8 @@ export const useAppStore = create<AppState>((set, get) => ({
 
   threads: [],
   threadsById: {},
+  threadsNextCursor: null,
+  loadingMoreThreads: false,
   unreadInboxThreads: [],
   inboxTabUnreadCounts: { primary: 0, updates: 0, promotions: 0, social: 0 },
   selectedThreadIds: [],
@@ -780,12 +785,88 @@ export const useAppStore = create<AppState>((set, get) => ({
       set({
         threads: res.items,
         threadsById: byId,
+        threadsNextCursor: res.nextCursor ?? null,
         unreadInboxThreads,
         inboxTabUnreadCounts: computeTabUnreadCounts(unreadInboxThreads),
         loadingThreads: false,
       });
     } catch {
       set({ loadingThreads: false });
+    }
+  },
+
+  loadMoreThreads: async () => {
+    const s = get();
+    if (s.loadingMoreThreads || !s.threadsNextCursor) return;
+    set({ loadingMoreThreads: true });
+    try {
+      let accountIds: string[] | null = null;
+      if (s.activeAccountId) {
+        accountIds = [s.activeAccountId];
+      } else if (s.activeWorkspaceId) {
+        const ws = s.workspaces.find((w) => w.id === s.activeWorkspaceId);
+        if (ws && ws.accountIds.length > 0) accountIds = ws.accountIds;
+      }
+      const q = s.filters.searchQuery.trim();
+      let res;
+      if (q) {
+        res = await transport.searchMail({
+          rawQuery: q,
+          accountIds,
+          includeTrash: s.activeMailboxRole === "trash",
+          includeJunk: s.activeMailboxRole === "junk",
+          unreadOnly: s.filters.unreadOnly,
+          starredOnly: s.filters.starredOnly,
+          withAttachments: s.filters.withAttachments,
+          from: null,
+          to: null,
+          subject: null,
+          category: null,
+          labelKey: s.activeLabelKey,
+          afterTs: null,
+          beforeTs: null,
+          cursor: s.threadsNextCursor,
+          limit: 100,
+        });
+      } else {
+        const useInboxTabs =
+          s.settings.appearance.inboxTabsEnabled &&
+          s.activeMailboxRole === "inbox" &&
+          !s.activeFolderId &&
+          !s.activeLabelKey;
+        res = await transport.listThreads({
+          accountIds,
+          folderId: s.activeFolderId,
+          mailboxRole: s.activeFolderId || s.activeLabelKey ? null : s.activeMailboxRole,
+          category: null,
+          categories: useInboxTabs ? TAB_TO_CATEGORIES[s.inboxTab] : null,
+          labelKey: s.activeLabelKey,
+          triageGroup: null,
+          unreadOnly: s.filters.unreadOnly,
+          starredOnly: s.filters.starredOnly,
+          withAttachments: s.filters.withAttachments,
+          cursor: s.threadsNextCursor,
+          limit: 200,
+        });
+      }
+      set((cur) => {
+        const merged = [...cur.threads];
+        const byId = { ...cur.threadsById };
+        for (const t of res.items) {
+          if (!byId[t.id]) {
+            merged.push(t);
+          }
+          byId[t.id] = t;
+        }
+        return {
+          threads: merged,
+          threadsById: byId,
+          threadsNextCursor: res.nextCursor ?? null,
+          loadingMoreThreads: false,
+        };
+      });
+    } catch {
+      set({ loadingMoreThreads: false });
     }
   },
 

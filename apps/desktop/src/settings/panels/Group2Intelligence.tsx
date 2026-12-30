@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import {
   ArrowDown,
   ArrowUp,
@@ -1481,6 +1481,10 @@ export const McpPanel: React.FC = () => {
   const [expandedClient, setExpandedClient] = useState<string | null>(null);
   const [confirmRotate, setConfirmRotate] = useState(false);
 
+  useEffect(() => {
+    setPortInput(String(mcp.port));
+  }, [mcp.port]);
+
   const updateCap = (key: keyof McpCapabilityMatrix, value: boolean) => {
     patchSettings("mcp", {
       capabilities: {
@@ -1571,7 +1575,7 @@ export const McpPanel: React.FC = () => {
           right={
             <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
               <code style={{ fontSize: 11.5, opacity: 0.8 }}>
-                {mcp.tokenHint ?? mcpStatus.tokenHint.hint ?? "poolb_••••7f9a"}
+                {mcp.tokenHint ?? mcpStatus.tokenHint.hint ?? "Not generated"}
               </code>
               <CopyButton onGetText={copyMcpToken} label="Copy" size="sm" />
               <SettingsButton size="sm" onClick={() => setConfirmRotate(true)}>
@@ -1642,19 +1646,32 @@ export const McpPanel: React.FC = () => {
           }
         />
         <SettingsRow
-          title="Read Calendar & Contacts"
+          title="Read Calendar"
+          description="List upcoming meetings and schedule windows via list_calendar_events."
           right={
             <SettingsToggle
-              checked={mcp.capabilities.readCalendar && mcp.capabilities.readContacts}
-              onChange={(v) => {
-                patchSettings("mcp", {
-                  capabilities: {
-                    ...mcp.capabilities,
-                    readCalendar: v,
-                    readContacts: v,
-                  },
-                });
-              }}
+              checked={mcp.capabilities.readCalendar}
+              onChange={(v) => updateCap("readCalendar", v)}
+            />
+          }
+        />
+        <SettingsRow
+          title="Read Contacts"
+          description="Look up people and VIP contacts via search_contacts."
+          right={
+            <SettingsToggle
+              checked={mcp.capabilities.readContacts}
+              onChange={(v) => updateCap("readContacts", v)}
+            />
+          }
+        />
+        <SettingsRow
+          title="Read AI Memory"
+          description="Query your local writing style and past reply memory via search_ai_memory."
+          right={
+            <SettingsToggle
+              checked={mcp.capabilities.readAiMemory}
+              onChange={(v) => updateCap("readAiMemory", v)}
             />
           }
         />
@@ -1892,6 +1909,7 @@ export const CommandLinePanel: React.FC = () => {
   const {
     settings,
     patchSettings,
+    accounts,
     cliTokenPreview,
     copyCliToken,
     rotateCliToken,
@@ -1994,7 +2012,7 @@ export const CommandLinePanel: React.FC = () => {
 
       <SettingsGroup title="Try It in PowerShell">
         {[
-          "poolb inbox --unread --count 10",
+          "poolb inbox --unread --limit 10",
           'poolb search "from:finance has:attachment" --json',
           "poolb status",
         ].map((cmd) => (
@@ -2036,6 +2054,46 @@ export const CommandLinePanel: React.FC = () => {
           }
         />
         <SettingsRow
+          title="Require native confirmation before sending"
+          description="Prompt in Poolb Mail before executing `poolb send` or `poolb reply`."
+          right={
+            <SettingsToggle
+              checked={cli.capabilities.confirmHighRiskActions}
+              onChange={(v) => updateCap("confirmHighRiskActions", v)}
+            />
+          }
+        />
+        <SettingsRow
+          title="Read Calendar"
+          description="Allow `poolb calendar` to list upcoming events."
+          right={
+            <SettingsToggle
+              checked={cli.capabilities.readCalendar}
+              onChange={(v) => updateCap("readCalendar", v)}
+            />
+          }
+        />
+        <SettingsRow
+          title="Read Contacts"
+          description="Allow `poolb contacts` to search your directory."
+          right={
+            <SettingsToggle
+              checked={cli.capabilities.readContacts}
+              onChange={(v) => updateCap("readContacts", v)}
+            />
+          }
+        />
+        <SettingsRow
+          title="Read AI Memory"
+          description="Allow `poolb ai --memory` to query learned writing style."
+          right={
+            <SettingsToggle
+              checked={cli.capabilities.readAiMemory}
+              onChange={(v) => updateCap("readAiMemory", v)}
+            />
+          }
+        />
+        <SettingsRow
           title="Modify Poolb Mail settings via CLI"
           right={
             <SettingsToggle
@@ -2045,6 +2103,32 @@ export const CommandLinePanel: React.FC = () => {
           }
         />
       </SettingsGroup>
+
+      {accounts.length > 0 && (
+        <SettingsGroup title="CLI Account Visibility">
+          {accounts.map((acc) => {
+            const visible = !cli.hiddenAccountIds.includes(acc.id);
+            return (
+              <SettingsRow
+                key={acc.id}
+                title={acc.accountName || acc.email}
+                description={acc.email}
+                right={
+                  <SettingsToggle
+                    checked={visible}
+                    onChange={(allow) => {
+                      const hiddenAccountIds = allow
+                        ? cli.hiddenAccountIds.filter((id) => id !== acc.id)
+                        : [...cli.hiddenAccountIds, acc.id];
+                      patchSettings("cli", { hiddenAccountIds });
+                    }}
+                  />
+                }
+              />
+            );
+          })}
+        </SettingsGroup>
+      )}
     </>
   );
 };

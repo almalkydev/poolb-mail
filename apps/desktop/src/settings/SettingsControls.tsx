@@ -780,7 +780,15 @@ export const CopyButton: React.FC<{
   }, []);
 
   const handleCopy = async () => {
-    const val = onGetText ? await onGetText() : text ?? "";
+    let val = "";
+    try {
+      val = onGetText ? await onGetText() : text ?? "";
+    } catch {
+      setStatus("error");
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+      timerRef.current = window.setTimeout(() => setStatus("idle"), 2000);
+      return;
+    }
     let ok = false;
     try {
       await navigator.clipboard.writeText(val);

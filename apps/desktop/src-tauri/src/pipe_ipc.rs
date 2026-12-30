@@ -38,8 +38,12 @@ fn rpc_err(id: &Value, code: i32, message: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": id, "error": { "code": code, "message": message } })
 }
 
-/// Handles one JSON-RPC request line and returns the response value.
-pub async fn handle_request(state: &Arc<AppState>, app: Option<&AppHandle>, payload: Value) -> Value {
+/// Handles one JSON-RPC request line and returns `Some(response)` or `None` for notifications.
+pub async fn handle_request(
+    state: &Arc<AppState>,
+    app: Option<&AppHandle>,
+    payload: Value,
+) -> Option<Value> {
     let id = payload.get("id").cloned().unwrap_or(Value::Null);
     let method = payload.get("method").and_then(Value::as_str).unwrap_or("");
 
@@ -54,7 +58,7 @@ pub async fn handle_request(state: &Arc<AppState>, app: Option<&AppHandle>, payl
                 .await
                 .map(|s| s.total_messages)
                 .unwrap_or(0);
-            rpc_ok(
+            Some(rpc_ok(
                 &id,
                 json!({
                     "app": "poolb-desktop",
@@ -66,15 +70,28 @@ pub async fn handle_request(state: &Arc<AppState>, app: Option<&AppHandle>, payl
                     "accounts": accounts,
                     "messages": messages,
                 }),
-            )
+            ))
         }
         "poolb/show" => {
             if let Some(app) = app {
                 windows::show_main(app);
             }
-            rpc_ok(&id, json!({ "shown": app.is_some() }))
+            Some(rpc_ok(&id, json!({ "shown": app.is_some() })))
         }
         "poolb/compose" => {
+            let cli_enabled = state
+                .db
+                .load_settings()
+                .await
+                .map(|s| s.cli.enabled)
+                .unwrap_or(false);
+            if !cli_enabled {
+                return Some(rpc_err(
+                    &id,
+                    -32001,
+                    "CLI IPC is disabled in Poolb Mail Settings -> Command Line.",
+                ));
+            }
             if let Some(app) = app {
                 windows::show_main(app);
                 #[cfg(windows)]
@@ -83,9 +100,22 @@ pub async fn handle_request(state: &Arc<AppState>, app: Option<&AppHandle>, payl
                     json!({ "command": "compose", "params": payload.get("params") }),
                 );
             }
-            rpc_ok(&id, json!({ "ok": app.is_some() }))
+            Some(rpc_ok(&id, json!({ "ok": app.is_some() })))
         }
         "poolb/sync" => {
+            let cli_enabled = state
+                .db
+                .load_settings()
+                .await
+                .map(|s| s.cli.enabled)
+                .unwrap_or(false);
+            if !cli_enabled {
+                return Some(rpc_err(
+                    &id,
+                    -32001,
+                    "CLI IPC is disabled in Poolb Mail Settings -> Command Line.",
+                ));
+            }
             let account_id = payload
                 .pointer("/params/accountId")
                 .and_then(Value::as_str)
@@ -94,17 +124,17 @@ pub async fn handle_request(state: &Arc<AppState>, app: Option<&AppHandle>, payl
             tauri::async_runtime::spawn(async move {
                 crate::sync::sync_accounts(st, account_id).await;
             });
-            rpc_ok(&id, json!({ "started": true }))
+            Some(rpc_ok(&id, json!({ "started": true })))
         }
-        "" => rpc_err(&id, -32600, "Invalid Request: missing method"),
+        "" => Some(rpc_err(&id, -32600, "Invalid Request: missing method")),
         _ => {
             let ctx = McpRequestContext {
                 source: McpAuditSource::Cli,
                 client_name: "poolb-cli".into(),
             };
             match state.mcp.handle_jsonrpc(payload, &ctx).await {
-                JsonRpcDispatchResult::Response(v) => v,
-                JsonRpcDispatchResult::AcceptedNotification => json!({}),
+                JsonRpcDispatchResult::Response(v) => Some(v),
+                JsonRpcDispatchResult::AcceptedNotification => None,
             }
         }
     }
@@ -178,12 +208,14 @@ mod server {
             }
             let response = match serde_json::from_str::<Value>(line.trim()) {
                 Ok(payload) => handle_request(&state, app.as_ref(), payload).await,
-                Err(e) => rpc_err(&Value::Null, -32700, &format!("Parse error: {e}")),
+                Err(e) => Some(rpc_err(&Value::Null, -32700, &format!("Parse error: {e}"))),
             };
-            let mut out = serde_json::to_vec(&response).unwrap_or_default();
-            out.push(b'\n');
-            write_half.write_all(&out).await?;
-            write_half.flush().await?;
+            if let Some(resp) = response {
+                let mut out = serde_json::to_vec(&resp).unwrap_or_default();
+                out.push(b'\n');
+                write_half.write_all(&out).await?;
+                write_half.flush().await?;
+            }
         }
     }
 
@@ -200,6 +232,10 @@ mod server {
             if let Err(e) = server.connect().await {
                 tracing::warn!("named pipe accept failed: {e}");
                 tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if let Ok(fresh) = create_instance(&name, false) {
+                    server = fresh;
+                }
+                continue;
             }
             let connected = server;
             server = match create_instance(&name, false) {
@@ -222,14 +258,35 @@ mod server {
     /// Sends one JSON-RPC line to an already running instance; `None` when none is listening.
     pub async fn send_to_running(request: &Value) -> Option<Value> {
         use tokio::net::windows::named_pipe::ClientOptions;
-        let mut client = ClientOptions::new().open(pipe_name()).ok()?;
+        let name = pipe_name();
+        let mut client = None;
+        for attempt in 0..3 {
+            match ClientOptions::new().open(&name) {
+                Ok(c) => {
+                    client = Some(c);
+                    break;
+                }
+                Err(e) if e.raw_os_error() == Some(231) && attempt < 2 => {
+                    tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+                }
+                Err(_) => return None,
+            }
+        }
+        let mut client = client?;
         let mut line = serde_json::to_vec(request).ok()?;
         line.push(b'\n');
-        client.write_all(&line).await.ok()?;
-        let mut reader = BufReader::new(client);
-        let mut resp = String::new();
-        reader.read_line(&mut resp).await.ok()?;
-        serde_json::from_str(resp.trim()).ok()
+        let io_fut = async move {
+            client.write_all(&line).await.ok()?;
+            client.flush().await.ok()?;
+            let mut reader = BufReader::new(client);
+            let mut resp = String::new();
+            reader.read_line(&mut resp).await.ok()?;
+            serde_json::from_str::<Value>(resp.trim()).ok()
+        };
+        tokio::time::timeout(std::time::Duration::from_millis(1500), io_fut)
+            .await
+            .ok()
+            .flatten()
     }
 }
 
@@ -251,5 +308,22 @@ pub fn focus_running_instance() -> bool {
     #[cfg(not(windows))]
     {
         false
+    }
+}
+
+/// Queries the running desktop instance over the per-user Named Pipe for its live MCP HTTP port.
+pub async fn query_mcp_port() -> Option<u16> {
+    #[cfg(windows)]
+    {
+        let request = json!({ "jsonrpc": "2.0", "id": 1, "method": "poolb/status" });
+        let resp = server::send_to_running(&request).await?;
+        resp.pointer("/result/mcp/port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p >= 1024)
+    }
+    #[cfg(not(windows))]
+    {
+        None
     }
 }

@@ -220,6 +220,14 @@ pub enum AppEvent {
     McpAuditLogged {
         entry: McpAuditEntry,
     },
+    OpenEmailRequested {
+        #[serde(rename = "accountId")]
+        account_id: AccountId,
+        #[serde(rename = "messageId")]
+        message_id: MessageId,
+        #[serde(rename = "threadId")]
+        thread_id: ThreadId,
+    },
 }
 
 impl AppEvent {

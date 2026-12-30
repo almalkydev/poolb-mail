@@ -728,9 +728,20 @@ impl McpToolExecutor {
             "flagged" => Some(MailboxRole::Flagged),
             "snoozed" => Some(MailboxRole::Snoozed),
             "spam" | "junk" => Some(MailboxRole::Junk),
-            "all" => None,
-            _ => Some(MailboxRole::Inbox),
+            "all" => Some(MailboxRole::All),
+            other => {
+                return Err(PoolbError::InvalidInput(format!(
+                    "Invalid mailbox '{other}' (expected inbox, sent, drafts, archive, flagged, snoozed, spam, or all)"
+                )));
+            }
         };
+        let category_filter = args
+            .get("category")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(parse_category_param)
+            .transpose()?;
         let limit = args
             .get("limit")
             .and_then(Value::as_u64)
@@ -748,17 +759,22 @@ impl McpToolExecutor {
         let query = ThreadListQuery {
             account_ids: Some(account_ids),
             mailbox_role: role,
+            category: category_filter,
             unread_only,
             starred_only: mailbox.eq_ignore_ascii_case("flagged"),
             limit: limit.saturating_mul(2).min(100),
             ..ThreadListQuery::default()
         };
 
+        let role_map = self.folder_role_map().await?;
         let page = self.mail_store.list_threads(&query).await?;
         let mut emails = Vec::new();
         for t in page.items {
             if emails.len() >= limit as usize {
                 break;
+            }
+            if role_map.get(&t.folder_id).copied() == Some(MailboxRole::Trash) {
+                continue;
             }
             if is_sign_in_or_otp_email(&t.subject, &t.snippet) {
                 continue;
@@ -957,12 +973,12 @@ impl McpToolExecutor {
     async fn show_email(&self, args: &Value, visible_accounts: &[AccountId]) -> PoolbResult<Value> {
         let id = require_str(args, "id")?;
         let msg = self.resolve_visible_message(id, visible_accounts).await?;
-        self.event_bus.emit(AppEvent::MessageUpdated {
+        self.event_bus.emit(AppEvent::OpenEmailRequested {
             account_id: msg.account_id.clone(),
             message_id: msg.id.clone(),
             thread_id: msg.thread_id.clone(),
         });
-        Ok(json!({ "shown": true, "id": msg.id, "subject": msg.subject }))
+        Ok(json!({ "shown": true, "id": msg.id, "thread_id": msg.thread_id, "subject": msg.subject }))
     }
 
     async fn bulk_move_role(
@@ -976,6 +992,7 @@ impl McpToolExecutor {
         let folders = self.mail_store.list_folders(None).await?;
         let count = msgs.len();
         self.move_msgs_to_role(&msgs, &folders, role).await?;
+        self.emit_threads_refresh(&msgs);
         self.event_bus.emit(AppEvent::UndoToast {
             id: new_id(),
             label: format!("Updated {count} email(s)"),
@@ -993,18 +1010,52 @@ impl McpToolExecutor {
         let folder_name = require_str(args, "folder")?;
         let msgs = self.resolve_batch_messages(args, visible_accounts).await?;
         let folders = self.mail_store.list_folders(None).await?;
-        let target = folders
-            .iter()
-            .find(|f| {
-                f.id == folder_name
-                    || f.name.eq_ignore_ascii_case(folder_name)
-                    || f.path.eq_ignore_ascii_case(folder_name)
-            })
-            .ok_or_else(|| PoolbError::NotFound(format!("folder '{folder_name}'")))?;
-        let ids: Vec<MessageId> = msgs.into_iter().map(|m| m.id).collect();
-        let count = ids.len();
-        self.mail_store.move_messages_local(&ids, &target.id).await?;
-        Ok(json!({ "affected": count, "folder": target.name }))
+
+        let mut by_acc: HashMap<AccountId, Vec<MessageId>> = HashMap::new();
+        for m in msgs {
+            by_acc.entry(m.account_id).or_default().push(m.id);
+        }
+
+        let mut resolved_targets: Vec<(Vec<MessageId>, Folder)> = Vec::with_capacity(by_acc.len());
+        for (aid, ids) in by_acc {
+            let target = folders
+                .iter()
+                .find(|f| {
+                    f.account_id == aid
+                        && (f.id == folder_name
+                            || f.name.eq_ignore_ascii_case(folder_name)
+                            || f.path.eq_ignore_ascii_case(folder_name))
+                })
+                .ok_or_else(|| {
+                    PoolbError::NotFound(format!(
+                        "folder '{folder_name}' not found in account '{aid}'"
+                    ))
+                })?;
+            if is_trash_folder(target.role, &target.name, &target.path) {
+                return Err(PoolbError::PermissionDenied(
+                    "Use trash_emails instead of move_emails to move messages to Trash.".to_string(),
+                ));
+            }
+            resolved_targets.push((ids, target.clone()));
+        }
+
+        let mut count = 0usize;
+        let mut last_name = folder_name.to_string();
+        for (ids, target) in resolved_targets {
+            count += ids.len();
+            last_name = target.name;
+            let acc_id = target.account_id.clone();
+            let target_id = target.id.clone();
+            self.mail_store.move_messages_local(&ids, &target_id).await?;
+            self.event_bus.emit(AppEvent::ThreadsDelta {
+                account_id: acc_id,
+                folder_id: target_id,
+                upserted_ids: Vec::new(),
+                removed_ids: Vec::new(),
+                unread_count: 0,
+            });
+        }
+        Ok(json!({ "affected": count, "folder": last_name }))
     }
 
     async fn mark_emails(
@@ -1014,7 +1065,7 @@ impl McpToolExecutor {
     ) -> PoolbResult<Value> {
         let mode = require_str(args, "as")?.to_ascii_lowercase();
         let msgs = self.resolve_batch_messages(args, visible_accounts).await?;
-        let ids: Vec<MessageId> = msgs.into_iter().map(|m| m.id).collect();
+        let ids: Vec<MessageId> = msgs.iter().map(|m| m.id.clone()).collect();
         let count = ids.len();
         let update = match mode.as_str() {
             "read" => MessageFlagUpdate {
@@ -1044,6 +1095,7 @@ impl McpToolExecutor {
             }
         };
         self.mail_store.update_message_flags(&update).await?;
+        self.emit_threads_refresh(&msgs);
         Ok(json!({ "affected": count, "marked": mode }))
     }
 
@@ -1057,18 +1109,19 @@ impl McpToolExecutor {
             .ok_or_else(|| PoolbError::InvalidInput(format!("invalid `until` date: {until_raw}")))?;
         let msgs = self.resolve_batch_messages(args, visible_accounts).await?;
         let count = msgs.len();
-        for m in msgs {
+        for m in &msgs {
             let item = SnoozedMessage {
                 id: new_id(),
-                account_id: m.account_id,
+                account_id: m.account_id.clone(),
                 message_id: m.id.clone(),
-                rfc_message_id: m.rfc_message_id.unwrap_or_else(|| m.id.clone()),
+                rfc_message_id: m.rfc_message_id.clone().unwrap_or_else(|| m.id.clone()),
                 until,
                 snooze_folder: "Snoozed".to_string(),
-                return_folder: m.folder_id,
+                return_folder: m.folder_id.clone(),
             };
             self.mail_store.upsert_snoozed(&item).await?;
         }
+        self.emit_threads_refresh(&msgs);
         Ok(json!({ "affected": count, "until": format_iso(until) }))
     }
 
@@ -1078,7 +1131,7 @@ impl McpToolExecutor {
         visible_accounts: &[AccountId],
     ) -> PoolbResult<Value> {
         let msgs = self.resolve_batch_messages(args, visible_accounts).await?;
-        let target_ids: HashSet<String> = msgs.into_iter().map(|m| m.id).collect();
+        let target_ids: HashSet<String> = msgs.iter().map(|m| m.id.clone()).collect();
         let all = self.mail_store.list_snoozed().await?;
         let mut removed = 0usize;
         for s in all {
@@ -1086,6 +1139,9 @@ impl McpToolExecutor {
                 self.mail_store.delete_snoozed(&s.id).await?;
                 removed += 1;
             }
+        }
+        if removed > 0 {
+            self.emit_threads_refresh(&msgs);
         }
         Ok(json!({ "affected": removed }))
     }
@@ -1096,11 +1152,12 @@ impl McpToolExecutor {
         visible_accounts: &[AccountId],
     ) -> PoolbResult<Value> {
         let msgs = self.resolve_batch_messages(args, visible_accounts).await?;
-        let ids: Vec<MessageId> = msgs.into_iter().map(|m| m.id).collect();
+        let ids: Vec<MessageId> = msgs.iter().map(|m| m.id.clone()).collect();
         let count = ids.len();
         self.mail_store
             .set_message_labels(&ids, &[], &["followup".to_string()])
             .await?;
+        self.emit_threads_refresh(&msgs);
         Ok(json!({ "affected": count }))
     }
 
@@ -1112,13 +1169,14 @@ impl McpToolExecutor {
         let label = require_str(args, "label")?.to_string();
         let remove = args.get("remove").and_then(Value::as_bool).unwrap_or(false);
         let msgs = self.resolve_batch_messages(args, visible_accounts).await?;
-        let ids: Vec<MessageId> = msgs.into_iter().map(|m| m.id).collect();
+        let ids: Vec<MessageId> = msgs.iter().map(|m| m.id.clone()).collect();
         let count = ids.len();
         if remove {
             self.mail_store.set_message_labels(&ids, &[], &[label]).await?;
         } else {
             self.mail_store.set_message_labels(&ids, &[label], &[]).await?;
         }
+        self.emit_threads_refresh(&msgs);
         Ok(json!({ "affected": count, "removed": remove }))
     }
 
@@ -1128,33 +1186,77 @@ impl McpToolExecutor {
         visible_accounts: &[AccountId],
     ) -> PoolbResult<Value> {
         let body = require_str(args, "body")?.to_string();
-        let account_id = self
-            .pick_account_id(args.get("from").and_then(Value::as_str), visible_accounts)
-            .await?;
+        let reply_to_id = args
+            .get("reply_to_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let reply_all = args
+            .get("reply_all")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let mut to = parse_addrs(args.get("to"));
+        let mut cc = parse_addrs(args.get("cc"));
+        let mut subject = args
+            .get("subject")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let mut in_reply_to = None;
+        let mut references = Vec::new();
+        let mut resolved_reply_id = None;
+
+        let account_id = if let Some(rid) = reply_to_id {
+            let orig = self.resolve_visible_message(rid, visible_accounts).await?;
+            if to.is_empty() {
+                to.push(orig.from.clone());
+            }
+            if reply_all {
+                for addr in orig.cc {
+                    if !cc.iter().any(|c| c.email.eq_ignore_ascii_case(&addr.email)) {
+                        cc.push(addr);
+                    }
+                }
+            }
+            if subject.trim().is_empty() {
+                subject = if orig.subject.to_ascii_lowercase().starts_with("re:") {
+                    orig.subject.clone()
+                } else {
+                    format!("Re: {}", orig.subject)
+                };
+            }
+            in_reply_to = orig.rfc_message_id.clone();
+            references = orig.references;
+            if let Some(rfc) = orig.rfc_message_id
+                && !references.contains(&rfc)
+            {
+                references.push(rfc);
+            }
+            resolved_reply_id = Some(orig.id);
+            orig.account_id
+        } else {
+            self.pick_account_id(args.get("from").and_then(Value::as_str), visible_accounts)
+                .await?
+        };
+
         let now = now_ms();
         let draft = Draft {
             id: new_id(),
             account_id,
             alias_id: None,
             from: None,
-            to: parse_addrs(args.get("to")),
-            cc: parse_addrs(args.get("cc")),
+            to,
+            cc,
             bcc: Vec::new(),
-            subject: args
-                .get("subject")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            subject,
             html_body: escape_html_for_mail(&body),
             plain_body: body,
             quote_html: None,
             quote_text: None,
-            in_reply_to: None,
-            references: Vec::new(),
-            reply_to_message_id: args
-                .get("reply_to_id")
-                .and_then(Value::as_str)
-                .map(ToString::to_string),
+            in_reply_to,
+            references,
+            reply_to_message_id: resolved_reply_id,
             reply_mode: None,
             attachments: Vec::new(),
             signature_id: None,
@@ -1185,7 +1287,7 @@ impl McpToolExecutor {
         }
         if let Some(body) = args.get("body").and_then(Value::as_str) {
             draft.plain_body = body.to_string();
-            draft.html_body = body.replace('\n', "<br>");
+            draft.html_body = escape_html_for_mail(body);
         }
         if let Some(subj) = args.get("subject").and_then(Value::as_str) {
             draft.subject = subj.to_string();
@@ -1243,10 +1345,7 @@ impl McpToolExecutor {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_string();
-        let send_at = args
-            .get("send_at")
-            .and_then(Value::as_str)
-            .and_then(parse_iso_ms);
+        let send_at = parse_optional_send_at(args.get("send_at"))?;
         let account_id = self
             .pick_account_id(args.get("from").and_then(Value::as_str), visible_accounts)
             .await?;
@@ -1259,6 +1358,8 @@ impl McpToolExecutor {
                 parse_addrs(args.get("bcc")),
                 subject,
                 body,
+                None,
+                Vec::new(),
                 None,
                 send_at,
             )
@@ -1281,21 +1382,29 @@ impl McpToolExecutor {
             .get("reply_all")
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        let send_at = args
-            .get("send_at")
-            .and_then(Value::as_str)
-            .and_then(parse_iso_ms);
+        let send_at = parse_optional_send_at(args.get("send_at"))?;
 
         let to = vec![orig.from.clone()];
         let mut cc = parse_addrs(args.get("cc"));
         if reply_all {
-            cc.extend(orig.cc.clone());
+            for addr in &orig.cc {
+                if !cc.iter().any(|c| c.email.eq_ignore_ascii_case(&addr.email)) {
+                    cc.push(addr.clone());
+                }
+            }
         }
         let subject = if orig.subject.to_ascii_lowercase().starts_with("re:") {
             orig.subject.clone()
         } else {
             format!("Re: {}", orig.subject)
         };
+        let in_reply_to = orig.rfc_message_id.clone();
+        let mut references = orig.references.clone();
+        if let Some(rfc) = &orig.rfc_message_id
+            && !references.contains(rfc)
+        {
+            references.push(rfc.clone());
+        }
 
         let entry = self
             .queue_outbox(
@@ -1305,6 +1414,8 @@ impl McpToolExecutor {
                 Vec::new(),
                 subject,
                 body,
+                in_reply_to,
+                references,
                 Some(orig.id),
                 send_at,
             )
@@ -1385,6 +1496,11 @@ impl McpToolExecutor {
             .and_then(Value::as_str)
             .and_then(parse_iso_ms)
             .unwrap_or(start_at + duration_min * 60_000);
+        if end_at <= start_at {
+            return Err(PoolbError::InvalidInput(
+                "Calendar event `end` must be after `start`.".to_string(),
+            ));
+        }
         let calendars = self.calendar_store.list_calendars().await?;
         let calendar_id = calendars
             .iter()
@@ -1477,6 +1593,11 @@ impl McpToolExecutor {
         }
         if let Some(notes) = args.get("notes").and_then(Value::as_str) {
             ev.description = Some(notes.to_string());
+        }
+        if ev.end_at <= ev.start_at {
+            return Err(PoolbError::InvalidInput(
+                "Calendar event `end` must be after `start`.".to_string(),
+            ));
         }
         ev.updated_at = now_ms();
         self.calendar_store.upsert_event(&ev).await?;
@@ -1672,6 +1793,8 @@ impl McpToolExecutor {
         bcc: Vec<EmailAddress>,
         subject: String,
         body: String,
+        in_reply_to: Option<String>,
+        references: Vec<String>,
         answering_message_id: Option<MessageId>,
         send_at: Option<TimestampMs>,
     ) -> PoolbResult<OutboxEntry> {
@@ -1679,11 +1802,16 @@ impl McpToolExecutor {
         let now = now_ms();
         let undo_ms = i64::from(settings.composing.undo_send_secs) * 1000;
         let (status, effective_send, undo_until) = if let Some(sched) = send_at {
-            (OutboxStatus::Scheduled, sched, None)
+            if sched > now {
+                (OutboxStatus::Scheduled, sched, None)
+            } else {
+                (OutboxStatus::PendingUndo, now, None)
+            }
         } else if undo_ms > 0 {
             (OutboxStatus::PendingUndo, now + undo_ms, Some(now + undo_ms))
         } else {
-            (OutboxStatus::Sending, now, None)
+            // Immediate dispatch: outbox worker polls PendingUndo entries with send_at <= now.
+            (OutboxStatus::PendingUndo, now, None)
         };
         let entry = OutboxEntry {
             id: new_id(),
@@ -1704,8 +1832,8 @@ impl McpToolExecutor {
             subject,
             html_body: escape_html_for_mail(&body),
             plain_body: body,
-            in_reply_to: None,
-            references: Vec::new(),
+            in_reply_to,
+            references,
             answering_message_id,
             attachments: Vec::new(),
             created_at: now,
@@ -1716,6 +1844,22 @@ impl McpToolExecutor {
             entry: Box::new(entry.clone()),
         });
         Ok(entry)
+    }
+
+    fn emit_threads_refresh(&self, msgs: &[Message]) {
+        let mut seen: HashSet<(AccountId, String)> = HashSet::new();
+        for m in msgs {
+            let key = (m.account_id.clone(), m.folder_id.clone());
+            if seen.insert(key) {
+                self.event_bus.emit(AppEvent::ThreadsDelta {
+                    account_id: m.account_id.clone(),
+                    folder_id: m.folder_id.clone(),
+                    upserted_ids: vec![m.thread_id.clone()],
+                    removed_ids: Vec::new(),
+                    unread_count: 0,
+                });
+            }
+        }
     }
 
     async fn folder_role_map(&self) -> PoolbResult<HashMap<String, MailboxRole>> {
@@ -1893,6 +2037,33 @@ fn parse_addrs(val: Option<&Value>) -> Vec<EmailAddress> {
         _ => {}
     }
     out
+}
+
+fn parse_category_param(raw: &str) -> PoolbResult<MailCategory> {
+    match raw.to_ascii_lowercase().as_str() {
+        "primary" => Ok(MailCategory::Primary),
+        "updates" => Ok(MailCategory::Updates),
+        "promotions" => Ok(MailCategory::Promotions),
+        "social" => Ok(MailCategory::Social),
+        "newsletters" => Ok(MailCategory::Newsletters),
+        "receipts" => Ok(MailCategory::Receipts),
+        "security" => Ok(MailCategory::Security),
+        "waiting_for_reply" | "waitingforreply" | "waiting" => Ok(MailCategory::WaitingForReply),
+        other => Err(PoolbError::InvalidInput(format!(
+            "Invalid category '{other}' (expected primary, updates, promotions, social, newsletters, receipts, security, or waiting_for_reply)"
+        ))),
+    }
+}
+
+fn parse_optional_send_at(val: Option<&Value>) -> PoolbResult<Option<TimestampMs>> {
+    let Some(raw) = val.and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    parse_iso_ms(raw).map(Some).ok_or_else(|| {
+        PoolbError::InvalidInput(format!(
+            "Invalid `send_at` timestamp '{raw}' (expected ISO-8601 timestamp or YYYY-MM-DD)"
+        ))
+    })
 }
 
 fn parse_iso_ms(raw: &str) -> Option<TimestampMs> {

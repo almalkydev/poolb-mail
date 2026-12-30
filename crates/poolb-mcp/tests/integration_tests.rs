@@ -934,3 +934,530 @@ async fn mcp_streamable_http_security_permissions_audit_and_stdio_bridge() {
 
     server.stop_http().await.unwrap();
 }
+
+#[tokio::test]
+async fn mcp_regression_fixes_draft_xss_reply_move_send_at_category_calendar_and_bridge() {
+    poolb_ai::providers::ensure_rustls_ring_provider();
+
+    let mail_store = Arc::new(TestMailStore::default());
+    mail_store
+        .upsert_folder(&Folder {
+            id: "f_acc1_work".into(),
+            account_id: "acc1".into(),
+            path: "Work".into(),
+            name: "Work".into(),
+            delimiter: None,
+            role: MailboxRole::Other,
+            is_selectable: true,
+            show_in_sidebar: true,
+            uid_validity: 1,
+            uid_next: 2,
+            highest_modseq: None,
+            delta_link: None,
+            unread_count: 0,
+            total_count: 0,
+            sort_order: 1,
+        })
+        .await
+        .unwrap();
+    mail_store
+        .upsert_folder(&Folder {
+            id: "f_acc2_work".into(),
+            account_id: "acc2".into(),
+            path: "Work".into(),
+            name: "Work".into(),
+            delimiter: None,
+            role: MailboxRole::Other,
+            is_selectable: true,
+            show_in_sidebar: true,
+            uid_validity: 1,
+            uid_next: 2,
+            highest_modseq: None,
+            delta_link: None,
+            unread_count: 0,
+            total_count: 0,
+            sort_order: 1,
+        })
+        .await
+        .unwrap();
+    mail_store
+        .upsert_folder(&Folder {
+            id: "f_acc1_trash".into(),
+            account_id: "acc1".into(),
+            path: "Trash".into(),
+            name: "Trash".into(),
+            delimiter: None,
+            role: MailboxRole::Trash,
+            is_selectable: true,
+            show_in_sidebar: true,
+            uid_validity: 1,
+            uid_next: 2,
+            highest_modseq: None,
+            delta_link: None,
+            unread_count: 0,
+            total_count: 0,
+            sort_order: 2,
+        })
+        .await
+        .unwrap();
+
+    let mut orig = make_msg("m1", "acc1", "f_acc1_work", "Project Plan", "Body");
+    orig.rfc_message_id = Some("<msg1@acme.io>".into());
+    orig.cc = vec![EmailAddress::new("bob@acme.io", Some("Bob".into()))];
+    let m_acc2 = make_msg("m2", "acc2", "f_acc2_work", "Other", "Body2");
+    mail_store.upsert_messages(&[orig, m_acc2]).await.unwrap();
+
+    let account_store = Arc::new(TestAccountStore(Mutex::new(vec![
+        make_account("acc1", "a1@acme.io"),
+        make_account("acc2", "a2@acme.io"),
+    ])));
+    let settings_store = Arc::new(TestSettingsStore::default());
+    let mut cfg = settings_store.load_settings().await.unwrap();
+    cfg.mcp.enabled = true;
+    cfg.mcp.capabilities.organize_mail = true;
+    cfg.mcp.capabilities.draft_mail = true;
+    cfg.mcp.capabilities.send_mail = true;
+    cfg.mcp.capabilities.confirm_high_risk_actions = false;
+    cfg.mcp.capabilities.modify_calendar = true;
+    cfg.cli.enabled = false;
+    settings_store.save_settings(&cfg).await.unwrap();
+
+    let secrets = Arc::new(InMemorySecretVault::new());
+    let server = Arc::new(McpServer::new(McpServerDeps {
+        mail_store: mail_store.clone(),
+        account_store,
+        calendar_store: Arc::new(TestCalendarStore),
+        contact_store: Arc::new(TestContactStore),
+        note_bookmark_store: Arc::new(TestNoteBookmarkStore),
+        memory_store: Arc::new(TestMemoryStore),
+        settings_store: settings_store.clone(),
+        audit_store: Arc::new(TestAuditStore::default()),
+        secrets: secrets.clone(),
+        event_bus: Arc::new(InMemoryEventBus::new()),
+        ai_engine: None,
+        confirmation_handler: None,
+    }));
+
+    let mcp_ctx = poolb_mcp::server::McpRequestContext {
+        source: McpAuditSource::McpStdio,
+        client_name: "test".into(),
+    };
+    let cli_ctx = poolb_mcp::server::McpRequestContext {
+        source: McpAuditSource::Cli,
+        client_name: "poolb-cli".into(),
+    };
+
+    // 1. CLI disabled error message explicitly references CLI, not MCP
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(cli_off) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_accounts","arguments":{}}}),
+            &cli_ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(cli_off["result"]["isError"], true);
+    assert!(
+        cli_off["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("CLI")
+    );
+
+    // 2. Invalid mailbox & invalid category rejected
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(bad_mb) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_emails","arguments":{"mailbox":"bogus"}}}),
+            &mcp_ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(bad_mb["result"]["isError"], true);
+
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(bad_cat) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_emails","arguments":{"category":"invalid"}}}),
+            &mcp_ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(bad_cat["result"]["isError"], true);
+
+    // 3. draft_email with reply_to_id auto-fills to/cc/subject/in_reply_to/references
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(d_res) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"draft_email","arguments":{"reply_to_id":"m1","reply_all":true,"body":"Looks great!"}}}),
+            &mcp_ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(d_res["result"]["isError"], false);
+    let draft_id = d_res["result"]["structuredContent"]["draft_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let saved_draft = mail_store.get_draft(&draft_id).await.unwrap().unwrap();
+    assert_eq!(saved_draft.account_id, "acc1");
+    assert_eq!(saved_draft.to[0].email, "alice@acme.io");
+    assert_eq!(saved_draft.cc[0].email, "bob@acme.io");
+    assert_eq!(saved_draft.subject, "Re: Project Plan");
+    assert_eq!(saved_draft.in_reply_to.as_deref(), Some("<msg1@acme.io>"));
+    assert_eq!(saved_draft.references, vec!["<msg1@acme.io>".to_string()]);
+
+    // 4. update_draft HTML-escapes body (no raw <script>)
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(u_res) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"update_draft","arguments":{"draft_id":draft_id,"body":"<script>alert(1)</script>\nline2"}}}),
+            &mcp_ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(u_res["result"]["isError"], false);
+    let updated = mail_store
+        .list_drafts(None)
+        .await
+        .unwrap()
+        .into_iter()
+        .last()
+        .unwrap();
+    assert!(!updated.html_body.contains("<script>"));
+    assert!(updated.html_body.contains("&lt;script&gt;"));
+    assert!(updated.html_body.contains("<br>line2"));
+
+    // 5. send_email rejects malformed send_at instead of sending immediately
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(bad_sched) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"send_email","arguments":{"to":"a@b.com","body":"hi","send_at":"tomorrow morning"}}}),
+            &mcp_ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(bad_sched["result"]["isError"], true);
+    assert!(mail_store.list_outbox().await.unwrap().is_empty());
+
+    // 6. move_emails rejects Trash target and handles per-account folders cleanly
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(trash_move) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"move_emails","arguments":{"ids":["m1"],"folder":"Trash"}}}),
+            &mcp_ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(trash_move["result"]["isError"], true);
+
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(ok_move) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"move_emails","arguments":{"ids":["m1","m2"],"folder":"Work"}}}),
+            &mcp_ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(ok_move["result"]["isError"], false);
+    assert_eq!(ok_move["result"]["structuredContent"]["affected"], 2);
+
+    // 7. create_calendar_event rejects inverted end <= start
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(bad_cal) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"create_calendar_event","arguments":{"title":"Sync","start":"2027-01-02T12:00:00Z","end":"2027-01-02T11:00:00Z"}}}),
+            &mcp_ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(bad_cal["result"]["isError"], true);
+
+    // 8. Stdio bridge wraps HTTP 401 plain text into valid JSON-RPC error AND retries once after token rotation
+    let status = server
+        .start_http_with_config(LoopbackBindConfig::loopback(0))
+        .await
+        .unwrap();
+    let old_tok = secrets
+        .get_secret(&SecretScope::McpBearerToken, "default")
+        .await
+        .unwrap()
+        .unwrap();
+    let stale_vault = Arc::new(InMemorySecretVault::new());
+    stale_vault
+        .set_secret(&SecretScope::McpBearerToken, "default", old_tok)
+        .await
+        .unwrap();
+    server.rotate_bearer_token().await.unwrap();
+    let (mut c_in, b_in) = tokio::io::duplex(4096);
+    let (b_out, c_out) = tokio::io::duplex(4096);
+    let port = status.port;
+    let bridge = tokio::spawn(async move {
+        run_stdio_bridge_io(port, stale_vault, BufReader::new(b_in), b_out).await
+    });
+    c_in.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    drop(c_in);
+    let mut lines = BufReader::new(c_out).lines();
+    let resp_line = lines.next_line().await.unwrap().unwrap();
+    let parsed: Value = serde_json::from_str(&resp_line).expect("bridge must emit valid JSON-RPC");
+    assert_eq!(parsed["id"], 77);
+    assert_eq!(parsed["error"]["code"], -32001);
+    bridge.await.unwrap().unwrap();
+
+    server.stop_http().await.unwrap();
+}
+
+#[tokio::test]
+async fn mcp_trash_exclusion_immediate_outbox_threading_show_email_and_dynamic_bridge() {
+    use std::sync::atomic::{AtomicU16, Ordering};
+    use poolb_core::{AppEvent, OutboxStatus};
+    use poolb_mcp::server::McpRequestContext;
+    use poolb_mcp::stdio::run_stdio_bridge_io_dynamic;
+
+    poolb_ai::providers::ensure_rustls_ring_provider();
+
+    let mail_store = Arc::new(TestMailStore::default());
+    for (id, role, name) in [
+        ("inbox", MailboxRole::Inbox, "Inbox"),
+        ("trash", MailboxRole::Trash, "Trash"),
+    ] {
+        mail_store
+            .upsert_folder(&Folder {
+                id: id.into(),
+                account_id: "acc1".into(),
+                path: name.into(),
+                name: name.into(),
+                delimiter: None,
+                role,
+                is_selectable: true,
+                show_in_sidebar: true,
+                uid_validity: 1,
+                uid_next: 10,
+                highest_modseq: None,
+                delta_link: None,
+                unread_count: 1,
+                total_count: 1,
+                sort_order: 0,
+            })
+            .await
+            .unwrap();
+    }
+
+    let mut normal = make_msg("m_live", "acc1", "inbox", "Launch Prep", "Ready to go.");
+    normal.rfc_message_id = Some("<live-1@acme.io>".into());
+    normal.references = vec!["<root-0@acme.io>".into()];
+    let mut trashed = make_msg("m_trash", "acc1", "trash", "Deleted Secret", "Should stay hidden");
+    trashed.is_starred = true;
+    mail_store.threads.lock().unwrap().extend([
+        Thread {
+            id: normal.thread_id.clone(),
+            account_id: normal.account_id.clone(),
+            folder_id: normal.folder_id.clone(),
+            thread_key: normal.thread_key.clone(),
+            subject: normal.subject.clone(),
+            snippet: normal.snippet.clone(),
+            participants: vec![normal.from.clone()],
+            last_sender: normal.from.clone(),
+            message_count: 1,
+            unread_count: 1,
+            is_read: false,
+            is_starred: false,
+            is_pinned: false,
+            is_muted: false,
+            is_answered: false,
+            is_draft: false,
+            has_attachments: false,
+            has_calendar_invite: false,
+            category: MailCategory::Primary,
+            triage_group: None,
+            ai_summary: None,
+            label_keys: vec![],
+            snooze_until: None,
+            follow_up_at: None,
+            first_message_at: normal.date,
+            last_message_at: normal.date,
+        },
+        Thread {
+            id: trashed.thread_id.clone(),
+            account_id: trashed.account_id.clone(),
+            folder_id: trashed.folder_id.clone(),
+            thread_key: trashed.thread_key.clone(),
+            subject: trashed.subject.clone(),
+            snippet: trashed.snippet.clone(),
+            participants: vec![trashed.from.clone()],
+            last_sender: trashed.from.clone(),
+            message_count: 1,
+            unread_count: 1,
+            is_read: false,
+            is_starred: true,
+            is_pinned: false,
+            is_muted: false,
+            is_answered: false,
+            is_draft: false,
+            has_attachments: false,
+            has_calendar_invite: false,
+            category: MailCategory::Primary,
+            triage_group: None,
+            ai_summary: None,
+            label_keys: vec![],
+            snooze_until: None,
+            follow_up_at: None,
+            first_message_at: trashed.date,
+            last_message_at: trashed.date,
+        },
+    ]);
+    mail_store.upsert_messages(&[normal, trashed]).await.unwrap();
+
+    let mut settings = AppSettings::default();
+    settings.mcp.enabled = true;
+    settings.mcp.capabilities.send_mail = true;
+    settings.mcp.capabilities.confirm_high_risk_actions = false;
+    settings.composing.undo_send_secs = 0; // Immediate send!
+    let settings_store = Arc::new(TestSettingsStore(Mutex::new(settings)));
+    let account_store = Arc::new(TestAccountStore(Mutex::new(vec![make_account("acc1", "me@acme.io")])));
+    let secrets = Arc::new(InMemorySecretVault::new());
+    let event_bus = Arc::new(InMemoryEventBus::new());
+
+    let server = McpServer::new(McpServerDeps {
+        mail_store: mail_store.clone(),
+        account_store,
+        calendar_store: Arc::new(TestCalendarStore::default()),
+        contact_store: Arc::new(TestContactStore),
+        note_bookmark_store: Arc::new(TestNoteBookmarkStore),
+        memory_store: Arc::new(TestMemoryStore),
+        settings_store,
+        audit_store: Arc::new(TestAuditStore::default()),
+        secrets: secrets.clone(),
+        event_bus: event_bus.clone(),
+        ai_engine: None,
+        confirmation_handler: Some(Arc::new(AlwaysApproveHandler)),
+    });
+
+    let ctx = McpRequestContext {
+        source: McpAuditSource::McpStdio,
+        client_name: "regression-suite".into(),
+    };
+
+    // 1. list_emails(mailbox: "all") MUST exclude Trash even when Trash folder exists
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(all_res) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_emails","arguments":{"mailbox":"all"}}}),
+            &ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    let all_ids: Vec<&str> = all_res["result"]["structuredContent"]["emails"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["id"].as_str())
+        .collect();
+    assert_eq!(all_ids, vec!["t_m_live"], "Trash must be excluded from mailbox=all: {all_ids:?}");
+
+    // 2. reply_to_email with undo_send_secs=0 queues OutboxStatus::PendingUndo (not Sending!)
+    //    AND preserves in_reply_to / references threading headers
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(rep_res) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"reply_to_email","arguments":{"id":"m_live","body":"Sounds great!"}}}),
+            &ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(rep_res["result"]["isError"], false);
+    let outbox = mail_store.list_outbox().await.unwrap();
+    assert_eq!(outbox.len(), 1);
+    assert_eq!(
+        outbox[0].status,
+        OutboxStatus::PendingUndo,
+        "immediate sends must use PendingUndo so the SMTP outbox worker delivers them"
+    );
+    assert_eq!(outbox[0].in_reply_to.as_deref(), Some("<live-1@acme.io>"));
+    assert_eq!(
+        outbox[0].references,
+        vec!["<root-0@acme.io>".to_string(), "<live-1@acme.io>".to_string()]
+    );
+
+    // 3. show_email emits AppEvent::OpenEmailRequested with the exact thread_id
+    let _ = event_bus.drain();
+    let poolb_mcp::server::JsonRpcDispatchResult::Response(show_res) = server
+        .handle_jsonrpc(
+            json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"show_email","arguments":{"id":"m_live"}}}),
+            &ctx,
+        )
+        .await
+    else {
+        panic!("expected response");
+    };
+    assert_eq!(show_res["result"]["isError"], false);
+    let events = event_bus.drain();
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AppEvent::OpenEmailRequested { message_id, thread_id, .. }
+                if message_id == "m_live" && thread_id == "t_m_live"
+        )),
+        "expected OpenEmailRequested event, got: {events:?}"
+    );
+
+    // 4. Dynamic stdio bridge starts cleanly without token, then recovers live once server starts + port resolves
+    let active_port = Arc::new(AtomicU16::new(47899));
+    let (mut c_in, b_in) = tokio::io::duplex(4096);
+    let (b_out, c_out) = tokio::io::duplex(4096);
+    let port_reader = active_port.clone();
+    let bridge_secrets = secrets.clone();
+    let bridge = tokio::spawn(async move {
+        run_stdio_bridge_io_dynamic(
+            move || {
+                let p = port_reader.load(Ordering::SeqCst);
+                async move { p }
+            },
+            bridge_secrets,
+            BufReader::new(b_in),
+            b_out,
+        )
+        .await
+    });
+
+    let mut lines = BufReader::new(c_out).lines();
+    // Before MCP starts (no token yet), ping returns clean JSON-RPC error instead of crashing
+    c_in.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":10,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    let first: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(first["id"], 10);
+    assert_eq!(first["error"]["code"], -32001);
+
+    // Now start HTTP server on a dynamic ephemeral port (also creates the bearer token in vault!)
+    let status = server
+        .start_http_with_config(LoopbackBindConfig::loopback(0))
+        .await
+        .unwrap();
+    active_port.store(status.port, Ordering::SeqCst);
+
+    // Next request on the SAME open stdio bridge succeeds seamlessly!
+    c_in.write_all(b"{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"ping\"}\n")
+        .await
+        .unwrap();
+    let second: Value = serde_json::from_str(&lines.next_line().await.unwrap().unwrap()).unwrap();
+    assert_eq!(second["id"], 11);
+    assert!(second.get("error").is_none(), "expected ping success, got: {second}");
+
+    drop(c_in);
+    bridge.await.unwrap().unwrap();
+    server.stop_http().await.unwrap();
+}

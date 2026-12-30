@@ -74,6 +74,9 @@ interface MessageListProps {
 export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = false }) => {
   const settings = useAppStore((s) => s.settings);
   const threads = useAppStore((s) => s.threads);
+  const threadsNextCursor = useAppStore((s) => s.threadsNextCursor);
+  const loadingMoreThreads = useAppStore((s) => s.loadingMoreThreads);
+  const loadMoreThreads = useAppStore((s) => s.loadMoreThreads);
   const drafts = useAppStore((s) => s.drafts);
   const loadingThreads = useAppStore((s) => s.loadingThreads);
   const accounts = useAppStore((s) => s.accounts);
@@ -1169,6 +1172,18 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
               );
             })}
           </div>
+          {threadsNextCursor && (
+            <div className="flex justify-center py-2.5">
+              <button
+                type="button"
+                disabled={loadingMoreThreads}
+                onClick={() => void loadMoreThreads()}
+                className="inline-flex h-[30px] items-center gap-1.5 rounded-full border border-[var(--border-separator)] px-3.5 text-[12px] font-medium text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)] disabled:opacity-50 transition-colors"
+              >
+                {loadingMoreThreads ? "Loading older messages…" : "Load older messages"}
+              </button>
+            </div>
+          )}
         </div>
       )}
     </section>

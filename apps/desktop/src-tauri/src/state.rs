@@ -6,6 +6,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use async_trait::async_trait;
 use poolb_ai::{AiEngine, AiEngineDeps};
 use poolb_core::{
     AppEvent, EventBus, InMemoryEventBus, InMemorySecretVault, PoolbError, PoolbResult,
@@ -13,9 +14,106 @@ use poolb_core::{
 };
 use poolb_db::PoolbDb;
 use poolb_mail::MailEngine;
+use poolb_mcp::server::{McpConfirmationHandler, McpConfirmationRequest};
 use poolb_mcp::{McpServer, McpServerDeps};
 
 use crate::updater::UpdaterState;
+
+/// Native interactive OS confirmation prompt for high-risk MCP/CLI actions (`send_email`,
+/// `reply_to_email`) when `confirm_high_risk_actions == true`.
+#[derive(Debug, Default)]
+struct NativeMcpConfirmationHandler;
+
+#[async_trait]
+impl McpConfirmationHandler for NativeMcpConfirmationHandler {
+    async fn confirm(&self, req: McpConfirmationRequest) -> PoolbResult<bool> {
+        #[cfg(windows)]
+        {
+            let client = if req.client_name.trim().is_empty() {
+                "External app".to_string()
+            } else {
+                req.client_name.clone()
+            };
+            let action = match req.tool_name.as_str() {
+                "send_email" => "Send a new email",
+                "reply_to_email" => "Reply to an email",
+                other => other,
+            };
+            let mut details = format!("{client} wants to: {action}\n");
+            if let Some(to) = req.arguments.get("to") {
+                let to_str = match to {
+                    serde_json::Value::String(s) => s.clone(),
+                    serde_json::Value::Array(arr) => arr
+                        .iter()
+                        .filter_map(serde_json::Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    _ => String::new(),
+                };
+                if !to_str.is_empty() {
+                    details.push_str(&format!("\nTo: {to_str}"));
+                }
+            }
+            if let Some(subj) = req
+                .arguments
+                .get("subject")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                details.push_str(&format!("\nSubject: {subj}"));
+            }
+            if let Some(body) = req
+                .arguments
+                .get("body")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                let preview: String = body.chars().take(180).collect();
+                details.push_str(&format!("\n\nPreview:\n{preview}"));
+                if body.chars().count() > 180 {
+                    details.push('…');
+                }
+            }
+            details.push_str("\n\nAllow Poolb Mail to execute this action?");
+
+            let approved = tokio::task::spawn_blocking(move || {
+                use ::windows::Win32::UI::WindowsAndMessaging::{
+                    IDYES, MB_DEFBUTTON2, MB_ICONWARNING, MB_SETFOREGROUND, MB_TOPMOST, MB_YESNO,
+                    MessageBoxW,
+                };
+                use ::windows::core::PCWSTR;
+
+                let title_w: Vec<u16> = "Poolb Mail — Confirm High-Risk Action"
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let text_w: Vec<u16> = details
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                // SAFETY: `text_w` and `title_w` are valid null-terminated UTF-16 buffers alive
+                // for the entire duration of `MessageBoxW`.
+                let res = unsafe {
+                    MessageBoxW(
+                        None,
+                        PCWSTR(text_w.as_ptr()),
+                        PCWSTR(title_w.as_ptr()),
+                        MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2 | MB_TOPMOST | MB_SETFOREGROUND,
+                    )
+                };
+                res == IDYES
+            })
+            .await
+            .map_err(|e| PoolbError::Internal(format!("confirmation prompt failed: {e}")))?;
+            Ok(approved)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = req;
+            Ok(false)
+        }
+    }
+}
 
 /// Canonical desktop application version sourced from `apps/desktop/src-tauri/Cargo.toml`.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -92,6 +190,11 @@ impl AppState {
             translation_models_dir: Some(data_dir.join("translation-models")),
         })?);
 
+        let confirmation_handler: Option<Arc<dyn McpConfirmationHandler>> = match vault_mode {
+            VaultMode::Windows => Some(Arc::new(NativeMcpConfirmationHandler)),
+            VaultMode::InMemory => None,
+        };
+
         let mcp = Arc::new(McpServer::new(McpServerDeps {
             mail_store: db.clone(),
             account_store: db.clone(),
@@ -104,7 +207,7 @@ impl AppState {
             secrets: vault.clone(),
             event_bus: events,
             ai_engine: Some(ai.clone()),
-            confirmation_handler: None,
+            confirmation_handler,
         }));
 
         Ok(Arc::new(Self {
@@ -133,6 +236,9 @@ impl AppState {
             && let Err(e) = self.mcp.start_http().await
         {
             tracing::warn!("MCP loopback server did not start: {e}");
+        }
+        if settings.cli.installed_on_path {
+            crate::cli_path::sync_installed_cli_binary();
         }
         Ok(())
     }

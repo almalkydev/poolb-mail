@@ -1,0 +1,8 @@
+{
+  "bundle": {
+    "resources": {
+      "resources/WebView2Loader.dll": "WebView2Loader.dll",
+      "resources/poolb.exe": "poolb.exe"
+    }
+  }
+}

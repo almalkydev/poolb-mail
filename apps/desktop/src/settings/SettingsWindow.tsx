@@ -166,14 +166,14 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
     running: false,
     endpointUrl: `http://127.0.0.1:${settings.mcp.port}/mcp`,
     port: settings.mcp.port,
-    tokenHint: { configured: true, hint: "poolb_••••7f9a" },
+    tokenHint: { configured: false, hint: null },
     lastClientName: null,
     lastActivityAt: null,
   });
   const [mcpClients, setMcpClients] = useState<McpClientInstallStatus[]>([]);
   const [mcpAuditLog, setMcpAuditLog] = useState<McpAuditEntry[]>([]);
-  const [mcpPlainToken, setMcpPlainToken] = useState("poolb_local_mcp_token_7f9a");
-  const [cliPlainToken, setCliPlainToken] = useState("poolb_cli_token_9c2d");
+  const [mcpPlainToken, setMcpPlainToken] = useState("");
+  const [cliPlainToken, setCliPlainToken] = useState("");
   const [languagePacks, setLanguagePacks] = useState<LanguagePack[]>([]);
   const [storageStats, setStorageStats] = useState<StorageStats>({
     databaseBytes: 0,
@@ -248,6 +248,32 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
     return () => {
       cancelled = true;
     };
+  }, []);
+
+  useEffect(() => {
+    const t = window.setTimeout(() => {
+      transport
+        .getMcpStatus()
+        .then((s) => setMcpStatus(s))
+        .catch(() => {});
+    }, 200);
+    return () => window.clearTimeout(t);
+  }, [settings.mcp.enabled, settings.mcp.port]);
+
+  // Live MCP audit log + last-activity updates while Settings is open
+  useEffect(() => {
+    const unsub = transport.subscribeEvents((ev) => {
+      if (ev.event === "mcp_audit_logged") {
+        const entry = ev.payload.entry;
+        setMcpAuditLog((prev) => [entry, ...prev.filter((e) => e.id !== entry.id)].slice(0, 50));
+        setMcpStatus((prev) => ({
+          ...prev,
+          lastClientName: entry.clientName,
+          lastActivityAt: entry.timestamp,
+        }));
+      }
+    });
+    return () => unsub();
   }, []);
 
   const currentEntry = navState.history[navState.idx] ?? { section: "general" as SettingsSectionId };
@@ -363,12 +389,27 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
           ...(prev[key] as Record<string, unknown>),
           ...(patch as Record<string, unknown>),
         } as AppSettings[K],
-      })).catch((err) => {
-        showToast(
-          err instanceof Error ? `Failed to save settings: ${err.message}` : "Failed to save settings",
-          "error"
-        );
-      });
+      }))
+        .then(() => {
+          if (key === "mcp") {
+            void transport
+              .getMcpStatus()
+              .then((s) => setMcpStatus(s))
+              .catch(() => {});
+          }
+        })
+        .catch((err) => {
+          if (key === "mcp") {
+            void transport
+              .getMcpStatus()
+              .then((s) => setMcpStatus(s))
+              .catch(() => {});
+          }
+          showToast(
+            err instanceof Error ? `Failed to save settings: ${err.message}` : "Failed to save settings",
+            "error"
+          );
+        });
     },
     [storeUpdateSettings, showToast]
   );
@@ -648,7 +689,7 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
         setClassifierProgress((p) => ({ ...p, running: false }));
       },
 
-      mcpStatus: { ...mcpStatus, running: settings.mcp.enabled },
+      mcpStatus,
       mcpClients,
       mcpAuditLog,
       rotateMcpToken: async () => {
@@ -661,7 +702,15 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
         }));
         return res.token;
       },
-      copyMcpToken: async () => mcpPlainToken,
+      copyMcpToken: async () => {
+        const tok = await transport.getMcpToken();
+        setMcpPlainToken(tok);
+        void transport
+          .getMcpStatus()
+          .then((s) => setMcpStatus(s))
+          .catch(() => {});
+        return tok;
+      },
       toggleMcpClientInstall: async (target, install) => {
         const updated = install
           ? await transport.installMcpClient(target)
@@ -669,19 +718,22 @@ export const SettingsWindow: React.FC<SettingsWindowProps> = ({
         setMcpClients((prev) => prev.map((c) => (c.target === target ? updated : c)));
       },
 
-      cliTokenPreview: settings.cli.tokenHint ?? "poolb_••••9c2d",
+      cliTokenPreview: settings.cli.tokenHint ?? "Not generated",
       rotateCliToken: async () => {
-        const suffix = Math.random().toString(16).slice(2, 6);
-        const token = `poolb_cli_${suffix}_${Date.now().toString(16)}`;
-        const hint = `poolb_••••${suffix}`;
-        setCliPlainToken(token);
-        patchSettings("cli", { tokenHint: hint });
-        return token;
+        const res = await transport.rotateCliToken();
+        setCliPlainToken(res.token);
+        patchSettings("cli", { tokenHint: res.hint });
+        return res.token;
       },
-      copyCliToken: async () => cliPlainToken,
+      copyCliToken: async () => {
+        const tok = await transport.getCliToken();
+        setCliPlainToken(tok);
+        return tok;
+      },
       installCliPath: async () => {
-        patchSettings("cli", { installedOnPath: true });
-        return true;
+        const ok = await transport.installCliOnPath();
+        if (ok) patchSettings("cli", { installedOnPath: true });
+        return ok;
       },
 
       languagePacks,

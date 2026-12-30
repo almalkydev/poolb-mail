@@ -1,6 +1,7 @@
 # Rust / Cargo
 /target/
 /dist-local/
+apps/desktop/src-tauri/resources/poolb.exe
 **/*.rs.bk
 *.pdb
 

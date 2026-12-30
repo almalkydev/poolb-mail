@@ -988,7 +988,15 @@ impl MailStore for PoolbDb {
                 if let Some(role) = q.mailbox_role {
                     match role {
                         MailboxRole::Flagged => {
-                            where_parts.push("t.is_starred = 1".to_string());
+                            join_folders = true;
+                            where_parts.push("t.is_starred = 1 AND f.role <> 'trash'".to_string());
+                        }
+                        MailboxRole::Snoozed => {
+                            join_folders = true;
+                            where_parts.push(
+                                "(t.snooze_until IS NOT NULL OR f.role = 'snoozed') AND f.role <> 'trash'"
+                                    .to_string(),
+                            );
                         }
                         MailboxRole::All => {
                             join_folders = true;

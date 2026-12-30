@@ -393,7 +393,11 @@ export interface PoolbTransport {
 
   // MCP, CLI, Storage, Backup, Restore, Devices, Diagnostics
   getMcpStatus(): Promise<McpServerStatusResponse>;
+  getMcpToken(): Promise<string>;
   rotateMcpToken(): Promise<{ token: string; hint: string }>;
+  getCliToken(): Promise<string>;
+  rotateCliToken(): Promise<{ token: string; hint: string }>;
+  installCliOnPath(): Promise<boolean>;
   listMcpClientInstallers(): Promise<McpClientInstallStatus[]>;
   installMcpClient(target: McpClientInstallTarget): Promise<McpClientInstallStatus>;
   uninstallMcpClient(target: McpClientInstallTarget): Promise<McpClientInstallStatus>;
@@ -1771,12 +1775,29 @@ class MockTransport implements PoolbTransport {
       lastActivityAt: this.mcpAudit[0]?.timestamp ?? null,
     };
   }
+  async getMcpToken(): Promise<string> {
+    return "poolb_demo_mcp_token";
+  }
   async rotateMcpToken(): Promise<{ token: string; hint: string }> {
     const suffix = Math.random().toString(16).slice(2, 6);
     const token = `poolb_sk_${Math.random().toString(36).slice(2)}_${suffix}`;
     const hint = `poolb_••••${suffix}`;
     this.settings.mcp.tokenHint = hint;
     return { token, hint };
+  }
+  async getCliToken(): Promise<string> {
+    return "poolb_cli_demo_token";
+  }
+  async rotateCliToken(): Promise<{ token: string; hint: string }> {
+    const suffix = Math.random().toString(36).slice(2, 6);
+    const token = `poolb_cli_${suffix}_${Date.now().toString(16)}`;
+    const hint = `poolb_••••${suffix}`;
+    this.settings.cli.tokenHint = hint;
+    return { token, hint };
+  }
+  async installCliOnPath(): Promise<boolean> {
+    this.settings.cli.installedOnPath = true;
+    return true;
   }
   async listMcpClientInstallers(): Promise<McpClientInstallStatus[]> {
     return clone(this.mcpInstallers);
@@ -1886,7 +1907,7 @@ class MockTransport implements PoolbTransport {
     await delay(420);
     const channel: UpdateChannel = opts?.channel ?? this.settings.updates.channel ?? "stable";
     const isBeta = channel === "beta" || Boolean(opts?.includePrerelease);
-    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.6";
+    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.7";
     const assetName = `Poolb-Mail-${latestVersion}-x64-setup.exe`;
     const result: UpdateCheckResult = {
       status: "update_available",
@@ -1933,7 +1954,7 @@ class MockTransport implements PoolbTransport {
     version?: string | null;
   }): Promise<StagedUpdateInfo> {
     const totalBytes = this.lastUpdateCheck?.assetSize ?? 23_400_000;
-    const version = opts.version ?? this.lastUpdateCheck?.latestVersion ?? "1.0.6";
+    const version = opts.version ?? this.lastUpdateCheck?.latestVersion ?? "1.0.7";
     const steps = [12, 29, 48, 67, 86, 100];
     for (const percent of steps) {
       await delay(140);
@@ -2342,7 +2363,11 @@ class TauriTransport implements PoolbTransport {
   deleteBookmark = (bookmarkId: string) =>
     this.invokeOrFallback("delete_bookmark", { bookmarkId }, () => this.fallback.deleteBookmark(bookmarkId));
   getMcpStatus = () => this.invokeOrFallback("get_mcp_status", undefined, () => this.fallback.getMcpStatus());
+  getMcpToken = () => this.invokeOrFallback("get_mcp_token", undefined, () => this.fallback.getMcpToken());
   rotateMcpToken = () => this.invokeOrFallback("rotate_mcp_token", undefined, () => this.fallback.rotateMcpToken());
+  getCliToken = () => this.invokeOrFallback("get_cli_token", undefined, () => this.fallback.getCliToken());
+  rotateCliToken = () => this.invokeOrFallback("rotate_cli_token", undefined, () => this.fallback.rotateCliToken());
+  installCliOnPath = () => this.invokeOrFallback("install_cli_on_path", undefined, () => this.fallback.installCliOnPath());
   listMcpClientInstallers = () =>
     this.invokeOrFallback("list_mcp_client_installers", undefined, () => this.fallback.listMcpClientInstallers());
   installMcpClient = (target: McpClientInstallTarget) =>

@@ -3,6 +3,7 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod autostart;
+mod cli_path;
 mod commands;
 mod error;
 mod pipe_ipc;
@@ -25,14 +26,22 @@ use crate::state::{AppState, UI_EVENT_NAME, VaultMode, default_data_dir, spawn_e
 #[derive(Debug, Default)]
 struct CliArgs {
     smoke_test: bool,
+    mcp: bool,
+    mcp_port: Option<u16>,
     background: bool,
     fixture_db: Option<PathBuf>,
     report_json: Option<PathBuf>,
+    apply_update: bool,
+    apply_pid: Option<u32>,
+    apply_target_dir: Option<PathBuf>,
+    apply_stage_dir: Option<PathBuf>,
+    apply_version: Option<String>,
 }
 
 fn parse_args() -> CliArgs {
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
     let mut out = CliArgs {
+        mcp_port: None,
         background: autostart::has_background_flag(&raw_args),
         ..CliArgs::default()
     };
@@ -40,13 +49,55 @@ fn parse_args() -> CliArgs {
     while let Some(arg) = args.next() {
         match arg.to_string_lossy().as_ref() {
             "--smoke-test" => out.smoke_test = true,
+            "--mcp" => out.mcp = true,
+            "--port" => {
+                if let Some(p) = args.next().and_then(|v| v.to_string_lossy().parse::<u16>().ok()) {
+                    out.mcp_port = Some(p);
+                }
+            }
             "--background" | "--minimized" => out.background = true,
             "--fixture-db" => out.fixture_db = args.next().map(PathBuf::from),
             "--report-json" => out.report_json = args.next().map(PathBuf::from),
+            "--apply-update" => out.apply_update = true,
+            "--pid" => {
+                out.apply_pid = args
+                    .next()
+                    .and_then(|v| v.to_string_lossy().parse::<u32>().ok());
+            }
+            "--target-dir" => out.apply_target_dir = args.next().map(PathBuf::from),
+            "--stage-dir" => out.apply_stage_dir = args.next().map(PathBuf::from),
+            "--version" => out.apply_version = args.next().map(|v| v.to_string_lossy().into_owned()),
             _ => {}
         }
     }
     out
+}
+
+async fn resolve_desktop_mcp_port(explicit: Option<u16>) -> u16 {
+    if let Some(p) = explicit {
+        return p;
+    }
+    if let Some(port) = pipe_ipc::query_mcp_port().await {
+        return port;
+    }
+    let data_dir = std::env::var_os("POOLB_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(default_data_dir);
+    if data_dir.join("poolb.db").is_file()
+        && let Ok(db) = poolb_db::PoolbDb::open(&data_dir)
+    {
+        let port = db
+            .load_settings()
+            .await
+            .ok()
+            .map(|s| s.mcp.port)
+            .filter(|&p| p >= 1024);
+        db.shutdown();
+        if let Some(p) = port {
+            return p;
+        }
+    }
+    poolb_mcp::http::DEFAULT_MCP_PORT
 }
 
 /// The release build uses the GUI subsystem; reattach to the parent console for CLI output.
@@ -63,10 +114,40 @@ fn attach_parent_console() {
 fn attach_parent_console() {}
 
 fn main() {
+    let args = parse_args();
+    if args.apply_update {
+        // Ultra-fast native atomic swap mode: runs before Tokio/Tauri/WebView2 init (~25ms total!).
+        let Some(target_dir) = args.apply_target_dir else {
+            std::process::exit(2);
+        };
+        let Some(stage_dir) = args.apply_stage_dir else {
+            std::process::exit(2);
+        };
+        let res = updater::run_apply_update_helper(
+            args.apply_pid.unwrap_or(0),
+            &target_dir,
+            &stage_dir,
+            args.apply_version.as_deref().unwrap_or(crate::state::APP_VERSION),
+        );
+        std::process::exit(i32::from(res.is_err()));
+    }
+
     #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
-
-    let args = parse_args();
+    if args.mcp {
+        let vault: Arc<dyn poolb_core::SecretVault> =
+            Arc::new(poolb_core::WindowsCredentialVault::new());
+        let explicit_port = args.mcp_port;
+        let res = tauri::async_runtime::block_on(poolb_mcp::stdio::run_stdio_bridge_dynamic(
+            move || resolve_desktop_mcp_port(explicit_port),
+            vault,
+        ));
+        if let Err(e) = res {
+            eprintln!("poolb-desktop --mcp error: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
     if args.smoke_test {
         attach_parent_console();
         let Some(dir) = args.fixture_db else {
@@ -198,7 +279,11 @@ fn run_app(start_in_background: bool) {
             commands::save_bookmark,
             commands::delete_bookmark,
             commands::get_mcp_status,
+            commands::get_mcp_token,
             commands::rotate_mcp_token,
+            commands::get_cli_token,
+            commands::rotate_cli_token,
+            commands::install_cli_on_path,
             commands::list_mcp_client_installers,
             commands::install_mcp_client,
             commands::uninstall_mcp_client,
@@ -241,6 +326,13 @@ fn run_app(start_in_background: bool) {
             let emit_handle = handle.clone();
             spawn_event_forwarder(Arc::clone(&state.bus), move |events| {
                 for event in events {
+                    if let poolb_core::AppEvent::OpenEmailRequested { ref thread_id, .. } = event {
+                        windows::show_main(&emit_handle);
+                        let _ = emit_handle.emit(
+                            "poolb://notch-handoff",
+                            serde_json::json!({ "threadId": thread_id }),
+                        );
+                    }
                     let _ = emit_handle.emit(UI_EVENT_NAME, event);
                 }
             });
@@ -273,6 +365,13 @@ fn run_app(start_in_background: bool) {
             if let Err(e) = tray::build(&handle) {
                 tracing::warn!("system tray unavailable: {e}");
             }
+            std::thread::Builder::new()
+                .name("poolb-update-cleanup".into())
+                .spawn(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(700));
+                    updater::cleanup_post_update_artifacts();
+                })
+                .ok();
             Ok(())
         })
         .on_window_event(|window, event| {

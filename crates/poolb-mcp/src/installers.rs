@@ -386,7 +386,10 @@ fn write_config_with_backup(path: &Path, content: &str) -> PoolbResult<Option<Pa
 
     let tmp_path = PathBuf::from(format!("{}.{}.tmp", path.display(), uuid::Uuid::new_v4()));
     fs::write(&tmp_path, content)?;
-    fs::rename(&tmp_path, path)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
     Ok(backup_path)
 }
 

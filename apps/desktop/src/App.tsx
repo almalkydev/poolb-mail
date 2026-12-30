@@ -160,6 +160,43 @@ export const App: React.FC = () => {
     };
   }, [windowRoute]);
 
+  // Listen for desktop UI commands from tray menu or local CLI IPC (e.g. `poolb/compose`)
+  useEffect(() => {
+    if (windowRoute !== "main" || !isTauriRuntime()) return;
+    let unlisten: (() => void) | null = null;
+    void import("@tauri-apps/api/event")
+      .then(({ listen }) =>
+        listen<{ command?: string; params?: { to?: string; subject?: string; body?: string } }>(
+          "poolb:ui-command",
+          (ev) => {
+            const st = useAppStore.getState();
+            if (ev.payload?.command === "compose") {
+              st.setActiveView("mail");
+              const p = ev.payload.params;
+              st.openCompose({
+                to: p?.to
+                  ? p.to
+                      .split(/[,;]/)
+                      .map((s) => s.trim())
+                      .filter((s) => s.includes("@"))
+                      .map((email) => ({ email, name: null }))
+                  : undefined,
+                subject: p?.subject ?? undefined,
+                body: p?.body ?? undefined,
+              });
+            }
+          }
+        )
+      )
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {});
+    return () => {
+      unlisten?.();
+    };
+  }, [windowRoute]);
+
   // Global universal Poolb context menu: completely suppresses Edge WebView2's browser menu
   // ("Back / Refresh / Save as / Print / More tools") and opens clean Poolb menus ONLY on
   // real actionable items, text selections, or editable inputs.

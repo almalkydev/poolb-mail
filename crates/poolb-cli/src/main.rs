@@ -40,9 +40,9 @@ struct Cli {
     #[arg(long, value_name = "DIR", global = true)]
     db: Option<PathBuf>,
 
-    /// Loopback MCP HTTP port (default: 47800).
-    #[arg(long, default_value_t = 47800, global = true)]
-    port: u16,
+    /// Loopback MCP HTTP port (auto-discovered from Poolb Mail settings when omitted; defaults to 47800).
+    #[arg(long, global = true)]
+    port: Option<u16>,
 
     #[command(subcommand)]
     command: Option<Command>,
@@ -340,68 +340,190 @@ fn build_request(cmd: &Command) -> Value {
 }
 
 #[cfg(windows)]
-async fn send_over_pipe(request: &Value) -> PoolbResult<Value> {
+async fn send_over_pipe_with_timeout(
+    request: &Value,
+    timeout: std::time::Duration,
+) -> PoolbResult<Value> {
     use tokio::net::windows::named_pipe::ClientOptions;
 
-    let mut client = ClientOptions::new()
-        .open(pipe_name())
-        .map_err(|e| PoolbError::Network(format!("named pipe connect failed: {e}")))?;
+    let name = pipe_name();
+    let mut client = None;
+    let mut last_err = None;
+    for attempt in 0..3 {
+        match ClientOptions::new().open(&name) {
+            Ok(c) => {
+                client = Some(c);
+                break;
+            }
+            Err(e) if e.raw_os_error() == Some(231) && attempt < 2 => {
+                last_err = Some(e);
+                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+            }
+            Err(e) => {
+                last_err = Some(e);
+                break;
+            }
+        }
+    }
+    let mut client = client.ok_or_else(|| {
+        PoolbError::Network(format!(
+            "named pipe connect failed: {}",
+            last_err.map(|e| e.to_string()).unwrap_or_default()
+        ))
+    })?;
     let mut line = serde_json::to_vec(request)?;
     line.push(b'\n');
-    client.write_all(&line).await?;
-    client.flush().await?;
 
-    let mut reader = BufReader::new(client);
-    let mut resp = String::new();
-    let n = reader.read_line(&mut resp).await?;
-    if n == 0 {
-        return Err(PoolbError::Network(
-            "poolb-desktop closed the IPC pipe without a response".into(),
-        ));
-    }
-    Ok(serde_json::from_str(resp.trim())?)
+    let io_fut = async move {
+        client.write_all(&line).await?;
+        client.flush().await?;
+
+        let mut reader = BufReader::new(client);
+        let mut resp = String::new();
+        let n = reader.read_line(&mut resp).await?;
+        if n == 0 {
+            return Err(PoolbError::Network(
+                "poolb-desktop closed the IPC pipe without a response".into(),
+            ));
+        }
+        Ok::<Value, PoolbError>(serde_json::from_str(resp.trim())?)
+    };
+
+    tokio::time::timeout(timeout, io_fut)
+        .await
+        .map_err(|_| PoolbError::Network("named pipe IPC timed out".into()))?
+}
+
+#[cfg(windows)]
+async fn send_over_pipe(request: &Value) -> PoolbResult<Value> {
+    send_over_pipe_with_timeout(request, std::time::Duration::from_secs(60)).await
 }
 
 #[cfg(not(windows))]
-async fn send_over_pipe(_request: &Value) -> PoolbResult<Value> {
+async fn send_over_pipe_with_timeout(
+    _request: &Value,
+    _timeout: std::time::Duration,
+) -> PoolbResult<Value> {
     Err(PoolbError::Network(
         "named pipe IPC is only supported on Windows".into(),
     ))
 }
 
+#[cfg(not(windows))]
+async fn send_over_pipe(request: &Value) -> PoolbResult<Value> {
+    send_over_pipe_with_timeout(request, std::time::Duration::from_secs(60)).await
+}
+
+fn default_data_dir() -> PathBuf {
+    std::env::var_os("POOLB_DATA_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            std::env::var_os("LOCALAPPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("PoolbMail")
+        })
+}
+
+/// Resolves the active loopback MCP HTTP port:
+/// 1. Explicit `--port` flag when provided.
+/// 2. Live running `poolb-desktop` over Named Pipe (`poolb/status` -> `result.mcp.port`).
+/// 3. Persisted `settings.mcp.port` from the local SQLite database.
+/// 4. Fallback to `DEFAULT_MCP_PORT` (47800).
+async fn resolve_mcp_port(explicit: Option<u16>) -> u16 {
+    if let Some(p) = explicit {
+        return p;
+    }
+    let status_req = json!({ "jsonrpc": "2.0", "id": 1, "method": "poolb/status" });
+    if let Ok(resp) =
+        send_over_pipe_with_timeout(&status_req, std::time::Duration::from_millis(800)).await
+        && let Some(port) = resp
+            .pointer("/result/mcp/port")
+            .and_then(Value::as_u64)
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p >= 1024)
+    {
+        return port;
+    }
+    let data_dir = default_data_dir();
+    if data_dir.join("poolb.db").is_file()
+        && let Ok(db) = PoolbDb::open(&data_dir)
+    {
+        let port = db
+            .load_settings()
+            .await
+            .ok()
+            .map(|s| s.mcp.port)
+            .filter(|&p| p >= 1024);
+        db.shutdown();
+        if let Some(p) = port {
+            return p;
+        }
+    }
+    poolb_mcp::http::DEFAULT_MCP_PORT
+}
+
 async fn send_over_http(port: u16, request: &Value) -> PoolbResult<Value> {
     let vault = WindowsCredentialVault::new();
-    let token = vault
-        .get_secret(&SecretScope::McpBearerToken, "default")
-        .await?
-        .ok_or_else(|| {
-            PoolbError::Unauthorized(
-                "MCP bearer token not found; enable MCP in Poolb Mail Settings or start poolb-desktop"
-                    .into(),
-            )
-        })?;
+    let token = match vault.get_secret(&SecretScope::CliBearerToken, "default").await? {
+        Some(t) => t,
+        None => vault
+            .get_secret(&SecretScope::McpBearerToken, "default")
+            .await?
+            .ok_or_else(|| {
+                PoolbError::Unauthorized(
+                    "CLI/MCP bearer token not found; enable CLI or MCP in Poolb Mail Settings or start poolb-desktop"
+                        .into(),
+                )
+            })?,
+    };
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|e| PoolbError::Network(e.to_string()))?;
     let url = format!("http://127.0.0.1:{port}/mcp");
+    let is_status = request.get("method").and_then(Value::as_str) == Some("poolb/status");
+    let outbound = if is_status {
+        json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" })
+    } else {
+        request.clone()
+    };
     let resp = client
         .post(&url)
         .bearer_auth(token.expose_secret())
         .header("Accept", "application/json")
-        .json(request)
+        .header("X-Poolb-Client", "poolb-cli")
+        .json(&outbound)
         .send()
         .await
         .map_err(|e| PoolbError::Network(format!("HTTP request to {url} failed: {e}")))?;
     if !resp.status().is_success() {
-        return Err(PoolbError::Protocol(format!(
-            "loopback MCP server returned HTTP {}",
-            resp.status()
-        )));
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        let detail = body.trim();
+        return Err(PoolbError::Protocol(if detail.is_empty() {
+            format!("loopback MCP server returned HTTP {status}")
+        } else {
+            format!("loopback MCP server returned HTTP {status}: {detail}")
+        }));
     }
-    resp.json::<Value>()
+    let body = resp
+        .json::<Value>()
         .await
-        .map_err(|e| PoolbError::Protocol(e.to_string()))
+        .map_err(|e| PoolbError::Protocol(e.to_string()))?;
+    if is_status && body.get("error").is_none() {
+        return Ok(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "result": {
+                "mode": "http",
+                "reachable": true,
+                "endpointUrl": url,
+                "port": port,
+            }
+        }));
+    }
+    Ok(body)
 }
 
 async fn run_offline(db_dir: PathBuf, request: Value) -> PoolbResult<Value> {
@@ -471,7 +593,12 @@ fn print_response(resp: &Value, raw_json: bool) -> i32 {
             "{}",
             serde_json::to_string_pretty(resp).unwrap_or_else(|_| resp.to_string())
         );
-        return i32::from(resp.get("error").is_some());
+        let is_err = resp.get("error").is_some()
+            || resp
+                .pointer("/result/isError")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+        return i32::from(is_err);
     }
     if let Some(err) = resp.get("error") {
         let msg = err
@@ -517,7 +644,12 @@ async fn main() {
             run_offline_mcp_stdio(db_dir).await
         } else {
             let vault: Arc<dyn SecretVault> = Arc::new(WindowsCredentialVault::new());
-            poolb_mcp::stdio::run_stdio_bridge(cli.port, vault).await
+            let explicit_port = cli.port;
+            poolb_mcp::stdio::run_stdio_bridge_dynamic(
+                move || resolve_mcp_port(explicit_port),
+                vault,
+            )
+            .await
         };
         if let Err(e) = exit {
             eprintln!("poolb --mcp error: {e}");
@@ -537,12 +669,15 @@ async fn main() {
     } else {
         match send_over_pipe(&request).await {
             Ok(v) => Ok(v),
-            Err(pipe_err) => match send_over_http(cli.port, &request).await {
-                Ok(v) => Ok(v),
-                Err(http_err) => Err(PoolbError::Network(format!(
-                    "could not reach running Poolb Mail (pipe: {pipe_err}; loopback HTTP: {http_err}). Start Poolb Mail or pass --db <dir>."
-                ))),
-            },
+            Err(pipe_err) => {
+                let port = resolve_mcp_port(cli.port).await;
+                match send_over_http(port, &request).await {
+                    Ok(v) => Ok(v),
+                    Err(http_err) => Err(PoolbError::Network(format!(
+                        "could not reach running Poolb Mail (pipe: {pipe_err}; loopback HTTP on 127.0.0.1:{port}: {http_err}). Start Poolb Mail or pass --db <dir>."
+                    ))),
+                }
+            }
         }
     };
 
@@ -609,12 +744,55 @@ mod tests {
                 ..
             })
         ));
+        let req = build_request(cli.command.as_ref().unwrap());
+        assert_eq!(req["params"]["name"], "list_emails");
+        assert_eq!(req["params"]["arguments"]["unread_only"], true);
+        assert_eq!(req["params"]["arguments"]["limit"], 10);
 
         let mcp = Cli::try_parse_from(["poolb", "--mcp", "--port", "47801"]).expect("parse mcp");
         assert!(mcp.mcp);
-        assert_eq!(mcp.port, 47801);
+        assert_eq!(mcp.port, Some(47801));
+
+        let mcp_auto = Cli::try_parse_from(["poolb", "--mcp"]).expect("parse mcp default");
+        assert!(mcp_auto.mcp);
+        assert_eq!(mcp_auto.port, None);
 
         let status = Cli::try_parse_from(["poolb", "status"]).expect("parse status");
-        assert!(matches!(status.command, Some(Command::Status)));
+        assert_eq!(
+            build_request(status.command.as_ref().unwrap())["method"],
+            "poolb/status"
+        );
+
+        let sample_cmds: &[&[&str]] = &[
+            &["poolb", "search", "from:boss has:attachment"],
+            &["poolb", "read", "m1"],
+            &["poolb", "thread", "t1"],
+            &["poolb", "send", "--to", "a@b.com", "--subject", "Hi", "--body", "Hello"],
+            &["poolb", "draft", "--body", "Draft text"],
+            &["poolb", "reply", "m1", "--body", "Thanks", "--all"],
+            &["poolb", "archive", "m1", "m2"],
+            &["poolb", "delete", "m1"],
+            &["poolb", "move", "--folder", "Work", "m1"],
+            &["poolb", "label", "--label", "vip", "m1"],
+            &["poolb", "star", "--unstar", "m1"],
+            &["poolb", "mark-read", "--unread", "m1"],
+            &["poolb", "snooze", "--until", "2027-01-01", "m1"],
+            &["poolb", "accounts"],
+            &["poolb", "folders", "--account", "acc1"],
+            &["poolb", "labels"],
+            &["poolb", "calendar", "--limit", "5"],
+            &["poolb", "contacts", "--query", "alice"],
+            &["poolb", "notes", "--query", "todo"],
+            &["poolb", "bookmarks", "--folder", "dev"],
+            &["poolb", "ai", "m1"],
+            &["poolb", "ai", "--memory", "greeting"],
+        ];
+        for argv in sample_cmds {
+            let parsed = Cli::try_parse_from(*argv)
+                .unwrap_or_else(|e| panic!("failed to parse {argv:?}: {e}"));
+            let built = build_request(parsed.command.as_ref().unwrap());
+            assert_eq!(built["jsonrpc"], "2.0");
+            assert_eq!(built["method"], "tools/call");
+        }
     }
 }

@@ -2089,3 +2089,107 @@ async fn resend_provider_preset_account_and_rest_api_flow() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn resend_pagination_null_fields_and_429_retry_flow() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use axum::extract::Query;
+    use axum::http::HeaderMap;
+    use poolb_mail::ResendClient;
+
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let attempts_route = Arc::clone(&attempts);
+
+    let app = Router::new().route(
+        "/emails/receiving",
+        get(move |Query(params): Query<std::collections::HashMap<String, String>>| {
+            let attempts = Arc::clone(&attempts_route);
+            async move {
+                let after = params.get("after").map(String::as_str);
+                if after.is_none() {
+                    let prev = attempts.fetch_add(1, Ordering::SeqCst);
+                    if prev == 0 {
+                        let mut headers = HeaderMap::new();
+                        headers.insert("retry-after", "0.25".parse().unwrap());
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            headers,
+                            Json(serde_json::json!({ "message": "Too many requests" })),
+                        );
+                    }
+                    return (
+                        StatusCode::OK,
+                        HeaderMap::new(),
+                        Json(serde_json::json!({
+                            "object": "list",
+                            "has_more": true,
+                            "data": [{
+                                "id": "rec_new_1",
+                                "from": "New Sender <new@example.com>",
+                                "to": ["me@acme.dev"],
+                                "cc": null,
+                                "bcc": null,
+                                "reply_to": null,
+                                "attachments": null,
+                                "subject": "Newest Message",
+                                "created_at": "2026-04-10 12:00:00.000000+00"
+                            }]
+                        })),
+                    );
+                }
+                assert_eq!(after, Some("rec_new_1"));
+                (
+                    StatusCode::OK,
+                    HeaderMap::new(),
+                    Json(serde_json::json!({
+                        "object": "list",
+                        "has_more": false,
+                        "data": [{
+                            "id": "rec_old_2",
+                            "from": "Older Sender <old@example.com>",
+                            "to": ["me@acme.dev"],
+                            "cc": null,
+                            "bcc": null,
+                            "reply_to": null,
+                            "attachments": null,
+                            "subject": "Older Message",
+                            "created_at": "2026-01-01 08:30:00+00"
+                        }]
+                    })),
+                )
+            }
+        }),
+    );
+
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = ResendClient::with_base_url_and_policy(
+        format!("http://127.0.0.1:{}", addr.port()),
+        SsrfPolicy::AllowLoopbackForTesting,
+    );
+    let key = secrecy::SecretString::from("re_full_key_123456".to_string());
+
+    // Page 1 must recover automatically from HTTP 429 and parse explicit `null` fields!
+    let p1 = client.list_received_emails_page(&key, 100, None).await.unwrap();
+    assert_eq!(attempts.load(Ordering::SeqCst), 2, "must have retried once after 429");
+    assert!(p1.has_more);
+    assert_eq!(p1.data.len(), 1);
+    assert_eq!(p1.data[0].id, "rec_new_1");
+
+    // Page 2 fetches older messages using cursor `after=rec_new_1`
+    let p2 = client
+        .list_received_emails_page(&key, 100, Some(&p1.data[0].id))
+        .await
+        .unwrap();
+    assert!(!p2.has_more);
+    assert_eq!(p2.data.len(), 1);
+    assert_eq!(p2.data[0].id, "rec_old_2");
+
+    srv.abort();
+}

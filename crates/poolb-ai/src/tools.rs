@@ -762,11 +762,16 @@ impl AiToolbox {
         let now = now_ms();
         let undo_ms = i64::from(settings.composing.undo_send_secs) * 1000;
         let (status, effective_send_at, undo_until) = if let Some(sched) = send_at {
-            (OutboxStatus::Scheduled, sched, None)
+            if sched > now {
+                (OutboxStatus::Scheduled, sched, None)
+            } else {
+                (OutboxStatus::PendingUndo, now, None)
+            }
         } else if undo_ms > 0 {
             (OutboxStatus::PendingUndo, now + undo_ms, Some(now + undo_ms))
         } else {
-            (OutboxStatus::Sending, now, None)
+            // Immediate dispatch: outbox worker polls PendingUndo entries with send_at <= now.
+            (OutboxStatus::PendingUndo, now, None)
         };
 
         let entry = OutboxEntry {

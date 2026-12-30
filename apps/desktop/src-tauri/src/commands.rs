@@ -38,7 +38,7 @@ fn about_info() -> AboutInfo {
 #[tauri::command]
 pub async fn app_bootstrap(state: S<'_>) -> CmdResult<AppBootstrapResponse> {
     // Run all 6 initial SQLite read queries concurrently across the 4-reader WAL pool.
-    let (settings, accounts, workspaces, labels, folders, search_folders) = tokio::try_join!(
+    let (mut settings, accounts, workspaces, labels, folders, search_folders) = tokio::try_join!(
         state.db.load_settings(),
         state.db.list_accounts(),
         state.db.list_workspaces(),
@@ -46,6 +46,7 @@ pub async fn app_bootstrap(state: S<'_>) -> CmdResult<AppBootstrapResponse> {
         state.db.list_folders(None),
         state.db.list_search_folders(),
     )?;
+    settings.cli.installed_on_path = crate::cli_path::is_installed_on_path();
     Ok(AppBootstrapResponse {
         settings,
         accounts,
@@ -59,7 +60,9 @@ pub async fn app_bootstrap(state: S<'_>) -> CmdResult<AppBootstrapResponse> {
 
 #[tauri::command]
 pub async fn get_settings(state: S<'_>) -> CmdResult<AppSettings> {
-    Ok(state.db.load_settings().await?)
+    let mut settings = state.db.load_settings().await?;
+    settings.cli.installed_on_path = crate::cli_path::is_installed_on_path();
+    Ok(settings)
 }
 
 #[tauri::command]
@@ -70,7 +73,7 @@ pub async fn save_settings(
 ) -> CmdResult<AppSettings> {
     let previous = state.db.load_settings().await?;
     state.db.save_settings(&settings).await?;
-    let saved = state.mail.reload_settings().await?;
+    let mut saved = state.mail.reload_settings().await?;
 
     if previous.general.launch_at_login != saved.general.launch_at_login {
         let keep_minimized = autostart::get_launch_at_login()
@@ -89,8 +92,24 @@ pub async fn save_settings(
             && let Err(e) = state.mcp.start_http().await
         {
             tracing::warn!("MCP loopback server did not start: {e}");
+            saved.mcp.enabled = false;
+            let _ = state.db.save_settings(&saved).await;
+            let _ = state.mail.reload_settings().await;
+            state.bus.emit(AppEvent::SettingsChanged {
+                settings: Box::new(saved.clone()),
+            });
+            return Err(PoolbError::Network(format!(
+                "Could not start MCP server on 127.0.0.1:{}: {e}",
+                saved.mcp.port
+            ))
+            .into());
+        }
+        // Refresh token hint after start_http ensures the 256-bit bearer token exists.
+        if let Ok(fresh) = state.db.load_settings().await {
+            saved = fresh;
         }
     }
+    saved.cli.installed_on_path = crate::cli_path::is_installed_on_path();
     windows::apply_appearance(&app, &saved);
     state.bus.emit(AppEvent::SettingsChanged {
         settings: Box::new(saved.clone()),
@@ -673,6 +692,60 @@ pub async fn get_thread_detail(state: S<'_>, thread_id: String) -> CmdResult<Thr
         .await?
         .ok_or_else(|| PoolbError::NotFound(format!("thread {thread_id}")))?;
     let mut messages = state.db.get_thread_messages(&thread_id).await?;
+
+    // On-demand body hydration for Resend messages whose list summary was synced first.
+    if let Ok(Some(account)) = state.db.get_account(&thread.account_id).await
+        && account.provider == MailProvider::Resend
+        && messages
+            .iter()
+            .any(|m| m.sanitized_html.is_none() && m.plain_text.is_none() && m.remote_id.is_some())
+        && let Ok(Some(api_key)) = state
+            .vault
+            .get_secret(&SecretScope::MailPassword, &account.id)
+            .await
+    {
+        let folders = state.db.list_folders(Some(&account.id)).await.unwrap_or_default();
+        let sanitize_opts = poolb_mail::SanitizeOptions::default();
+        let mut hydrated = Vec::new();
+        for msg in &mut messages {
+            if msg.sanitized_html.is_some() || msg.plain_text.is_some() {
+                continue;
+            }
+            let Some(remote_id) = msg.remote_id.clone() else {
+                continue;
+            };
+            let is_sent = folders
+                .iter()
+                .find(|f| f.id == msg.folder_id)
+                .is_some_and(|f| f.role == MailboxRole::Sent);
+            let fetched = if is_sent {
+                state.mail.resend.get_sent_email(&api_key, &remote_id).await
+            } else {
+                match state.mail.resend.get_received_email(&api_key, &remote_id).await {
+                    Ok(d) => Ok(d),
+                    Err(_) => state.mail.resend.get_sent_email(&api_key, &remote_id).await,
+                }
+            };
+            if let Ok(detail) = fetched {
+                let mut full = state.mail.resend.to_poolb_message(
+                    &detail,
+                    &account.id,
+                    &msg.folder_id,
+                    is_sent,
+                    &sanitize_opts,
+                );
+                full.is_read = msg.is_read;
+                full.is_starred = msg.is_starred;
+                full.label_keys = msg.label_keys.clone();
+                *msg = full.clone();
+                hydrated.push(full);
+            }
+        }
+        if !hydrated.is_empty() {
+            let _ = state.db.upsert_messages(&hydrated).await;
+        }
+    }
+
     for msg in &mut messages {
         inline_message_cids(&state, msg);
     }
@@ -1793,14 +1866,32 @@ pub async fn delete_bookmark(state: S<'_>, bookmark_id: String) -> CmdResult<()>
 
 /// Path of the `poolb` CLI that MCP clients should launch with `--mcp`.
 pub(crate) fn cli_exe_path() -> PathBuf {
-    let current = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("poolb.exe"));
-    let sibling = current.with_file_name(if cfg!(windows) { "poolb.exe" } else { "poolb" });
-    if sibling.is_file() { sibling } else { current }
+    crate::cli_path::cli_exe_path()
 }
 
 #[tauri::command]
 pub async fn get_mcp_status(state: S<'_>) -> CmdResult<McpServerStatusResponse> {
     Ok(state.mcp.status().await?)
+}
+
+#[tauri::command]
+pub async fn get_mcp_token(state: S<'_>) -> CmdResult<String> {
+    let hint = state.mcp.ensure_bearer_token().await?;
+    let token = state
+        .vault
+        .get_secret(&SecretScope::McpBearerToken, "default")
+        .await?
+        .map(|t| t.expose_secret().to_string())
+        .ok_or_else(|| PoolbError::SecretVault("MCP bearer token missing from vault".into()))?;
+    let mut settings = state.db.load_settings().await?;
+    if settings.mcp.token_hint != hint.hint {
+        settings.mcp.token_hint = hint.hint;
+        state.db.save_settings(&settings).await?;
+        state.bus.emit(AppEvent::SettingsChanged {
+            settings: Box::new(settings),
+        });
+    }
+    Ok(token)
 }
 
 #[tauri::command]
@@ -1812,7 +1903,69 @@ pub async fn rotate_mcp_token(state: S<'_>) -> CmdResult<Value> {
         .await?
         .map(|t| t.expose_secret().to_string())
         .ok_or_else(|| PoolbError::SecretVault("rotated MCP token missing from vault".into()))?;
+    if let Ok(settings) = state.db.load_settings().await {
+        state.bus.emit(AppEvent::SettingsChanged {
+            settings: Box::new(settings),
+        });
+    }
     Ok(json!({ "token": token, "hint": hint.hint.unwrap_or_default() }))
+}
+
+#[tauri::command]
+pub async fn get_cli_token(state: S<'_>) -> CmdResult<String> {
+    if let Some(existing) = state
+        .vault
+        .get_secret(&SecretScope::CliBearerToken, "default")
+        .await?
+    {
+        let plain = existing.expose_secret().to_string();
+        let hint = poolb_core::SecretHint::from_secret(&plain);
+        let mut settings = state.db.load_settings().await?;
+        if settings.cli.token_hint != hint.hint {
+            settings.cli.token_hint = hint.hint;
+            state.db.save_settings(&settings).await?;
+            state.bus.emit(AppEvent::SettingsChanged {
+                settings: Box::new(settings),
+            });
+        }
+        return Ok(plain);
+    }
+    let rotated = rotate_cli_token(state).await?;
+    Ok(rotated
+        .get("token")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_string())
+}
+
+#[tauri::command]
+pub async fn rotate_cli_token(state: S<'_>) -> CmdResult<Value> {
+    let token = poolb_core::crypto::generate_bearer_token("poolb_cli")?;
+    let plain = token.expose_secret().to_string();
+    let hint = poolb_core::SecretHint::from_secret(&plain);
+    state
+        .vault
+        .set_secret(&SecretScope::CliBearerToken, "default", token)
+        .await?;
+    let mut settings = state.db.load_settings().await?;
+    settings.cli.token_hint = hint.hint.clone();
+    state.db.save_settings(&settings).await?;
+    state.bus.emit(AppEvent::SettingsChanged {
+        settings: Box::new(settings),
+    });
+    Ok(json!({ "token": plain, "hint": hint.hint.unwrap_or_default() }))
+}
+
+#[tauri::command]
+pub async fn install_cli_on_path(state: S<'_>) -> CmdResult<bool> {
+    crate::cli_path::install_on_path()?;
+    let mut settings = state.db.load_settings().await?;
+    settings.cli.installed_on_path = true;
+    state.db.save_settings(&settings).await?;
+    state.bus.emit(AppEvent::SettingsChanged {
+        settings: Box::new(settings),
+    });
+    Ok(true)
 }
 
 #[tauri::command]

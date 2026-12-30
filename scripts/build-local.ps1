@@ -35,20 +35,25 @@ try {
         Write-Host "[1/3] Skipping frontend build (-SkipFrontend)." -ForegroundColor DarkGray
     }
 
-    Write-Host "[2/3] Compiling poolb-desktop (fast dev-release profile with embedded UI)..." -ForegroundColor Cyan
-    cargo build --profile dev-release --bin poolb-desktop --features tauri/custom-protocol
+    Write-Host "[2/3] Compiling poolb-desktop & poolb CLI (fast dev-release profile with embedded UI)..." -ForegroundColor Cyan
+    cargo build --profile dev-release --bin poolb-desktop --bin poolb --features tauri/custom-protocol
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-    Write-Host "[3/3] Staging standalone app to dist-local\..." -ForegroundColor Cyan
+    Write-Host "[3/3] Staging standalone app + poolb CLI to dist-local\..." -ForegroundColor Cyan
     $outDir = Join-Path $repoRoot "dist-local"
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
     $exeSrc = Join-Path $repoRoot "target\dev-release\poolb-desktop.exe"
+    $cliSrc = Join-Path $repoRoot "target\dev-release\poolb.exe"
     $dllSrc = Join-Path $repoRoot "apps\desktop\src-tauri\resources\WebView2Loader.dll"
     $exeDst = Join-Path $outDir "poolb-desktop.exe"
+    $cliDst = Join-Path $outDir "poolb.exe"
     $dllDst = Join-Path $outDir "WebView2Loader.dll"
 
     Copy-Item -Path $exeSrc -Destination $exeDst -Force
+    if (Test-Path $cliSrc) {
+        Copy-Item -Path $cliSrc -Destination $cliDst -Force
+    }
     if (Test-Path $dllSrc) {
         Copy-Item -Path $dllSrc -Destination $dllDst -Force
     }
