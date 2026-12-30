@@ -18,7 +18,8 @@
 //! - API keys (`re_...`) are kept in `SecretString` and NEVER logged or persisted to SQLite.
 //! - Every synced HTML body passes through Poolb's `HtmlSanitizer` before storage.
 
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use base64::Engine as _;
 use chrono::DateTime;
@@ -47,6 +48,94 @@ pub const RESEND_SMTP_USERNAME: &str = "resend";
 /// Maximum retries on HTTP `429 Too Many Requests` per Resend REST call.
 const MAX_RATE_LIMIT_RETRIES: usize = 3;
 
+/// Resend Inbox metadata returned by `GET /inboxes`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ResendInbox {
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub id: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub email_address: String,
+    #[serde(default)]
+    pub from_name: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub unread: u32,
+    #[serde(default)]
+    pub last_received: Option<String>,
+}
+
+/// Resend Inbox thread summary returned by `GET /inboxes/{idOrEmail}/threads`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ResendInboxThread {
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub id: String,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub to: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub cc: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub bcc: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub email_count: u32,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub has_attachment: bool,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub has_draft: bool,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub read: bool,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub received_at: String,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub folder: String,
+}
+
+/// One cursor-paginated page returned by `GET /inboxes/{idOrEmail}/threads`.
+#[derive(Debug, Clone, Default)]
+pub struct ResendInboxThreadsPage {
+    pub data: Vec<ResendInboxThread>,
+    pub has_more: bool,
+    pub suggested_pace_ms: u64,
+    pub forbidden: bool,
+}
+
+/// Full email message inside a Resend Inbox thread (`GET /inboxes/{id}/threads/{tid}/emails`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ResendInboxMessage {
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub id: String,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub direction: String,
+    #[serde(default)]
+    pub from: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub to: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub cc: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub bcc: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_vec_or_null")]
+    pub reply_to: Vec<String>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub message_id: Option<String>,
+    #[serde(default)]
+    pub html: Option<String>,
+    #[serde(default)]
+    pub text: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
+    pub attachments: Vec<Value>,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub read: bool,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    pub received_at: String,
+}
+
 /// Verified capabilities for a Resend API key.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResendKeyVerification {
@@ -63,7 +152,12 @@ pub struct ResendEmailPage {
     /// Optional delay suggested by Resend's `ratelimit-remaining`/`ratelimit-reset` headers
     /// before issuing the next request.
     pub suggested_pace_ms: u64,
+    pub forbidden: bool,
 }
+
+/// Cached SSRF-pinned `reqwest::Client` reused across Resend REST requests for up to 60s
+/// (eliminates repeated DNS lookups and TLS 1.3 handshakes while preserving DNS-rebinding pinning).
+const PINNED_CLIENT_TTL: Duration = Duration::from_secs(60);
 
 /// Resend REST API client backed by SSRF-pinned HTTPS (`rustls` + `ring`).
 #[derive(Clone)]
@@ -71,7 +165,8 @@ pub struct ResendClient {
     base_url: String,
     ssrf_policy: SsrfPolicy,
     timeout: Duration,
-    sanitizer: std::sync::Arc<HtmlSanitizer>,
+    sanitizer: Arc<HtmlSanitizer>,
+    cached_client: Arc<tokio::sync::RwLock<Option<(Instant, reqwest::Client)>>>,
 }
 
 impl Default for ResendClient {
@@ -87,7 +182,8 @@ impl ResendClient {
             base_url: RESEND_API_BASE.to_string(),
             ssrf_policy: SsrfPolicy::Strict,
             timeout: Duration::from_secs(20),
-            sanitizer: std::sync::Arc::new(HtmlSanitizer::new()),
+            sanitizer: Arc::new(HtmlSanitizer::new()),
+            cached_client: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
 
@@ -98,12 +194,38 @@ impl ResendClient {
             base_url: base_url.into().trim_end_matches('/').to_string(),
             ssrf_policy,
             timeout: Duration::from_secs(15),
-            sanitizer: std::sync::Arc::new(HtmlSanitizer::new()),
+            sanitizer: Arc::new(HtmlSanitizer::new()),
+            cached_client: Arc::new(tokio::sync::RwLock::new(None)),
         }
     }
 
     fn require_https(&self) -> bool {
         self.ssrf_policy == SsrfPolicy::Strict
+    }
+
+    async fn get_pinned_client(&self, full_url: &str) -> PoolbResult<(reqwest::Url, reqwest::Client)> {
+        let parsed = reqwest::Url::parse(full_url)
+            .map_err(|e| PoolbError::InvalidInput(format!("invalid Resend URL: {e}")))?;
+        {
+            let guard = self.cached_client.read().await;
+            if let Some((created, ref client)) = *guard
+                && created.elapsed() < PINNED_CLIENT_TTL
+            {
+                return Ok((parsed, client.clone()));
+            }
+        }
+        let (validated, client) = build_ssrf_pinned_client(
+            full_url,
+            self.require_https(),
+            self.timeout,
+            self.ssrf_policy,
+        )
+        .await?;
+        {
+            let mut guard = self.cached_client.write().await;
+            *guard = Some((Instant::now(), client.clone()));
+        }
+        Ok((validated, client))
     }
 
     /// Validates a Resend API key via `GET /domains`.
@@ -272,6 +394,323 @@ impl ResendClient {
         Ok(format!("<resend-{id}@resend.dev>"))
     }
 
+    /// Lists all configured **Resend Inboxes** via `GET /inboxes?limit=100`.
+    ///
+    /// Returns `Ok(Vec::new())` gracefully when the API key is sending-only (`403`) or the
+    /// account does not have Resend Inboxes enabled (`404`).
+    pub async fn list_inboxes(&self, api_key: &SecretString) -> PoolbResult<Vec<ResendInbox>> {
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..5 {
+            let mut path = "/inboxes?limit=100".to_string();
+            if let Some(ref c) = cursor {
+                path.push_str(&format!("&after={}", sanitize_path_id(c)?));
+            }
+            let (status, pace_ms, body) = self.get_with_rate_limit_retry(api_key, &path).await?;
+            match status {
+                StatusCode::OK => {
+                    let parsed: ResendInboxesList = serde_json::from_str(&body).map_err(|e| {
+                        PoolbError::Protocol(format!("invalid Resend /inboxes JSON: {e}"))
+                    })?;
+                    let last_id = parsed.data.last().map(|i| i.id.clone());
+                    all.extend(parsed.data);
+                    if !parsed.has_more {
+                        break;
+                    }
+                    let Some(next) = last_id.filter(|s| !s.is_empty()) else {
+                        break;
+                    };
+                    if cursor.as_deref() == Some(next.as_str()) {
+                        break;
+                    }
+                    cursor = Some(next);
+                    tokio::time::sleep(Duration::from_millis(pace_ms.max(120))).await;
+                }
+                StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => {
+                    tracing::warn!(
+                        "Resend GET {path} returned HTTP {}: {}",
+                        status.as_u16(),
+                        extract_resend_error(status, &body)
+                    );
+                    return Ok(Vec::new());
+                }
+                StatusCode::UNAUTHORIZED => {
+                    return Err(PoolbError::Unauthorized(extract_resend_error(status, &body)));
+                }
+                StatusCode::TOO_MANY_REQUESTS => {
+                    return Err(PoolbError::RateLimited(
+                        "Resend API rate limit reached; will retry on next sync.".to_string(),
+                    ));
+                }
+                other => return Err(PoolbError::Network(extract_resend_error(other, &body))),
+            }
+        }
+        Ok(all)
+    }
+
+    /// Lists one cursor-paginated page of threads inside a Resend Inbox via
+    /// `GET /inboxes/{idOrEmail}/threads?folders=...&limit=<limit>[&after=<cursor>]`.
+    pub async fn list_inbox_threads_page(
+        &self,
+        api_key: &SecretString,
+        inbox_id_or_email: &str,
+        folders: &[&str],
+        limit: usize,
+        after: Option<&str>,
+    ) -> PoolbResult<ResendInboxThreadsPage> {
+        let selector = encode_inbox_selector(inbox_id_or_email)?;
+        let build_path = |include_folders: bool| -> PoolbResult<String> {
+            let mut path = format!("/inboxes/{selector}/threads?limit={}", limit.clamp(1, 100));
+            if include_folders && !folders.is_empty() {
+                path.push_str(&format!("&folders={}", folders.join("%2C")));
+            }
+            if let Some(cursor) = after.map(str::trim).filter(|s| !s.is_empty()) {
+                let safe = sanitize_path_id(cursor)?;
+                path.push_str(&format!("&after={safe}"));
+            }
+            Ok(path)
+        };
+
+        let mut path = build_path(!folders.is_empty())?;
+        let (mut status, mut suggested_pace_ms, mut body) = self
+            .get_with_rate_limit_retry(api_key, &path)
+            .await?;
+
+        // If Resend rejects a folder filter value (400/422), retry cleanly without `&folders=`.
+        if !folders.is_empty()
+            && matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY)
+        {
+            tracing::warn!(
+                "Resend GET {path} returned HTTP {} ({}); retrying without folders filter",
+                status.as_u16(),
+                extract_resend_error(status, &body)
+            );
+            path = build_path(false)?;
+            (status, suggested_pace_ms, body) = self
+                .get_with_rate_limit_retry(api_key, &path)
+                .await?;
+        }
+
+        match status {
+            StatusCode::OK => {
+                let list: ResendInboxThreadsList = serde_json::from_str(&body).map_err(|e| {
+                    tracing::warn!("Resend inbox threads JSON parse failed on {path}: {e}");
+                    PoolbError::Protocol(format!("invalid Resend inbox threads JSON: {e}"))
+                })?;
+                Ok(ResendInboxThreadsPage {
+                    data: list.data,
+                    has_more: list.has_more,
+                    suggested_pace_ms,
+                    forbidden: false,
+                })
+            }
+            StatusCode::FORBIDDEN => {
+                tracing::warn!(
+                    "Resend GET {path} returned HTTP 403: {}",
+                    extract_resend_error(status, &body)
+                );
+                Ok(ResendInboxThreadsPage {
+                    forbidden: true,
+                    ..ResendInboxThreadsPage::default()
+                })
+            }
+            StatusCode::NOT_FOUND => {
+                tracing::warn!(
+                    "Resend GET {path} returned HTTP 404: {}",
+                    extract_resend_error(status, &body)
+                );
+                Ok(ResendInboxThreadsPage::default())
+            }
+            StatusCode::UNAUTHORIZED => Err(PoolbError::Unauthorized(extract_resend_error(
+                StatusCode::UNAUTHORIZED,
+                &body,
+            ))),
+            StatusCode::TOO_MANY_REQUESTS => Err(PoolbError::RateLimited(
+                "Resend API rate limit reached; will retry on next sync.".to_string(),
+            )),
+            other => {
+                let msg = extract_resend_error(other, &body);
+                tracing::warn!("Resend GET {path} returned HTTP {}: {msg}", other.as_u16());
+                Err(PoolbError::Network(msg))
+            }
+        }
+    }
+
+    /// Lists all messages (including full `html`, `text`, and `attachments`) inside a Resend Inbox
+    /// thread via `GET /inboxes/{idOrEmail}/threads/{threadId}/emails?limit=100`.
+    pub async fn list_inbox_thread_emails(
+        &self,
+        api_key: &SecretString,
+        inbox_id_or_email: &str,
+        thread_id: &str,
+    ) -> PoolbResult<Vec<ResendInboxMessage>> {
+        Ok(self
+            .list_inbox_thread_emails_with_pace(api_key, inbox_id_or_email, thread_id)
+            .await?
+            .0)
+    }
+
+    /// Same as [`Self::list_inbox_thread_emails`] and also returns Resend's suggested pacing delay
+    /// (in ms) derived from `ratelimit-remaining` / `ratelimit-reset` headers.
+    pub async fn list_inbox_thread_emails_with_pace(
+        &self,
+        api_key: &SecretString,
+        inbox_id_or_email: &str,
+        thread_id: &str,
+    ) -> PoolbResult<(Vec<ResendInboxMessage>, u64)> {
+        let selector = encode_inbox_selector(inbox_id_or_email)?;
+        let safe_tid = sanitize_path_id(thread_id)?;
+        let mut all = Vec::new();
+        let mut cursor: Option<String> = None;
+        let mut last_pace_ms = 250u64;
+
+        for _ in 0..5 {
+            let mut path = format!("/inboxes/{selector}/threads/{safe_tid}/emails?limit=100");
+            if let Some(ref c) = cursor {
+                path.push_str(&format!("&after={}", sanitize_path_id(c)?));
+            }
+            let (status, pace_ms, body) = self.get_with_rate_limit_retry(api_key, &path).await?;
+            last_pace_ms = pace_ms;
+            if !status.is_success() {
+                return match status {
+                    StatusCode::UNAUTHORIZED => {
+                        Err(PoolbError::Unauthorized(extract_resend_error(status, &body)))
+                    }
+                    StatusCode::TOO_MANY_REQUESTS => Err(PoolbError::RateLimited(
+                        "Resend API rate limit reached.".to_string(),
+                    )),
+                    StatusCode::NOT_FOUND | StatusCode::FORBIDDEN => Ok((all, last_pace_ms)),
+                    _ => Err(PoolbError::Network(extract_resend_error(status, &body))),
+                };
+            }
+            let page: ResendInboxMessagesList = serde_json::from_str(&body).map_err(|e| {
+                PoolbError::Protocol(format!("invalid Resend inbox thread emails JSON: {e}"))
+            })?;
+            let last_id = page.data.last().map(|m| m.id.clone());
+            all.extend(page.data);
+            if !page.has_more {
+                break;
+            }
+            let Some(next) = last_id.filter(|s| !s.is_empty()) else {
+                break;
+            };
+            if cursor.as_deref() == Some(next.as_str()) {
+                break;
+            }
+            cursor = Some(next);
+            tokio::time::sleep(Duration::from_millis(pace_ms.max(120))).await;
+        }
+        Ok((all, last_pace_ms))
+    }
+
+    /// Converts a [`ResendInboxThread`] summary into an instant placeholder Poolb [`Message`]
+    /// so all older and newer Resend Inbox threads appear immediately while full bodies hydrate.
+    #[must_use]
+    pub fn to_poolb_message_from_inbox_thread(
+        &self,
+        inbox_selector: &str,
+        thread: &ResendInboxThread,
+        account_id: &AccountId,
+        folder_id: &FolderId,
+    ) -> Message {
+        let msg_id = format!("resend_inb_placeholder_{}", thread.id);
+        let thread_key = format!("resend_inb_thr_{}", thread.id);
+        let received_ms = parse_resend_timestamp(&thread.received_at).unwrap_or_else(now_ms);
+        let from = parse_single_address(thread.from.as_deref().unwrap_or(""));
+        let to = thread.to.iter().map(|s| parse_single_address(s)).collect();
+        let cc = thread.cc.iter().map(|s| parse_single_address(s)).collect();
+        let bcc = thread.bcc.iter().map(|s| parse_single_address(s)).collect();
+        let subject = thread.subject.clone().unwrap_or_default();
+
+        Message {
+            id: msg_id,
+            thread_id: thread_key.clone(),
+            account_id: account_id.clone(),
+            folder_id: folder_id.clone(),
+            uid: 0,
+            // Encodes selector + Resend thread ID so on-demand `get_thread_detail` can hydrate immediately.
+            remote_id: Some(format!("inbox_thread:{inbox_selector}:{}", thread.id)),
+            rfc_message_id: Some(format!("<resend-thread-{}@resend.dev>", thread.id)),
+            in_reply_to: None,
+            references: Vec::new(),
+            thread_key,
+            from,
+            to,
+            cc,
+            bcc,
+            reply_to: Vec::new(),
+            subject: subject.clone(),
+            snippet: subject,
+            sanitized_html: None,
+            plain_text: None,
+            headers: std::collections::BTreeMap::new(),
+            date: received_ms,
+            internal_date: received_ms,
+            size_bytes: 0,
+            is_read: thread.read || thread.folder.eq_ignore_ascii_case("sent"),
+            is_starred: false,
+            is_answered: false,
+            is_forwarded: false,
+            is_draft: false,
+            has_attachments: thread.has_attachment,
+            list_unsubscribe: None,
+            list_unsubscribe_post: None,
+            list_id: None,
+            precedence: None,
+            category: MailCategory::Primary,
+            triage_group: None,
+            label_keys: Vec::new(),
+            tracking_blocked_count: 0,
+            blocked_tracker_domains: Vec::new(),
+            remote_images_blocked: false,
+            remote_images_count: 0,
+            phishing_warnings: Vec::new(),
+            auth_status: None,
+            inline_cids: Vec::new(),
+            attachments: Vec::new(),
+            calendar_invite: None,
+            body_blob_hash: None,
+            ai_summary: None,
+        }
+    }
+
+    /// Converts a full [`ResendInboxMessage`] belonging to `resend_thread_id` into a sanitized
+    /// Poolb [`Message`], preserving Resend's native thread grouping and read status.
+    #[must_use]
+    pub fn to_poolb_message_from_inbox_message(
+        &self,
+        resend_thread_id: &str,
+        inbox_msg: &ResendInboxMessage,
+        account_id: &AccountId,
+        folder_id: &FolderId,
+        is_sent_folder: bool,
+        sanitize_opts: &SanitizeOptions,
+    ) -> Message {
+        let detail = ResendEmailDetail {
+            id: inbox_msg.id.clone(),
+            from: inbox_msg.from.clone(),
+            to: inbox_msg.to.clone(),
+            cc: inbox_msg.cc.clone(),
+            bcc: inbox_msg.bcc.clone(),
+            reply_to: inbox_msg.reply_to.clone(),
+            subject: inbox_msg.subject.clone(),
+            html: inbox_msg.html.clone(),
+            text: inbox_msg.text.clone(),
+            created_at: inbox_msg.received_at.clone(),
+            message_id: inbox_msg.message_id.clone(),
+            attachments: inbox_msg.attachments.clone(),
+        };
+        let mut msg = self.to_poolb_message(&detail, account_id, folder_id, is_sent_folder, sanitize_opts);
+        let thread_key = format!("resend_inb_thr_{resend_thread_id}");
+        msg.id = format!("resend_inb_msg_{}", inbox_msg.id);
+        msg.thread_id = thread_key.clone();
+        msg.thread_key = thread_key;
+        msg.is_read = is_sent_folder
+            || inbox_msg.read
+            || inbox_msg.direction.eq_ignore_ascii_case("outbound");
+        msg
+    }
+
     /// Lists one cursor-paginated page of **Received (Inbound)** emails via
     /// `GET /emails/receiving?limit=<limit>[&after=<cursor>]`.
     ///
@@ -356,9 +795,7 @@ impl ResendClient {
         path_and_query: &str,
     ) -> PoolbResult<(StatusCode, u64, String)> {
         let url = format!("{}{path_and_query}", self.base_url);
-        let (parsed, client) =
-            build_ssrf_pinned_client(&url, self.require_https(), self.timeout, self.ssrf_policy)
-                .await?;
+        let (parsed, client) = self.get_pinned_client(&url).await?;
         let key = api_key.expose_secret().trim();
 
         for attempt in 0..=MAX_RATE_LIMIT_RETRIES {
@@ -406,10 +843,26 @@ impl ResendClient {
                     data: list.data,
                     has_more: list.has_more,
                     suggested_pace_ms,
+                    forbidden: false,
                 })
             }
-            // Sending-only key (403) or inbound receiving not enabled (404) -> quiet empty page.
-            StatusCode::FORBIDDEN | StatusCode::NOT_FOUND => Ok(ResendEmailPage::default()),
+            StatusCode::FORBIDDEN => {
+                tracing::warn!(
+                    "Resend GET {path_and_query} returned HTTP 403: {}",
+                    extract_resend_error(status, &body)
+                );
+                Ok(ResendEmailPage {
+                    forbidden: true,
+                    ..ResendEmailPage::default()
+                })
+            }
+            StatusCode::NOT_FOUND => {
+                tracing::warn!(
+                    "Resend GET {path_and_query} returned HTTP 404: {}",
+                    extract_resend_error(status, &body)
+                );
+                Ok(ResendEmailPage::default())
+            }
             StatusCode::UNAUTHORIZED => Err(PoolbError::Unauthorized(extract_resend_error(
                 StatusCode::UNAUTHORIZED,
                 &body,
@@ -644,6 +1097,15 @@ where
     })
 }
 
+/// Deserializes any value that may be missing or explicitly `null` into `T::default()`.
+fn deserialize_or_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 /// Deserializes a JSON array that may be missing or explicitly `null`.
 fn deserialize_vec_or_null<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
@@ -689,30 +1151,54 @@ struct ResendDomainsList {
 
 #[derive(Debug, Default, Deserialize)]
 struct ResendDomain {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     name: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     status: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct ResendSendResponse {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     id: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResendInboxesList {
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
+    data: Vec<ResendInbox>,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    has_more: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResendInboxThreadsList {
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
+    data: Vec<ResendInboxThread>,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    has_more: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResendInboxMessagesList {
+    #[serde(default, deserialize_with = "deserialize_vec_or_null")]
+    data: Vec<ResendInboxMessage>,
+    #[serde(default, deserialize_with = "deserialize_or_default")]
+    has_more: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
 struct ResendEmailList {
     #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     data: Vec<ResendEmailSummary>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     has_more: bool,
 }
 
 /// Summary record returned by `GET /emails` or `GET /emails/receiving`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResendEmailSummary {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub id: String,
     #[serde(default)]
     pub from: Option<String>,
@@ -730,7 +1216,7 @@ pub struct ResendEmailSummary {
     pub html: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub created_at: String,
     #[serde(default)]
     pub message_id: Option<String>,
@@ -741,7 +1227,7 @@ pub struct ResendEmailSummary {
 /// Full email record returned by `GET /emails/{id}` or `GET /emails/receiving/{id}`.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct ResendEmailDetail {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub id: String,
     #[serde(default)]
     pub from: Option<String>,
@@ -759,12 +1245,33 @@ pub struct ResendEmailDetail {
     pub html: Option<String>,
     #[serde(default)]
     pub text: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_or_default")]
     pub created_at: String,
     #[serde(default)]
     pub message_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_vec_or_null")]
     pub attachments: Vec<Value>,
+}
+
+fn encode_inbox_selector(raw: &str) -> PoolbResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '\\', '?', '#', '\r', '\n', '\0'])
+        || trimmed.contains("..")
+    {
+        return Err(PoolbError::InvalidInput(format!(
+            "invalid Resend inbox selector: {raw}"
+        )));
+    }
+    let mut out = String::with_capacity(trimmed.len() + 4);
+    for b in trimmed.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(out)
 }
 
 fn sanitize_path_id(raw: &str) -> PoolbResult<&str> {

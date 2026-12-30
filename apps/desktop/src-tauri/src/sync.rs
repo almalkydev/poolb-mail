@@ -169,24 +169,22 @@ async fn auth_for(state: &AppState, account: &MailAccount) -> PoolbResult<ImapAu
     }
 }
 
-/// Syncs a Resend API-key account via Resend's official cursor-paginated REST API
-/// (`GET /emails/receiving?limit=100&after=...` for Inbox and `GET /emails?limit=100&after=...`
-/// for Sent).
-///
-/// Two-phase design so ALL older and newer messages appear instantly without hitting Resend's
-/// per-second rate limit:
-/// 1. Paginates up to 10 pages (1,000 emails) per folder, ingesting list summaries to SQLite
-///    immediately and emitting `ThreadsDelta` on every page.
-/// 2. Politely hydrates full HTML/text bodies for newest messages missing bodies (and any older
-///    message clicked by the user is also hydrated on-demand in `get_thread_detail`).
+/// Syncs a Resend API-key account via BOTH:
+/// 1. **Resend Inboxes API** (`GET /inboxes`, `GET /inboxes/{idOrEmail}/threads`,
+///    `GET /inboxes/{idOrEmail}/threads/{threadId}/emails`) — primary source for Resend Inbox
+///    addresses (e.g. `support@domain.com` routed via Resend Forge `*.forge.rmta.net`), supporting
+///    all 5 folders (`inbox`, `sent`, `archive`, `spam`, `trash`) and full multi-message threads.
+/// 2. **Resend Receiving & Transactional Emails API** (`GET /emails/receiving` & `GET /emails`) —
+///    ensuring non-Inbox receiving domains and transactional API sends also appear in Inbox & Sent.
 async fn sync_resend_account(
     state: &AppState,
     account: &MailAccount,
 ) -> PoolbResult<(u64, Option<u32>)> {
     const RESEND_PAGE_SIZE: usize = 100;
     const MAX_RESEND_PAGES: usize = 10;
+    const MAX_THREAD_HYDRATIONS: usize = 40;
     const MAX_BODY_HYDRATIONS_PER_FOLDER: usize = 30;
-    const BACKFILL_MARKER: &str = "resend_backfill_v2";
+    const BACKFILL_MARKER: &str = "resend_backfill_v3";
 
     let api_key = state
         .vault
@@ -197,73 +195,323 @@ async fn sync_resend_account(
         })?;
 
     let local = state.db.list_folders(Some(&account.id)).await?;
-    let mut inbox = local
-        .iter()
-        .find(|f| f.role == MailboxRole::Inbox)
-        .cloned()
-        .unwrap_or_else(|| Folder {
-            id: new_id(),
-            account_id: account.id.clone(),
-            path: "INBOX".to_string(),
-            name: "Inbox".to_string(),
-            delimiter: Some("/".to_string()),
-            role: MailboxRole::Inbox,
-            is_selectable: true,
-            show_in_sidebar: true,
-            uid_validity: 0,
-            uid_next: 1,
-            highest_modseq: None,
-            delta_link: None,
-            unread_count: 0,
-            total_count: 0,
-            sort_order: 0,
-        });
-    let mut sent = local
-        .iter()
-        .find(|f| f.role == MailboxRole::Sent)
-        .cloned()
-        .unwrap_or_else(|| Folder {
-            id: new_id(),
-            account_id: account.id.clone(),
-            path: "Sent".to_string(),
-            name: "Sent".to_string(),
-            delimiter: Some("/".to_string()),
-            role: MailboxRole::Sent,
-            is_selectable: true,
-            show_in_sidebar: true,
-            uid_validity: 0,
-            uid_next: 1,
-            highest_modseq: None,
-            delta_link: None,
-            unread_count: 0,
-            total_count: 0,
-            sort_order: 1,
-        });
+    let ensure_folder = |role: MailboxRole, path: &str, name: &str, sort_order: i32| -> Folder {
+        local
+            .iter()
+            .find(|f| f.role == role)
+            .cloned()
+            .unwrap_or_else(|| Folder {
+                id: new_id(),
+                account_id: account.id.clone(),
+                path: path.to_string(),
+                name: name.to_string(),
+                delimiter: Some("/".to_string()),
+                role,
+                is_selectable: true,
+                show_in_sidebar: true,
+                uid_validity: 0,
+                uid_next: 1,
+                highest_modseq: None,
+                delta_link: None,
+                unread_count: 0,
+                total_count: 0,
+                sort_order,
+            })
+    };
 
-    state.db.upsert_folder(&inbox).await?;
-    state.db.upsert_folder(&sent).await?;
+    let mut inbox = ensure_folder(MailboxRole::Inbox, "INBOX", "Inbox", 0);
+    let mut sent = ensure_folder(MailboxRole::Sent, "Sent", "Sent", 1);
+    let mut archive = ensure_folder(MailboxRole::Archive, "Archive", "Archive", 2);
+    let mut junk = ensure_folder(MailboxRole::Junk, "Spam", "Spam", 3);
+    let mut trash = ensure_folder(MailboxRole::Trash, "Trash", "Trash", 4);
+
+    for f in [&inbox, &sent, &archive, &junk, &trash] {
+        state.db.upsert_folder(f).await?;
+    }
     state.bus.emit(AppEvent::FoldersChanged {
         account_id: account.id.clone(),
     });
 
     let sanitize_opts = SanitizeOptions::default();
     let mut total_synced = 0u64;
+    let mut synced_rfc_ids: HashSet<String> = HashSet::new();
 
-    // 1. Sync ALL Received (Inbound) emails into Inbox (cursor-paginated)
+    // -----------------------------------------------------------------------
+    // Phase A: Resend Inboxes API (`/inboxes` -> `/inboxes/{id}/threads` -> `/emails`)
+    // -----------------------------------------------------------------------
     let inbox_backfilled = inbox.delta_link.as_deref() == Some(BACKFILL_MARKER);
+    let inboxes_list = state
+        .mail
+        .resend
+        .list_inboxes(&api_key)
+        .await
+        .unwrap_or_default();
+
+    let account_domain = account
+        .email
+        .trim()
+        .rsplit_once('@')
+        .map(|(_, d)| d.to_ascii_lowercase());
+    let inbox_selector: String = inboxes_list
+        .iter()
+        .find(|i| i.email_address.eq_ignore_ascii_case(account.email.trim()))
+        .map(|i| i.id.clone())
+        .or_else(|| {
+            if inboxes_list.len() == 1 {
+                Some(inboxes_list[0].id.clone())
+            } else if let Some(ref dom) = account_domain {
+                let matching: Vec<&poolb_mail::ResendInbox> = inboxes_list
+                    .iter()
+                    .filter(|i| {
+                        i.email_address
+                            .rsplit_once('@')
+                            .is_some_and(|(_, d)| d.eq_ignore_ascii_case(dom))
+                    })
+                    .collect();
+                if matching.len() == 1 {
+                    Some(matching[0].id.clone())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| account.email.trim().to_string());
+
+    let mut inb_cursor: Option<String> = None;
+    let mut threads_to_hydrate: Vec<(String, String, bool)> = Vec::new();
+    let mut inb_reached_end = false;
+    let mut inb_found_any = false;
+    let mut inb_forbidden = false;
+    let mut inb_inbox_count = 0u32;
+    let mut inb_sent_count = 0u32;
+    let mut inb_archive_count = 0u32;
+    let mut inb_junk_count = 0u32;
+    let mut inb_trash_count = 0u32;
+
+    for _page_idx in 0..MAX_RESEND_PAGES {
+        let page = match state
+            .mail
+            .resend
+            .list_inbox_threads_page(
+                &api_key,
+                &inbox_selector,
+                &["inbox", "sent", "archive", "spam", "trash"],
+                RESEND_PAGE_SIZE,
+                inb_cursor.as_deref(),
+            )
+            .await
+        {
+            Ok(p) => p,
+            Err(PoolbError::RateLimited(_)) => break,
+            Err(e) => {
+                tracing::warn!("resend inboxes API skipped for {}: {e}", account.email);
+                break;
+            }
+        };
+        if page.forbidden {
+            inb_forbidden = true;
+        }
+        if page.data.is_empty() {
+            inb_reached_end = true;
+            break;
+        }
+        inb_found_any = true;
+        let last_id = page.data.last().map(|t| t.id.clone());
+
+        let mut page_placeholders = Vec::new();
+        let mut page_updated_count = 0usize;
+
+        for thr in &page.data {
+            if thr.id.trim().is_empty() {
+                continue;
+            }
+            let (target_folder_id, is_sent_folder) = match thr.folder.to_ascii_lowercase().as_str() {
+                "sent" => {
+                    inb_sent_count = inb_sent_count.saturating_add(1);
+                    (sent.id.clone(), true)
+                }
+                "archive" => {
+                    inb_archive_count = inb_archive_count.saturating_add(1);
+                    (archive.id.clone(), false)
+                }
+                "spam" | "junk" => {
+                    inb_junk_count = inb_junk_count.saturating_add(1);
+                    (junk.id.clone(), false)
+                }
+                "trash" => {
+                    inb_trash_count = inb_trash_count.saturating_add(1);
+                    (trash.id.clone(), false)
+                }
+                _ => {
+                    inb_inbox_count = inb_inbox_count.saturating_add(1);
+                    (inbox.id.clone(), false)
+                }
+            };
+            let local_thr_id = format!("resend_inb_thr_{}", thr.id);
+            let placeholder_id = format!("resend_inb_placeholder_{}", thr.id);
+
+            match state.db.get_thread(&local_thr_id).await? {
+                None => {
+                    page_updated_count += 1;
+                    let placeholder = state.mail.resend.to_poolb_message_from_inbox_thread(
+                        &inbox_selector,
+                        thr,
+                        &account.id,
+                        &target_folder_id,
+                    );
+                    page_placeholders.push(placeholder);
+                    if threads_to_hydrate.len() < MAX_THREAD_HYDRATIONS {
+                        threads_to_hydrate.push((thr.id.clone(), target_folder_id, is_sent_folder));
+                    }
+                }
+                Some(existing_thr) => {
+                    let has_placeholder = state.db.get_message(&placeholder_id).await?.is_some();
+                    let has_new_replies = thr.email_count > existing_thr.message_count;
+                    if (has_placeholder || has_new_replies)
+                        && threads_to_hydrate.len() < MAX_THREAD_HYDRATIONS
+                    {
+                        if has_new_replies {
+                            page_updated_count += 1;
+                        }
+                        threads_to_hydrate.push((thr.id.clone(), target_folder_id, is_sent_folder));
+                    }
+                }
+            }
+        }
+
+        if !page_placeholders.is_empty() {
+            total_synced += u64::try_from(page_placeholders.len()).unwrap_or(0);
+            let affected_folders: HashSet<String> = page_placeholders
+                .iter()
+                .map(|m| m.folder_id.clone())
+                .collect();
+            let thread_ids = state.db.upsert_messages(&page_placeholders).await?;
+            for fid in affected_folders {
+                let unread = state
+                    .db
+                    .count_local_unread(&account.id, Some(&fid))
+                    .await
+                    .unwrap_or(0);
+                state.bus.emit(AppEvent::ThreadsDelta {
+                    account_id: account.id.clone(),
+                    folder_id: fid,
+                    upserted_ids: thread_ids.clone(),
+                    removed_ids: Vec::new(),
+                    unread_count: unread,
+                });
+            }
+        }
+
+        if !page.has_more {
+            inb_reached_end = true;
+            break;
+        }
+        if inbox_backfilled && page_updated_count == 0 {
+            break;
+        }
+        let Some(next_cursor) = last_id.filter(|s| !s.is_empty()) else {
+            break;
+        };
+        if inb_cursor.as_deref() == Some(next_cursor.as_str()) {
+            break;
+        }
+        inb_cursor = Some(next_cursor);
+        tokio::time::sleep(Duration::from_millis(page.suggested_pace_ms.max(120))).await;
+    }
+
+    // Hydrate full HTML/text messages for the newest Resend Inbox threads
+    for (resend_thr_id, folder_id, is_sent_folder) in threads_to_hydrate {
+        let pace_ms = match state
+            .mail
+            .resend
+            .list_inbox_thread_emails_with_pace(&api_key, &inbox_selector, &resend_thr_id)
+            .await
+        {
+            Ok((inb_msgs, pace)) if !inb_msgs.is_empty() => {
+                let mut converted = Vec::with_capacity(inb_msgs.len());
+                for m in &inb_msgs {
+                    if let Some(ref rfc) = m.message_id
+                        && !rfc.trim().is_empty()
+                    {
+                        synced_rfc_ids.insert(rfc.trim().to_string());
+                    }
+                    let mut msg = state.mail.resend.to_poolb_message_from_inbox_message(
+                        &resend_thr_id,
+                        m,
+                        &account.id,
+                        &folder_id,
+                        is_sent_folder,
+                        &sanitize_opts,
+                    );
+                    if let Ok(Some(existing)) = state.db.get_message(&msg.id).await {
+                        msg.is_read = existing.is_read || msg.is_read;
+                        msg.is_starred = existing.is_starred;
+                        msg.label_keys = existing.label_keys;
+                        msg.folder_id = existing.folder_id;
+                    }
+                    converted.push(msg);
+                }
+                let placeholder_id = format!("resend_inb_placeholder_{resend_thr_id}");
+                if let Ok(thread_ids) = state.db.upsert_messages(&converted).await {
+                    let _ = state.db.delete_messages(&[placeholder_id]).await;
+                    let unread = state
+                        .db
+                        .count_local_unread(&account.id, Some(&folder_id))
+                        .await
+                        .unwrap_or(0);
+                    state.bus.emit(AppEvent::ThreadsDelta {
+                        account_id: account.id.clone(),
+                        folder_id: folder_id.clone(),
+                        upserted_ids: thread_ids,
+                        removed_ids: Vec::new(),
+                        unread_count: unread,
+                    });
+                }
+                pace
+            }
+            Ok((_, pace)) => pace,
+            Err(PoolbError::RateLimited(_)) => break,
+            Err(e) => {
+                tracing::debug!("resend inbox thread hydration skipped {resend_thr_id}: {e}");
+                250
+            }
+        };
+        tokio::time::sleep(Duration::from_millis(pace_ms.max(120))).await;
+    }
+
+    // -----------------------------------------------------------------------
+    // Phase B: Legacy Resend Receiving API (`/emails/receiving`) — for non-Inbox domains
+    // -----------------------------------------------------------------------
     let mut inbox_cursor: Option<String> = None;
     let mut inbox_to_hydrate: Vec<String> = Vec::new();
-    let mut inbox_reached_end = false;
+    let mut rec_reached_end = false;
+    let mut rec_forbidden = false;
     let mut inbox_seen_total = 0u32;
 
     for _page_idx in 0..MAX_RESEND_PAGES {
-        let page = state
+        let page = match state
             .mail
             .resend
             .list_received_emails_page(&api_key, RESEND_PAGE_SIZE, inbox_cursor.as_deref())
-            .await?;
+            .await
+        {
+            Ok(p) => p,
+            Err(PoolbError::RateLimited(_)) => break,
+            Err(e) => {
+                if inb_found_any {
+                    tracing::warn!("resend /emails/receiving skipped after inboxes sync: {e}");
+                    break;
+                }
+                return Err(e);
+            }
+        };
+        if page.forbidden {
+            rec_forbidden = true;
+        }
         if page.data.is_empty() {
-            inbox_reached_end = true;
+            rec_reached_end = true;
             break;
         }
         let last_id = page.data.last().map(|m| m.id.clone());
@@ -274,7 +522,16 @@ async fn sync_resend_account(
             if item.id.trim().is_empty() {
                 continue;
             }
+            if let Some(ref rfc) = item.message_id
+                && synced_rfc_ids.contains(rfc.trim())
+            {
+                continue;
+            }
             let local_id = format!("resend_{}", item.id);
+            let inb_msg_id = format!("resend_inb_msg_{}", item.id);
+            if state.db.get_message(&inb_msg_id).await?.is_some() {
+                continue;
+            }
             match state.db.get_message(&local_id).await? {
                 Some(existing) => {
                     if existing.sanitized_html.is_none()
@@ -292,8 +549,6 @@ async fn sync_resend_account(
                         false,
                         &sanitize_opts,
                     );
-                    // On initial backfill, older historical messages start marked read so the user
-                    // isn't flooded with legacy badges; new arrivals keep unread state.
                     if !inbox_backfilled && msg.date < account.created_at {
                         msg.is_read = true;
                     }
@@ -329,11 +584,11 @@ async fn sync_resend_account(
         }
 
         if !page.has_more {
-            inbox_reached_end = true;
+            rec_reached_end = true;
             break;
         }
-        // Incremental sync stops as soon as a full page contains only already-synced emails.
-        if inbox_backfilled && new_in_page == 0 {
+        if (inbox_backfilled || inb_found_any) && new_in_page == 0 {
+            rec_reached_end = true;
             break;
         }
         let Some(next_cursor) = last_id.filter(|s| !s.is_empty()) else {
@@ -346,7 +601,7 @@ async fn sync_resend_account(
         tokio::time::sleep(Duration::from_millis(page.suggested_pace_ms.max(120))).await;
     }
 
-    if inbox_reached_end && !inbox_backfilled {
+    if (inb_reached_end && rec_reached_end) && !inbox_backfilled && (inb_found_any || inbox_seen_total > 0) {
         inbox.delta_link = Some(BACKFILL_MARKER.to_string());
     }
     inbox.unread_count = state
@@ -354,22 +609,59 @@ async fn sync_resend_account(
         .count_local_unread(&account.id, Some(&inbox.id))
         .await
         .unwrap_or(0);
-    inbox.total_count = inbox.total_count.max(inbox_seen_total);
-    state.db.upsert_folder(&inbox).await?;
+    inbox.total_count = inbox.total_count.max(inb_inbox_count.saturating_add(inbox_seen_total));
+    archive.unread_count = state
+        .db
+        .count_local_unread(&account.id, Some(&archive.id))
+        .await
+        .unwrap_or(0);
+    archive.total_count = archive.total_count.max(inb_archive_count);
+    junk.unread_count = state
+        .db
+        .count_local_unread(&account.id, Some(&junk.id))
+        .await
+        .unwrap_or(0);
+    junk.total_count = junk.total_count.max(inb_junk_count);
+    trash.unread_count = state
+        .db
+        .count_local_unread(&account.id, Some(&trash.id))
+        .await
+        .unwrap_or(0);
+    trash.total_count = trash.total_count.max(inb_trash_count);
+    for f in [&inbox, &archive, &junk, &trash] {
+        state.db.upsert_folder(f).await?;
+    }
 
-    // 2. Sync ALL Sent emails into Sent (cursor-paginated)
+    // -----------------------------------------------------------------------
+    // Phase C: Transactional Sent Emails API (`GET /emails?limit=100&after=...`)
+    // -----------------------------------------------------------------------
     let sent_backfilled = sent.delta_link.as_deref() == Some(BACKFILL_MARKER);
     let mut sent_cursor: Option<String> = None;
     let mut sent_to_hydrate: Vec<String> = Vec::new();
     let mut sent_reached_end = false;
+    let mut sent_forbidden = false;
     let mut sent_seen_total = 0u32;
 
     for _page_idx in 0..MAX_RESEND_PAGES {
-        let page = state
+        let page = match state
             .mail
             .resend
             .list_sent_emails_page(&api_key, RESEND_PAGE_SIZE, sent_cursor.as_deref())
-            .await?;
+            .await
+        {
+            Ok(p) => p,
+            Err(PoolbError::RateLimited(_)) => break,
+            Err(e) => {
+                if inb_found_any {
+                    tracing::warn!("resend /emails skipped after inboxes sync: {e}");
+                    break;
+                }
+                return Err(e);
+            }
+        };
+        if page.forbidden {
+            sent_forbidden = true;
+        }
         if page.data.is_empty() {
             sent_reached_end = true;
             break;
@@ -382,7 +674,16 @@ async fn sync_resend_account(
             if item.id.trim().is_empty() {
                 continue;
             }
+            if let Some(ref rfc) = item.message_id
+                && synced_rfc_ids.contains(rfc.trim())
+            {
+                continue;
+            }
             let local_id = format!("resend_{}", item.id);
+            let inb_msg_id = format!("resend_inb_msg_{}", item.id);
+            if state.db.get_message(&inb_msg_id).await?.is_some() {
+                continue;
+            }
             match state.db.get_message(&local_id).await? {
                 Some(existing) => {
                     if existing.sanitized_html.is_none()
@@ -443,17 +744,16 @@ async fn sync_resend_account(
         tokio::time::sleep(Duration::from_millis(page.suggested_pace_ms.max(120))).await;
     }
 
-    if sent_reached_end && !sent_backfilled {
+    if sent_reached_end && !sent_backfilled && (inb_sent_count > 0 || sent_seen_total > 0) {
         sent.delta_link = Some(BACKFILL_MARKER.to_string());
     }
-    sent.total_count = sent.total_count.max(sent_seen_total);
+    sent.total_count = sent.total_count.max(inb_sent_count.saturating_add(sent_seen_total));
     state.db.upsert_folder(&sent).await?;
     state.bus.emit(AppEvent::FoldersChanged {
         account_id: account.id.clone(),
     });
 
-    // 3. Politely hydrate full HTML/text bodies for the newest messages missing bodies
-    //    (older messages are also hydrated instantly on-demand when clicked in `get_thread_detail`).
+    // Hydrate full HTML/text bodies for legacy Receiving & transactional Sent messages
     hydrate_resend_bodies(state, account, &api_key, &inbox, &inbox_to_hydrate, false, &sanitize_opts).await;
     hydrate_resend_bodies(state, account, &api_key, &sent, &sent_to_hydrate, true, &sanitize_opts).await;
 
@@ -466,6 +766,12 @@ async fn sync_resend_account(
     state.bus.emit(AppEvent::FoldersChanged {
         account_id: account.id.clone(),
     });
+
+    if inb_forbidden && rec_forbidden && sent_forbidden && total_synced == 0 {
+        return Err(PoolbError::Unauthorized(
+            "This Resend API key is sending-only (HTTP 403). Create a Full Access key in Resend → API Keys to sync Inbox and Sent emails.".to_string(),
+        ));
+    }
     Ok((total_synced, Some(inbox.unread_count)))
 }
 

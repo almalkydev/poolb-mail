@@ -693,7 +693,7 @@ pub async fn get_thread_detail(state: S<'_>, thread_id: String) -> CmdResult<Thr
         .ok_or_else(|| PoolbError::NotFound(format!("thread {thread_id}")))?;
     let mut messages = state.db.get_thread_messages(&thread_id).await?;
 
-    // On-demand body hydration for Resend messages whose list summary was synced first.
+    // On-demand hydration for Resend Inbox threads and legacy Resend messages whose summary was synced first.
     if let Ok(Some(account)) = state.db.get_account(&thread.account_id).await
         && account.provider == MailProvider::Resend
         && messages
@@ -706,43 +706,90 @@ pub async fn get_thread_detail(state: S<'_>, thread_id: String) -> CmdResult<Thr
     {
         let folders = state.db.list_folders(Some(&account.id)).await.unwrap_or_default();
         let sanitize_opts = poolb_mail::SanitizeOptions::default();
-        let mut hydrated = Vec::new();
-        for msg in &mut messages {
-            if msg.sanitized_html.is_some() || msg.plain_text.is_some() {
-                continue;
-            }
-            let Some(remote_id) = msg.remote_id.clone() else {
-                continue;
-            };
+
+        // Case 1: Resend Inboxes API placeholder thread (`remote_id = "inbox_thread:<selector>:<tid>"`)
+        if let Some(placeholder) = messages
+            .iter()
+            .find(|m| m.id.starts_with("resend_inb_placeholder_"))
+            .cloned()
+            && let Some(raw_ref) = placeholder.remote_id.as_deref()
+            && let Some(rest) = raw_ref.strip_prefix("inbox_thread:")
+            && let Some((selector, resend_thr_id)) = rest.rsplit_once(':')
+        {
             let is_sent = folders
                 .iter()
-                .find(|f| f.id == msg.folder_id)
+                .find(|f| f.id == placeholder.folder_id)
                 .is_some_and(|f| f.role == MailboxRole::Sent);
-            let fetched = if is_sent {
-                state.mail.resend.get_sent_email(&api_key, &remote_id).await
-            } else {
-                match state.mail.resend.get_received_email(&api_key, &remote_id).await {
-                    Ok(d) => Ok(d),
-                    Err(_) => state.mail.resend.get_sent_email(&api_key, &remote_id).await,
+            if let Ok(inb_msgs) = state
+                .mail
+                .resend
+                .list_inbox_thread_emails(&api_key, selector, resend_thr_id)
+                .await
+                && !inb_msgs.is_empty()
+            {
+                let converted: Vec<Message> = inb_msgs
+                    .iter()
+                    .map(|m| {
+                        state.mail.resend.to_poolb_message_from_inbox_message(
+                            resend_thr_id,
+                            m,
+                            &account.id,
+                            &placeholder.folder_id,
+                            is_sent,
+                            &sanitize_opts,
+                        )
+                    })
+                    .collect();
+                if state.db.upsert_messages(&converted).await.is_ok() {
+                    let _ = state.db.delete_messages(&[placeholder.id]).await;
                 }
-            };
-            if let Ok(detail) = fetched {
-                let mut full = state.mail.resend.to_poolb_message(
-                    &detail,
-                    &account.id,
-                    &msg.folder_id,
-                    is_sent,
-                    &sanitize_opts,
-                );
-                full.is_read = msg.is_read;
-                full.is_starred = msg.is_starred;
-                full.label_keys = msg.label_keys.clone();
-                *msg = full.clone();
-                hydrated.push(full);
+                if let Ok(reloaded) = state.db.get_thread_messages(&thread_id).await {
+                    messages = reloaded;
+                }
             }
-        }
-        if !hydrated.is_empty() {
-            let _ = state.db.upsert_messages(&hydrated).await;
+        } else {
+            // Case 2: Legacy Resend Receiving / Transactional Sent message detail hydration
+            let mut hydrated = Vec::new();
+            for msg in &mut messages {
+                if msg.sanitized_html.is_some() || msg.plain_text.is_some() {
+                    continue;
+                }
+                let Some(remote_id) = msg.remote_id.clone() else {
+                    continue;
+                };
+                if remote_id.starts_with("inbox_thread:") {
+                    continue;
+                }
+                let is_sent = folders
+                    .iter()
+                    .find(|f| f.id == msg.folder_id)
+                    .is_some_and(|f| f.role == MailboxRole::Sent);
+                let fetched = if is_sent {
+                    state.mail.resend.get_sent_email(&api_key, &remote_id).await
+                } else {
+                    match state.mail.resend.get_received_email(&api_key, &remote_id).await {
+                        Ok(d) => Ok(d),
+                        Err(_) => state.mail.resend.get_sent_email(&api_key, &remote_id).await,
+                    }
+                };
+                if let Ok(detail) = fetched {
+                    let mut full = state.mail.resend.to_poolb_message(
+                        &detail,
+                        &account.id,
+                        &msg.folder_id,
+                        is_sent,
+                        &sanitize_opts,
+                    );
+                    full.is_read = msg.is_read;
+                    full.is_starred = msg.is_starred;
+                    full.label_keys = msg.label_keys.clone();
+                    *msg = full.clone();
+                    hydrated.push(full);
+                }
+            }
+            if !hydrated.is_empty() {
+                let _ = state.db.upsert_messages(&hydrated).await;
+            }
         }
     }
 

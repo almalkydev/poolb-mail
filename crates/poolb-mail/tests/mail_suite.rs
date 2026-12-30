@@ -2193,3 +2193,122 @@ async fn resend_pagination_null_fields_and_429_retry_flow() {
 
     srv.abort();
 }
+
+#[tokio::test]
+async fn resend_inboxes_threads_and_messages_api_flow() {
+    use poolb_mail::ResendClient;
+
+    let app = Router::new()
+        .route(
+            "/inboxes",
+            get(|| async {
+                Json(serde_json::json!({
+                    "object": "list",
+                    "has_more": false,
+                    "data": [{
+                        "id": "inb_01",
+                        "name": "Support",
+                        "email_address": "support@sparkshots.app",
+                        "from_name": "Sparkshots Support",
+                        "unread": 2,
+                        "last_received": "2026-12-30T10:00:00Z"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/inboxes/inb_01/threads",
+            get(|| async {
+                Json(serde_json::json!({
+                    "object": "list",
+                    "has_more": false,
+                    "data": [{
+                        "id": "thr_100",
+                        "subject": "Order question",
+                        "from": "Customer <cust@example.com>",
+                        "to": ["support@sparkshots.app"],
+                        "cc": null,
+                        "bcc": null,
+                        "labels": [],
+                        "email_count": 2,
+                        "has_attachment": false,
+                        "has_draft": false,
+                        "read": false,
+                        "received_at": "2026-12-30T10:00:00Z",
+                        "folder": "inbox"
+                    }]
+                }))
+            }),
+        )
+        .route(
+            "/inboxes/inb_01/threads/thr_100/emails",
+            get(|| async {
+                Json(serde_json::json!({
+                    "object": "list",
+                    "has_more": false,
+                    "data": [{
+                        "id": "msg_a",
+                        "direction": "inbound",
+                        "from": "Customer <cust@example.com>",
+                        "to": ["support@sparkshots.app"],
+                        "cc": null,
+                        "bcc": null,
+                        "reply_to": null,
+                        "subject": "Order question",
+                        "message_id": "<msg-a@example.com>",
+                        "html": "<p>Need help with my order!</p><script>evil()</script>",
+                        "text": "Need help with my order!",
+                        "attachments": [],
+                        "read": false,
+                        "received_at": "2026-12-30T10:00:00Z"
+                    }]
+                }))
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let client = ResendClient::with_base_url_and_policy(
+        format!("http://127.0.0.1:{}", addr.port()),
+        SsrfPolicy::AllowLoopbackForTesting,
+    );
+    let key = secrecy::SecretString::from("re_inboxes_test_key".to_string());
+
+    let inboxes = client.list_inboxes(&key).await.unwrap();
+    assert_eq!(inboxes.len(), 1);
+    assert_eq!(inboxes[0].email_address, "support@sparkshots.app");
+
+    let page = client
+        .list_inbox_threads_page(&key, &inboxes[0].id, &["inbox", "sent"], 100, None)
+        .await
+        .unwrap();
+    assert_eq!(page.data.len(), 1);
+    assert_eq!(page.data[0].id, "thr_100");
+    assert_eq!(page.data[0].folder, "inbox");
+
+    let emails = client
+        .list_inbox_thread_emails(&key, &inboxes[0].id, "thr_100")
+        .await
+        .unwrap();
+    assert_eq!(emails.len(), 1);
+    let converted = client.to_poolb_message_from_inbox_message(
+        "thr_100",
+        &emails[0],
+        &"acc1".to_string(),
+        &"inbox".to_string(),
+        false,
+        &SanitizeOptions::default(),
+    );
+    assert_eq!(converted.thread_id, "resend_inb_thr_thr_100");
+    assert!(!converted.is_read);
+    assert!(converted.sanitized_html.as_deref().unwrap_or("").contains("Need help"));
+    assert!(!converted.sanitized_html.as_deref().unwrap_or("").contains("<script"));
+
+    srv.abort();
+}
