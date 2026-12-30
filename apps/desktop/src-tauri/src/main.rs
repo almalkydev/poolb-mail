@@ -301,11 +301,23 @@ fn run_app(start_in_background: bool) {
         }
     };
 
-    app.run(|handle, event| {
-        if let RunEvent::Exit = event
-            && let Some(state) = handle.try_state::<Arc<AppState>>()
-        {
-            tauri::async_runtime::block_on(state.shutdown());
+    app.run(|handle, event| match event {
+        RunEvent::ExitRequested { api, .. } => {
+            // Never let Tauri exit prematurely while the silent updater handoff thread is
+            // spawning the NSIS installer; the handoff thread exits cleanly right after spawn.
+            if let Some(state) = handle.try_state::<Arc<AppState>>()
+                && state.updater.is_applying()
+            {
+                api.prevent_exit();
+            }
         }
+        RunEvent::Exit => {
+            if let Some(state) = handle.try_state::<Arc<AppState>>()
+                && !state.updater.is_applying()
+            {
+                tauri::async_runtime::block_on(state.shutdown());
+            }
+        }
+        _ => {}
     });
 }

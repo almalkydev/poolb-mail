@@ -257,6 +257,11 @@ impl UpdaterState {
     }
 
     #[must_use]
+    pub fn is_applying(&self) -> bool {
+        self.applying.load(AtomicOrdering::SeqCst)
+    }
+
+    #[must_use]
     pub fn status(&self, auto_check: bool, channel: UpdateChannel) -> UpdateStatusResponse {
         UpdateStatusResponse {
             current_version: self.current_version.clone(),
@@ -1690,43 +1695,65 @@ async fn apply_staged_and_restart_inner(
         .ok()
         .and_then(|exe| resolve_silent_install_dir(&exe));
 
-    // Spawn the graceful shutdown + silent NSIS handoff slightly asynchronously so the IPC
-    // promise settles cleanly before windows are destroyed.
+    // Perform the silent handoff on a dedicated OS thread (never cancelled by Tokio or Tauri
+    // shutdown) and ONLY hide windows (never `win.destroy()` before spawning!) — destroying all
+    // windows in Tauri v2 immediately fires `RunEvent::Exit` and terminates the process before
+    // `launch_silent_updater` can even run!
     let app_handle = app.clone();
     let launch_path = final_path.clone();
     let shutdown_state = Arc::clone(&state);
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(220)).await;
-        // 1. Flush SQLite WAL and stop background mail & MCP services cleanly.
-        shutdown_state.shutdown().await;
-        // 2. Hide tray icon and destroy all WebView2 windows so `WebView2Loader.dll` unlocks.
-        if let Some(tray) = app_handle.tray_by_id("poolb-tray") {
-            let _ = tray.set_visible(false);
-        }
-        for (_, win) in app_handle.webview_windows() {
-            let _ = win.destroy();
-        }
-        tokio::time::sleep(Duration::from_millis(300)).await;
-        // 3. Launch verified NSIS installer completely silently (/S /UPDATE /R) with auto-relaunch.
-        if let Err(e) = launch_silent_updater(&launch_path, install_dir.as_deref()) {
-            tracing::error!("silent updater launch failed: {e}");
-            shutdown_state
-                .updater
-                .applying
-                .store(false, AtomicOrdering::SeqCst);
-            emit_progress(
-                &app_handle,
-                UpdateProgressStage::Error,
-                0,
-                None,
-                0.0,
-                format!("Failed to start silent update: {e}"),
-            );
-            return;
-        }
-        // 4. Exit immediately (<5ms) so `poolb-desktop.exe` releases its file lock before NSIS writes.
-        std::process::exit(0);
-    });
+    std::thread::Builder::new()
+        .name("poolb-updater-handoff".to_string())
+        .spawn(move || {
+            // Brief 15ms yield so the IPC response settles cleanly to WebView2.
+            std::thread::sleep(Duration::from_millis(15));
+
+            // 1. Hide tray icon and all windows instantly (<5ms visual disappearance, without
+            //    triggering Tauri's premature exit loop).
+            if let Some(tray) = app_handle.tray_by_id("poolb-tray") {
+                let _ = tray.set_visible(false);
+            }
+            for (_, win) in app_handle.webview_windows() {
+                let _ = win.hide();
+            }
+
+            // 2. Flush SQLite WAL and stop background mail/MCP workers cleanly (bounded to 350ms
+            //    so an in-flight network call can never stall the restart).
+            let _ = tauri::async_runtime::block_on(tokio::time::timeout(
+                Duration::from_millis(350),
+                shutdown_state.shutdown(),
+            ));
+
+            // 3. Launch verified NSIS installer completely silently (/S /UPDATE /R) BEFORE exiting.
+            if let Err(e) = launch_silent_updater(&launch_path, install_dir.as_deref()) {
+                tracing::error!("silent updater launch failed: {e}");
+                shutdown_state
+                    .updater
+                    .applying
+                    .store(false, AtomicOrdering::SeqCst);
+                if let Some(tray) = app_handle.tray_by_id("poolb-tray") {
+                    let _ = tray.set_visible(true);
+                }
+                if let Some(main_win) = app_handle.get_webview_window("main") {
+                    let _ = main_win.show();
+                    let _ = main_win.set_focus();
+                }
+                emit_progress(
+                    &app_handle,
+                    UpdateProgressStage::Error,
+                    0,
+                    None,
+                    0.0,
+                    format!("Failed to start silent update: {e}"),
+                );
+                return;
+            }
+
+            // 4. Exit immediately so the OS kernel releases `poolb-desktop.exe`,
+            //    `WebView2Loader.dll`, and the named pipe within ~10ms before NSIS copies files.
+            std::process::exit(0);
+        })
+        .map_err(|e| format!("failed to spawn updater handoff thread: {e}"))?;
 
     Ok(UpdateDownloadInstallResult {
         started: true,
@@ -1823,6 +1850,7 @@ fn launch_silent_updater(path: &Path, install_dir: Option<&Path>) -> Result<(), 
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
+        use std::process::Stdio;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
         let mut cmd = std::process::Command::new(path);
@@ -1836,7 +1864,11 @@ fn launch_silent_updater(path: &Path, install_dir: Option<&Path>) -> Result<(), 
             let clean = sanitize_nsis_install_dir(dir)?;
             cmd.raw_arg(format!("/D={clean}"));
         }
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+        // Null stdio ensures zero inherited pipe/console handles lock anything during parent exit.
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NEW_PROCESS_GROUP);
         cmd.spawn()
             .map_err(|e| format!("failed to launch silent updater: {e}"))?;
         Ok(())
@@ -2146,5 +2178,15 @@ mod tests {
         assert_eq!(resolve_silent_install_dir(&exe), Some(base.clone()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn applying_flag_tracks_handoff_state() {
+        let st = UpdaterState::new("1.0.6");
+        assert!(!st.is_applying());
+        st.applying.store(true, AtomicOrdering::SeqCst);
+        assert!(st.is_applying());
+        st.applying.store(false, AtomicOrdering::SeqCst);
+        assert!(!st.is_applying());
     }
 }
