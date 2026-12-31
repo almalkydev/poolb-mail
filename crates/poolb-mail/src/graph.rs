@@ -41,6 +41,14 @@ pub struct GraphDeltaResult {
     pub next_delta_link: Option<String>,
 }
 
+/// Outgoing email attachment payload for Graph `/me/sendMail`.
+#[derive(Debug, Clone, Serialize)]
+pub struct GraphSendAttachment {
+    pub filename: String,
+    pub content_type: String,
+    pub bytes: Vec<u8>,
+}
+
 /// Outgoing email request dispatched via Graph `/me/sendMail`.
 #[derive(Debug, Clone, Serialize)]
 pub struct GraphSendMailPayload {
@@ -51,6 +59,12 @@ pub struct GraphSendMailPayload {
     pub html_body: String,
     pub plain_body: String,
     pub save_to_sent_items: bool,
+    #[serde(default)]
+    pub in_reply_to: Option<String>,
+    #[serde(default)]
+    pub references: Vec<String>,
+    #[serde(default)]
+    pub attachments: Vec<GraphSendAttachment>,
 }
 
 type DirectLimiter = RateLimiter<
@@ -229,12 +243,15 @@ impl GraphMailClient {
         })
     }
 
-    /// Sends an email via Microsoft Graph `POST /me/sendMail`.
+    /// Sends an email via Microsoft Graph `POST /me/sendMail` (including file attachments
+    /// and RFC `In-Reply-To` / `References` threading headers).
     pub async fn send_mail(
         &self,
         access_token: &SecretString,
         payload: &GraphSendMailPayload,
     ) -> PoolbResult<()> {
+        use base64::Engine as _;
+
         let url = format!("{}/me/sendMail", self.base_url);
         let (content_type, content) = if !payload.html_body.trim().is_empty() {
             ("HTML", payload.html_body.as_str())
@@ -242,22 +259,113 @@ impl GraphMailClient {
             ("Text", payload.plain_body.as_str())
         };
 
-        let body = json!({
-            "message": {
-                "subject": payload.subject,
-                "body": {
-                    "contentType": content_type,
-                    "content": content,
-                },
-                "toRecipients": map_outgoing_recipients(&payload.to),
-                "ccRecipients": map_outgoing_recipients(&payload.cc),
-                "bccRecipients": map_outgoing_recipients(&payload.bcc),
+        let mut message_obj = json!({
+            "subject": payload.subject,
+            "body": {
+                "contentType": content_type,
+                "content": content,
             },
+            "toRecipients": map_outgoing_recipients(&payload.to),
+            "ccRecipients": map_outgoing_recipients(&payload.cc),
+            "bccRecipients": map_outgoing_recipients(&payload.bcc),
+        });
+
+        let mut internet_headers = Vec::new();
+        if let Some(ref irt) = payload.in_reply_to
+            && !irt.trim().is_empty()
+        {
+            internet_headers.push(json!({ "name": "In-Reply-To", "value": irt.trim() }));
+        }
+        if !payload.references.is_empty() {
+            let joined = payload.references.join(" ");
+            if !joined.trim().is_empty() {
+                internet_headers.push(json!({ "name": "References", "value": joined.trim() }));
+            }
+        }
+        if !internet_headers.is_empty() {
+            message_obj["internetMessageHeaders"] = Value::Array(internet_headers);
+        }
+
+        if !payload.attachments.is_empty() {
+            let encoded: Vec<Value> = payload
+                .attachments
+                .iter()
+                .map(|att| {
+                    json!({
+                        "@odata.type": "#microsoft.graph.fileAttachment",
+                        "name": att.filename,
+                        "contentType": att.content_type,
+                        "contentBytes": base64::engine::general_purpose::STANDARD.encode(&att.bytes),
+                    })
+                })
+                .collect();
+            message_obj["attachments"] = Value::Array(encoded);
+        }
+
+        let body = json!({
+            "message": message_obj,
             "saveToSentItems": payload.save_to_sent_items,
         });
 
         self.post_json(&url, access_token, &body).await?;
         Ok(())
+    }
+
+    /// Updates read/flagged status on a Microsoft Graph message (`PATCH /me/messages/{id}`).
+    pub async fn update_message_flags(
+        &self,
+        access_token: &SecretString,
+        remote_id: &str,
+        is_read: Option<bool>,
+        is_starred: Option<bool>,
+    ) -> PoolbResult<()> {
+        let mut patch = serde_json::Map::new();
+        if let Some(read) = is_read {
+            patch.insert("isRead".to_string(), json!(read));
+        }
+        if let Some(starred) = is_starred {
+            patch.insert(
+                "flag".to_string(),
+                json!({ "flagStatus": if starred { "flagged" } else { "notFlagged" } }),
+            );
+        }
+        if patch.is_empty() {
+            return Ok(());
+        }
+        let encoded_id = encode_graph_segment(remote_id)?;
+        let url = format!("{}/me/messages/{encoded_id}", self.base_url);
+        self.patch_json(&url, access_token, &Value::Object(patch))
+            .await?;
+        Ok(())
+    }
+
+    /// Moves a Microsoft Graph message into `destination_folder_id` (`POST /me/messages/{id}/move`).
+    pub async fn move_message(
+        &self,
+        access_token: &SecretString,
+        remote_id: &str,
+        destination_folder_id: &str,
+    ) -> PoolbResult<()> {
+        let encoded_id = encode_graph_segment(remote_id)?;
+        let url = format!("{}/me/messages/{encoded_id}/move", self.base_url);
+        self.post_json(
+            &url,
+            access_token,
+            &json!({ "destinationId": destination_folder_id }),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Permanently deletes a Microsoft Graph message (`DELETE /me/messages/{id}`).
+    pub async fn delete_message(
+        &self,
+        access_token: &SecretString,
+        remote_id: &str,
+    ) -> PoolbResult<()> {
+        let encoded_id = encode_graph_segment(remote_id)?;
+        let url = format!("{}/me/messages/{encoded_id}", self.base_url);
+        self.delete_request(&url, access_token).await
     }
 
     /// Lists Outlook calendars via `GET /me/calendars`.
@@ -486,6 +594,82 @@ impl GraphMailClient {
         }
         let val = resp.json::<Value>().await.ok();
         Ok(val)
+    }
+
+    async fn patch_json(
+        &self,
+        url: &str,
+        access_token: &SecretString,
+        payload: &Value,
+    ) -> PoolbResult<()> {
+        self.rate_limiter.until_ready().await;
+        let (parsed, client) = build_ssrf_pinned_client(
+            url,
+            true,
+            Duration::from_secs(30),
+            self.ssrf_policy,
+        )
+        .await?;
+        let resp = client
+            .patch(parsed)
+            .bearer_auth(access_token.expose_secret())
+            .header(CONTENT_TYPE, "application/json")
+            .header("Prefer", r#"IdType="ImmutableId""#)
+            .json(payload)
+            .send()
+            .await
+            .map_err(|e| PoolbError::Network(format!("MS Graph PATCH failed: {e}")))?;
+        let status = resp.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(PoolbError::Unauthorized(format!(
+                "MS Graph rejected token with HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if status.as_u16() == 429 {
+            return Err(PoolbError::RateLimited(
+                "MS Graph rate limit exceeded (HTTP 429)".to_string(),
+            ));
+        }
+        if !status.is_success() {
+            return Err(PoolbError::Protocol(format!(
+                "MS Graph PATCH returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn delete_request(&self, url: &str, access_token: &SecretString) -> PoolbResult<()> {
+        self.rate_limiter.until_ready().await;
+        let (parsed, client) = build_ssrf_pinned_client(
+            url,
+            true,
+            Duration::from_secs(30),
+            self.ssrf_policy,
+        )
+        .await?;
+        let resp = client
+            .delete(parsed)
+            .bearer_auth(access_token.expose_secret())
+            .header("Prefer", r#"IdType="ImmutableId""#)
+            .send()
+            .await
+            .map_err(|e| PoolbError::Network(format!("MS Graph DELETE failed: {e}")))?;
+        let status = resp.status();
+        if status.as_u16() == 401 || status.as_u16() == 403 {
+            return Err(PoolbError::Unauthorized(format!(
+                "MS Graph rejected token with HTTP {}",
+                status.as_u16()
+            )));
+        }
+        if !status.is_success() && status.as_u16() != 404 {
+            return Err(PoolbError::Protocol(format!(
+                "MS Graph DELETE returned HTTP {}",
+                status.as_u16()
+            )));
+        }
+        Ok(())
     }
 
     fn dto_to_message(
@@ -810,6 +994,27 @@ fn map_graph_rsvp(resp: &str) -> RsvpStatus {
         "declined" => RsvpStatus::Declined,
         _ => RsvpStatus::NeedsAction,
     }
+}
+
+fn encode_graph_segment(raw: &str) -> PoolbResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['/', '\\', '?', '#', '\r', '\n', '\0'])
+        || trimmed.contains("..")
+    {
+        return Err(PoolbError::InvalidInput(format!(
+            "invalid Graph message identifier: {raw}"
+        )));
+    }
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    for b in trimmed.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    Ok(out)
 }
 
 fn parse_graph_dt(raw: &str) -> Option<TimestampMs> {

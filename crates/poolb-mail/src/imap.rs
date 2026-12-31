@@ -111,6 +111,15 @@ pub struct ImapFetchedMessage {
     pub raw_rfc822: Option<Vec<u8>>,
 }
 
+/// Lightweight flag update returned by `CONDSTORE` `CHANGEDSINCE` queries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImapFlagChange {
+    pub uid: u32,
+    pub is_read: bool,
+    pub is_starred: bool,
+    pub is_answered: bool,
+}
+
 /// Delta sync result for a single IMAP mailbox.
 #[derive(Debug, Clone)]
 pub struct ImapDeltaResult {
@@ -121,6 +130,11 @@ pub struct ImapDeltaResult {
     pub unseen: Option<u32>,
     pub full_resync_required: bool,
     pub messages: Vec<ImapFetchedMessage>,
+    /// Lightweight flag updates for already-synced UIDs whose flags changed via `CONDSTORE`.
+    pub flag_updates: Vec<ImapFlagChange>,
+    /// True if more new UIDs exist above the fetched window (caller should NOT jump `uid_next`
+    /// past unfetched messages).
+    pub has_more_new: bool,
 }
 
 /// High-level async IMAP4rev1 session wrapper strictly over TLS (`tokio-rustls`).
@@ -333,6 +347,8 @@ impl ImapClient {
                 unseen: mb.unseen,
                 full_resync_required: false,
                 messages: Vec::new(),
+                flag_updates: Vec::new(),
+                has_more_new: false,
             });
         }
 
@@ -357,14 +373,21 @@ impl ImapClient {
         .map_err(|_| PoolbError::Timeout(format!("IMAP FETCH timed out for {mailbox_path}")))??;
 
         let messages = Self::parse_fetched_items(fetched, count);
+        let effective_uid_next = messages
+            .iter()
+            .map(|m| m.uid.saturating_add(1))
+            .max()
+            .map_or(uid_next, |m| uid_next.max(m));
         Ok(ImapDeltaResult {
             uid_validity,
-            uid_next,
+            uid_next: effective_uid_next,
             highest_modseq,
             exists: mb.exists,
             unseen: mb.unseen,
             full_resync_required: false,
             messages,
+            flag_updates: Vec::new(),
+            has_more_new: false,
         })
     }
 
@@ -374,7 +397,6 @@ impl ImapClient {
             query_items.push("MODSEQ");
         }
         if self.capabilities.gmail_ext {
-            query_items.push("X-GM-THRID");
             query_items.push("X-GM-LABELS");
         }
         if include_body {
@@ -393,12 +415,15 @@ impl ImapClient {
         }
     }
 
+    /// Merges interleaved untagged `FETCH` responses sharing the same UID (e.g. a server sending
+    /// a `FLAGS`/`MODSEQ` update interleaved with `BODY[]`) so no message body is ever lost.
     fn parse_fetched_items(
         fetched: Vec<async_imap::types::Fetch>,
         max_messages: usize,
     ) -> Vec<ImapFetchedMessage> {
-        let mut messages = Vec::with_capacity(fetched.len().min(max_messages));
-        for item in fetched.into_iter().rev().take(max_messages) {
+        let mut by_uid: std::collections::BTreeMap<u32, ImapFetchedMessage> =
+            std::collections::BTreeMap::new();
+        for item in fetched {
             let Some(uid) = item.uid else {
                 continue;
             };
@@ -421,7 +446,7 @@ impl ImapClient {
                 }
             }
 
-            let gmail_labels = item
+            let gmail_labels: Vec<String> = item
                 .gmail_labels()
                 .map(|labels| labels.iter().map(|l| l.to_string()).collect())
                 .unwrap_or_default();
@@ -431,30 +456,65 @@ impl ImapClient {
                 .or_else(|| item.header())
                 .map(|b| b.to_vec());
 
-            messages.push(ImapFetchedMessage {
-                uid,
-                modseq: item.modseq,
-                size: item.size,
-                internal_date_ms: item.internal_date().map(|d| d.timestamp_millis()),
-                is_read,
-                is_starred,
-                is_answered,
-                is_draft,
-                is_forwarded,
-                gmail_thread_id: item.gmail_msg_id().copied(),
-                gmail_labels,
-                raw_rfc822,
-            });
+            by_uid
+                .entry(uid)
+                .and_modify(|existing| {
+                    if existing.raw_rfc822.is_none() && raw_rfc822.is_some() {
+                        existing.raw_rfc822 = raw_rfc822.clone();
+                    }
+                    if existing.modseq.is_none() {
+                        existing.modseq = item.modseq;
+                    }
+                    if existing.size.is_none() {
+                        existing.size = item.size;
+                    }
+                    if existing.internal_date_ms.is_none() {
+                        existing.internal_date_ms =
+                            item.internal_date().map(|d| d.timestamp_millis());
+                    }
+                    if existing.gmail_labels.is_empty() && !gmail_labels.is_empty() {
+                        existing.gmail_labels = gmail_labels.clone();
+                    }
+                    existing.is_read |= is_read;
+                    existing.is_starred |= is_starred;
+                    existing.is_answered |= is_answered;
+                    existing.is_draft |= is_draft;
+                    existing.is_forwarded |= is_forwarded;
+                })
+                .or_insert_with(|| ImapFetchedMessage {
+                    uid,
+                    modseq: item.modseq,
+                    size: item.size,
+                    internal_date_ms: item.internal_date().map(|d| d.timestamp_millis()),
+                    is_read,
+                    is_starred,
+                    is_answered,
+                    is_draft,
+                    is_forwarded,
+                    // Note: async-imap 0.12 only exposes X-GM-MSGID (per-message, not per-thread);
+                    // leave gmail_thread_id None so RFC References/In-Reply-To/Subject threads accurately.
+                    gmail_thread_id: None,
+                    gmail_labels,
+                    raw_rfc822,
+                });
         }
-        messages
+
+        // Return newest UIDs first, bounded to `max_messages`.
+        by_uid
+            .into_values()
+            .rev()
+            .take(max_messages)
+            .collect()
     }
 
-    /// Performs a `CONDSTORE` / UID delta sync on `mailbox_path`.
+    /// Performs a zero-loss `CONDSTORE` / UID delta sync on `mailbox_path`.
     ///
     /// - Initial syncs (`known_uid_next <= 1` or `UIDVALIDITY` reset) fetch ONLY the bounded
-    ///   newest sequence range `(EXISTS - max_messages + 1):EXISTS` instead of `1:*`!
-    /// - Incremental syncs fetch ONLY new UIDs (`known_uid_next:*`) when `uid_next` advanced.
-    /// - Requests `X-GM-THRID` and `X-GM-LABELS` automatically on Gmail (`X-GM-EXT-1`).
+    ///   newest sequence range `(EXISTS - max_messages + 1):EXISTS` instead of `1:*`.
+    /// - Incremental syncs handle servers that omit `UIDNEXT`, fetch ALL new UIDs in safe
+    ///   25-message chunks via `UID SEARCH` + `UID FETCH`, never advance `uid_next` past
+    ///   unfetched messages, and sync `CONDSTORE` flag updates (`\Seen`, `\Flagged`) when
+    ///   `HIGHESTMODSEQ` advanced.
     pub async fn fetch_delta(
         &mut self,
         mailbox_path: &str,
@@ -481,7 +541,8 @@ impl ImapClient {
         .map_err(|_| PoolbError::Timeout(format!("IMAP SELECT timed out for {mailbox_path}")))??;
 
         let uid_validity = mb.uid_validity.unwrap_or(0);
-        let uid_next = mb.uid_next.unwrap_or(1);
+        let server_uid_next = mb.uid_next;
+        let uid_next = server_uid_next.unwrap_or(known_uid_next.max(1));
         let highest_modseq = mb.highest_modseq;
         let full_resync_required = known_uid_validity != 0 && known_uid_validity != uid_validity;
 
@@ -494,23 +555,8 @@ impl ImapClient {
                 unseen: mb.unseen,
                 full_resync_required,
                 messages: Vec::new(),
-            });
-        }
-
-        // Fast short-circuit when nothing changed on server.
-        if !full_resync_required
-            && known_uid_next > 0
-            && uid_next <= known_uid_next
-            && (known_highest_modseq.is_none() || known_highest_modseq == highest_modseq)
-        {
-            return Ok(ImapDeltaResult {
-                uid_validity,
-                uid_next,
-                highest_modseq,
-                exists: mb.exists,
-                unseen: mb.unseen,
-                full_resync_required: false,
-                messages: Vec::new(),
+                flag_updates: Vec::new(),
+                has_more_new: false,
             });
         }
 
@@ -536,19 +582,31 @@ impl ImapClient {
             .map_err(|_| PoolbError::Timeout(format!("IMAP FETCH timed out for {mailbox_path}")))??;
 
             let messages = Self::parse_fetched_items(fetched, max_messages);
+            let effective_uid_next = messages
+                .iter()
+                .map(|m| m.uid.saturating_add(1))
+                .max()
+                .map_or(uid_next, |m| uid_next.max(m));
             return Ok(ImapDeltaResult {
                 uid_validity,
-                uid_next,
+                uid_next: effective_uid_next,
                 highest_modseq,
                 exists: mb.exists,
                 unseen: mb.unseen,
                 full_resync_required,
                 messages,
+                flag_updates: Vec::new(),
+                has_more_new: false,
             });
         }
 
-        // Incremental sync: fetch strictly new UIDs >= known_uid_next.
-        if uid_next <= known_uid_next {
+        let modseq_changed = self.capabilities.condstore
+            && known_highest_modseq.is_some()
+            && highest_modseq.is_some_and(|h| known_highest_modseq.is_some_and(|k| h > k));
+
+        // Fast short-circuit ONLY when the server explicitly returned UIDNEXT <= known_uid_next
+        // AND HIGHESTMODSEQ did not advance.
+        if server_uid_next.is_some_and(|u| u <= known_uid_next) && !modseq_changed {
             return Ok(ImapDeltaResult {
                 uid_validity,
                 uid_next,
@@ -557,40 +615,222 @@ impl ImapClient {
                 unseen: mb.unseen,
                 full_resync_required: false,
                 messages: Vec::new(),
+                flag_updates: Vec::new(),
+                has_more_new: false,
             });
         }
 
-        let uid_set = format!("{known_uid_next}:*");
-        let fetch_attr = self.build_fetch_attr(include_body, None);
+        // 1. Fetch strictly new UIDs >= known_uid_next (also covers servers that omit UIDNEXT!).
+        let mut messages = Vec::new();
+        let mut has_more_new = false;
+        let mut next_uid_cursor = uid_next;
 
-        let fetched: Vec<_> = tokio::time::timeout(Duration::from_secs(45), async {
-            let stream = self
-                .session
-                .uid_fetch(&uid_set, &fetch_attr)
-                .await
-                .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH failed: {e}")))?;
-            stream
-                .try_collect()
-                .await
-                .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH stream error: {e}")))
-        })
-        .await
-        .map_err(|_| PoolbError::Timeout(format!("IMAP UID FETCH timed out for {mailbox_path}")))??;
+        let check_new_uids = server_uid_next.is_none() || uid_next > known_uid_next;
+        if check_new_uids {
+            let search_query = format!("UID {known_uid_next}:*");
+            let mut new_uids: Vec<u32> = match tokio::time::timeout(
+                Duration::from_secs(20),
+                self.session.uid_search(&search_query),
+            )
+            .await
+            {
+                Ok(Ok(set)) => set.into_iter().filter(|&u| u >= known_uid_next).collect(),
+                _ => Vec::new(),
+            };
+            new_uids.sort_unstable();
 
-        let messages = Self::parse_fetched_items(fetched, max_messages)
-            .into_iter()
-            .filter(|m| m.uid >= known_uid_next)
-            .collect();
+            if new_uids.is_empty() && server_uid_next.is_some_and(|u| u > known_uid_next) {
+                // Fallback direct UID FETCH if UID SEARCH was unsupported or returned empty despite UIDNEXT jump
+                let uid_set = format!("{known_uid_next}:*");
+                let fetch_attr = self.build_fetch_attr(include_body, None);
+                if let Ok(Ok(fetched)) = tokio::time::timeout(Duration::from_secs(45), async {
+                    let stream = self
+                        .session
+                        .uid_fetch(&uid_set, &fetch_attr)
+                        .await
+                        .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH failed: {e}")))?;
+                    stream
+                        .try_collect::<Vec<_>>()
+                        .await
+                        .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH stream error: {e}")))
+                })
+                .await
+                {
+                    messages = Self::parse_fetched_items(fetched, max_messages)
+                        .into_iter()
+                        .filter(|m| m.uid >= known_uid_next)
+                        .collect();
+                }
+            } else if !new_uids.is_empty() {
+                // Fetch oldest-to-newest up to `max_messages` in 25-UID chunks so nothing is skipped!
+                if new_uids.len() > max_messages {
+                    has_more_new = true;
+                    new_uids.truncate(max_messages);
+                }
+                let fetch_attr = self.build_fetch_attr(include_body, None);
+                for chunk in new_uids.chunks(25) {
+                    let uid_set = join_uids(chunk);
+                    let fetched: Vec<_> = tokio::time::timeout(Duration::from_secs(45), async {
+                        let stream = self
+                            .session
+                            .uid_fetch(&uid_set, &fetch_attr)
+                            .await
+                            .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH failed: {e}")))?;
+                        stream
+                            .try_collect()
+                            .await
+                            .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH stream error: {e}")))
+                    })
+                    .await
+                    .map_err(|_| PoolbError::Timeout(format!("IMAP UID FETCH timed out for {mailbox_path}")))??;
+
+                    let chunk_msgs = Self::parse_fetched_items(fetched, chunk.len());
+                    messages.extend(chunk_msgs.into_iter().filter(|m| m.uid >= known_uid_next));
+                }
+                // Sort newest-first to match caller expectation
+                messages.sort_by(|a, b| b.uid.cmp(&a.uid));
+
+                if has_more_new {
+                    // Only advance cursor to the highest UID we actually fetched (+ 1) so remaining
+                    // new UIDs are fetched cleanly on the very next pass instead of being lost!
+                    if let Some(max_uid) = messages.iter().map(|m| m.uid).max() {
+                        next_uid_cursor = max_uid.saturating_add(1);
+                    } else {
+                        next_uid_cursor = known_uid_next;
+                    }
+                } else if let Some(max_uid) = messages.iter().map(|m| m.uid).max() {
+                    next_uid_cursor = uid_next.max(max_uid.saturating_add(1));
+                }
+            }
+        }
+
+        // 2. Sync CONDSTORE flag updates (\Seen, \Flagged, \Answered) for already-synced UIDs.
+        let mut flag_updates = Vec::new();
+        if modseq_changed
+            && let Some(prev_modseq) = known_highest_modseq
+            && known_uid_next > 1
+        {
+            let range = format!("1:{}", known_uid_next.saturating_sub(1));
+            let attr = format!("(UID FLAGS) (CHANGEDSINCE {prev_modseq})");
+            if let Ok(Ok(fetched)) = tokio::time::timeout(Duration::from_secs(20), async {
+                let stream = self
+                    .session
+                    .uid_fetch(&range, &attr)
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP CONDSTORE flags failed: {e}")))?;
+                stream
+                    .try_collect::<Vec<_>>()
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP CONDSTORE stream error: {e}")))
+            })
+            .await
+            {
+                for item in fetched {
+                    let Some(uid) = item.uid else {
+                        continue;
+                    };
+                    if uid >= known_uid_next {
+                        continue;
+                    }
+                    let mut is_read = false;
+                    let mut is_starred = false;
+                    let mut is_answered = false;
+                    for flag in item.flags() {
+                        match flag {
+                            Flag::Seen => is_read = true,
+                            Flag::Flagged => is_starred = true,
+                            Flag::Answered => is_answered = true,
+                            _ => {}
+                        }
+                    }
+                    flag_updates.push(ImapFlagChange {
+                        uid,
+                        is_read,
+                        is_starred,
+                        is_answered,
+                    });
+                }
+            }
+        }
 
         Ok(ImapDeltaResult {
             uid_validity,
-            uid_next,
+            uid_next: next_uid_cursor,
             highest_modseq,
             exists: mb.exists,
             unseen: mb.unseen,
             full_resync_required: false,
             messages,
+            flag_updates,
+            has_more_new,
         })
+    }
+
+    /// Fetches up to `count` older messages strictly below `before_uid` (`UID < before_uid`),
+    /// returning them newest-first so "Load older messages" works seamlessly on Gmail & IMAP.
+    pub async fn fetch_older_before_uid(
+        &mut self,
+        mailbox_path: &str,
+        before_uid: u32,
+        count: usize,
+        include_body: bool,
+    ) -> PoolbResult<Vec<ImapFetchedMessage>> {
+        if before_uid <= 1 || count == 0 {
+            return Ok(Vec::new());
+        }
+        let mb: Mailbox = tokio::time::timeout(Duration::from_secs(20), async {
+            self.session
+                .examine(mailbox_path)
+                .await
+                .map_err(|e| PoolbError::Protocol(format!("IMAP EXAMINE failed: {e}")))
+        })
+        .await
+        .map_err(|_| PoolbError::Timeout(format!("IMAP EXAMINE timed out for {mailbox_path}")))??;
+
+        if mb.exists == 0 {
+            return Ok(Vec::new());
+        }
+
+        let search_query = format!("UID 1:{}", before_uid.saturating_sub(1));
+        let mut older_uids: Vec<u32> = tokio::time::timeout(
+            Duration::from_secs(20),
+            self.session.uid_search(&search_query),
+        )
+        .await
+        .map_err(|_| PoolbError::Timeout(format!("IMAP UID SEARCH timed out for {mailbox_path}")))?
+        .map_err(|e| PoolbError::Protocol(format!("IMAP UID SEARCH failed: {e}")))?
+        .into_iter()
+        .filter(|&u| u < before_uid)
+        .collect();
+
+        if older_uids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        older_uids.sort_unstable_by(|a, b| b.cmp(a));
+        older_uids.truncate(count);
+
+        let fetch_attr = self.build_fetch_attr(include_body, None);
+        let mut out = Vec::with_capacity(older_uids.len());
+        for chunk in older_uids.chunks(25) {
+            let uid_set = join_uids(chunk);
+            let fetched: Vec<_> = tokio::time::timeout(Duration::from_secs(45), async {
+                let stream = self
+                    .session
+                    .uid_fetch(&uid_set, &fetch_attr)
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH older failed: {e}")))?;
+                stream
+                    .try_collect()
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP UID FETCH older stream error: {e}")))
+            })
+            .await
+            .map_err(|_| PoolbError::Timeout(format!("IMAP UID FETCH older timed out for {mailbox_path}")))??;
+            out.extend(Self::parse_fetched_items(fetched, chunk.len()));
+        }
+        out.sort_by(|a, b| b.uid.cmp(&a.uid));
+        Ok(out)
     }
 
     /// Fetches the complete raw RFC 5322 bytes for a single UID.
@@ -632,28 +872,62 @@ impl ImapClient {
             .select(mailbox_path)
             .await
             .map_err(|e| PoolbError::Protocol(format!("IMAP SELECT failed: {e}")))?;
-        let uid_set = join_uids(uids);
 
-        if !add_flags.is_empty() {
-            let query = format!("+FLAGS.SILENT ({})", add_flags.join(" "));
-            let stream = self
-                .session
-                .uid_store(&uid_set, &query)
-                .await
-                .map_err(|e| PoolbError::Protocol(format!("IMAP UID STORE +FLAGS failed: {e}")))?;
-            let _: Vec<_> = stream.try_collect().await.map_err(|e| {
-                PoolbError::Protocol(format!("IMAP UID STORE stream error: {e}"))
-            })?;
+        for chunk in uids.chunks(100) {
+            let uid_set = join_uids(chunk);
+            if !add_flags.is_empty() {
+                let query = format!("+FLAGS.SILENT ({})", add_flags.join(" "));
+                let stream = self
+                    .session
+                    .uid_store(&uid_set, &query)
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP UID STORE +FLAGS failed: {e}")))?;
+                let _: Vec<_> = stream.try_collect().await.map_err(|e| {
+                    PoolbError::Protocol(format!("IMAP UID STORE stream error: {e}"))
+                })?;
+            }
+            if !remove_flags.is_empty() {
+                let query = format!("-FLAGS.SILENT ({})", remove_flags.join(" "));
+                let stream = self
+                    .session
+                    .uid_store(&uid_set, &query)
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP UID STORE -FLAGS failed: {e}")))?;
+                let _: Vec<_> = stream.try_collect().await.map_err(|e| {
+                    PoolbError::Protocol(format!("IMAP UID STORE stream error: {e}"))
+                })?;
+            }
         }
-        if !remove_flags.is_empty() {
-            let query = format!("-FLAGS.SILENT ({})", remove_flags.join(" "));
+        Ok(())
+    }
+
+    /// Permanently removes `uids` from `mailbox_path` (`+FLAGS.SILENT (\Deleted)` + `UID EXPUNGE` / `EXPUNGE`).
+    pub async fn delete_uids(&mut self, mailbox_path: &str, uids: &[u32]) -> PoolbResult<()> {
+        if uids.is_empty() {
+            return Ok(());
+        }
+        self.update_flags(mailbox_path, uids, &["\\Deleted"], &[])
+            .await?;
+        if self.capabilities.uidplus {
+            for chunk in uids.chunks(100) {
+                let uid_set = join_uids(chunk);
+                let stream = self
+                    .session
+                    .uid_expunge(&uid_set)
+                    .await
+                    .map_err(|e| PoolbError::Protocol(format!("IMAP UID EXPUNGE failed: {e}")))?;
+                let _: Vec<_> = stream.try_collect().await.map_err(|e| {
+                    PoolbError::Protocol(format!("IMAP UID EXPUNGE stream error: {e}"))
+                })?;
+            }
+        } else {
             let stream = self
                 .session
-                .uid_store(&uid_set, &query)
+                .expunge()
                 .await
-                .map_err(|e| PoolbError::Protocol(format!("IMAP UID STORE -FLAGS failed: {e}")))?;
+                .map_err(|e| PoolbError::Protocol(format!("IMAP EXPUNGE failed: {e}")))?;
             let _: Vec<_> = stream.try_collect().await.map_err(|e| {
-                PoolbError::Protocol(format!("IMAP UID STORE stream error: {e}"))
+                PoolbError::Protocol(format!("IMAP EXPUNGE stream error: {e}"))
             })?;
         }
         Ok(())

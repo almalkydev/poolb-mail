@@ -34,6 +34,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  EmailAddress,
   Message,
   ReplySuggestion,
   RewriteStyle,
@@ -53,6 +54,74 @@ import {
 import { extractErrorMessage, isTauriRuntime, transport } from "../lib/transport";
 import { SparkleIcon } from "./BrandMark";
 import { openContextMenu, openContextMenuAt, type ContextMenuItem } from "./ContextMenu";
+
+function escapeHtmlReply(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function prefixSubjectOnce(subject: string, prefix: "Re:" | "Fwd:"): string {
+  const trimmed = (subject || "").trim();
+  if (trimmed.toLowerCase().startsWith(prefix.toLowerCase())) return trimmed;
+  return `${prefix} ${trimmed}`;
+}
+
+function resolveReplyTargets(msg: Message, ownEmail?: string | null): EmailAddress[] {
+  const own = (ownEmail ?? "").trim().toLowerCase();
+  if (msg.replyTo && msg.replyTo.length > 0) {
+    return msg.replyTo;
+  }
+  if (own && msg.from.email.trim().toLowerCase() === own && msg.to.length > 0) {
+    return msg.to;
+  }
+  return [msg.from];
+}
+
+function resolveReplyAllRecipients(
+  msg: Message,
+  ownEmail?: string | null
+): { to: EmailAddress[]; cc: EmailAddress[] } {
+  const own = (ownEmail ?? "").trim().toLowerCase();
+  const seen = new Set<string>();
+  const primary = resolveReplyTargets(msg, ownEmail);
+  const to: EmailAddress[] = [];
+  for (const addr of primary) {
+    const key = addr.email.trim().toLowerCase();
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      to.push(addr);
+    }
+  }
+  const cc: EmailAddress[] = [];
+  for (const addr of [...msg.to, ...msg.cc]) {
+    const key = addr.email.trim().toLowerCase();
+    if (key && key !== own && !seen.has(key)) {
+      seen.add(key);
+      cc.push(addr);
+    }
+  }
+  return { to, cc };
+}
+
+function buildReplyReferences(msg: Message): string[] {
+  const refs = [...msg.references];
+  if (msg.rfcMessageId && !refs.includes(msg.rfcMessageId)) {
+    refs.push(msg.rfcMessageId);
+  }
+  return refs;
+}
+
+function extractUnsubscribeTarget(header: string): string | null {
+  const matches = Array.from(header.matchAll(/<([^>]+)>/g)).map((m) => m[1].trim());
+  const candidates = matches.length > 0 ? matches : [header.trim()];
+  const httpsTarget = candidates.find((u) => /^https?:\/\//i.test(u));
+  if (httpsTarget) return httpsTarget;
+  const mailtoTarget = candidates.find((u) => /^mailto:/i.test(u));
+  return mailtoTarget ?? null;
+}
 
 interface AutoSizeEmailFrameProps {
   messageId: string;
@@ -476,18 +545,19 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
     if (!lastMessage || !replyBody.trim()) return;
     setSendingReply(true);
     try {
+      const replyTargets = resolveReplyTargets(lastMessage, account?.email);
       await sendMail({
         accountId: activeThread.accountId,
         aliasId: null,
         draftId: null,
-        to: [lastMessage.from],
+        to: replyTargets,
         cc: [],
         bcc: [],
-        subject: activeThread.subject.startsWith("Re:") ? activeThread.subject : `Re: ${activeThread.subject}`,
-        htmlBody: `<p>${replyBody.replace(/\n/g, "<br/>")}</p>`,
+        subject: prefixSubjectOnce(activeThread.subject, "Re:"),
+        htmlBody: `<p>${escapeHtmlReply(replyBody).replace(/\n/g, "<br/>")}</p>`,
         plainBody: replyBody,
         inReplyTo: lastMessage.rfcMessageId,
-        references: [...lastMessage.references, ...(lastMessage.rfcMessageId ? [lastMessage.rfcMessageId] : [])],
+        references: buildReplyReferences(lastMessage),
         answeringMessageId: lastMessage.id,
         attachments: [],
         scheduledAt: null,
@@ -495,8 +565,60 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
       });
       setReplyBody("");
       setReplyOpen(false);
+    } catch (err) {
+      pushToast({
+        label: `Reply failed: ${extractErrorMessage(err)}`,
+        kind: "send",
+        undoToken: null,
+        expiresAt: Date.now() + 5000,
+      });
     } finally {
       setSendingReply(false);
+    }
+  };
+
+  const handleDownloadAttachment = async (att: Message["attachments"][number]) => {
+    if (!att.blobHash) {
+      pushToast({
+        label: `"${att.filename}" has no local cached copy yet — try syncing the message.`,
+        kind: "move",
+        undoToken: null,
+        expiresAt: Date.now() + 4000,
+      });
+      return;
+    }
+    try {
+      const data = await transport.readAttachmentBlob({
+        blobHash: att.blobHash,
+        filename: att.filename,
+        contentType: att.contentType,
+      });
+      const bin = atob(data.dataBase64);
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      const blob = new Blob([bytes], { type: data.contentType || "application/octet-stream" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = data.filename || att.filename || "attachment";
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+      setDownloadedAtts((prev) => new Set(prev).add(att.id));
+      pushToast({
+        label: `Saved "${att.filename}"`,
+        kind: "move",
+        undoToken: null,
+        expiresAt: Date.now() + 3000,
+      });
+    } catch (err) {
+      pushToast({
+        label: `Could not download "${att.filename}": ${extractErrorMessage(err)}`,
+        kind: "move",
+        undoToken: null,
+        expiresAt: Date.now() + 4500,
+      });
     }
   };
 
@@ -694,14 +816,65 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
             </button>
             <button
               type="button"
-              onClick={() =>
-                pushToast({
-                  label: "Exported thread snapshot (.eml)",
-                  kind: "move",
-                  undoToken: null,
-                  expiresAt: Date.now() + 3000,
-                })
-              }
+              onClick={(e) => {
+                const rect = e.currentTarget.getBoundingClientRect();
+                openContextMenuAt(rect.right - 200, rect.bottom + 6, [
+                  { kind: "header", id: "hdr-more-thr", label: "Conversation Actions" },
+                  {
+                    id: "more-copy-subj",
+                    label: "Copy Subject",
+                    icon: <Copy size={13.5} />,
+                    onSelect: () => {
+                      void navigator.clipboard?.writeText(activeThread.subject);
+                      pushToast({
+                        label: "Subject copied",
+                        kind: "move",
+                        undoToken: null,
+                        expiresAt: Date.now() + 2000,
+                      });
+                    },
+                  },
+                  {
+                    id: "more-copy-sender",
+                    label: "Copy Sender Email",
+                    icon: <Copy size={13.5} />,
+                    onSelect: () => {
+                      const email = lastMessage?.from.email ?? activeThread.lastSender.email;
+                      void navigator.clipboard?.writeText(email);
+                      pushToast({
+                        label: `Copied ${email}`,
+                        kind: "move",
+                        undoToken: null,
+                        expiresAt: Date.now() + 2000,
+                      });
+                    },
+                  },
+                  { kind: "separator", id: "sep-more-1" },
+                  {
+                    id: "more-read",
+                    label: activeThread.isRead ? "Mark as Unread" : "Mark as Read",
+                    icon: activeThread.isRead ? <Mail size={13.5} /> : <MailOpen size={13.5} />,
+                    onSelect: () =>
+                      void runBatchAction(
+                        activeThread.isRead ? "mark_unread" : "mark_read",
+                        [activeThread.id]
+                      ),
+                  },
+                  {
+                    id: "more-junk",
+                    label: "Mark as Junk",
+                    icon: <OctagonAlert size={13.5} />,
+                    onSelect: () => void runBatchAction("mark_junk", [activeThread.id]),
+                  },
+                  {
+                    id: "more-delete",
+                    label: "Delete Conversation",
+                    icon: <Trash2 size={13.5} />,
+                    danger: true,
+                    onSelect: () => void runBatchAction("trash", [activeThread.id]),
+                  },
+                ]);
+              }}
               title="More Actions"
               className="inline-flex h-[28px] w-[30px] items-center justify-center rounded-full text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
             >
@@ -926,14 +1099,19 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                     label: "Reply All",
                     icon: <ReplyAll size={13.5} />,
                     shortcut: "A",
-                    onSelect: () =>
+                    onSelect: () => {
+                      const rec = resolveReplyAllRecipients(msg, account?.email);
                       openCompose({
                         accountId: msg.accountId,
-                        to: [msg.from, ...msg.cc],
-                        subject: `Re: ${msg.subject}`,
+                        to: rec.to,
+                        cc: rec.cc,
+                        subject: prefixSubjectOnce(msg.subject, "Re:"),
+                        inReplyTo: msg.rfcMessageId,
+                        references: buildReplyReferences(msg),
                         replyToMessageId: msg.id,
                         replyMode: "reply_all",
-                      }),
+                      });
+                    },
                   },
                   {
                     id: "msg-forward",
@@ -943,7 +1121,7 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                     onSelect: () =>
                       openCompose({
                         accountId: msg.accountId,
-                        subject: `Fwd: ${msg.subject}`,
+                        subject: prefixSubjectOnce(msg.subject, "Fwd:"),
                         body: msg.plainText ?? msg.snippet,
                         replyMode: "forward",
                       }),
@@ -1070,15 +1248,19 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                       </button>
                       <button
                         type="button"
-                        onClick={() =>
+                        onClick={() => {
+                          const rec = resolveReplyAllRecipients(msg, account?.email);
                           openCompose({
                             accountId: msg.accountId,
-                            to: [msg.from, ...msg.cc],
-                            subject: `Re: ${msg.subject}`,
+                            to: rec.to,
+                            cc: rec.cc,
+                            subject: prefixSubjectOnce(msg.subject, "Re:"),
+                            inReplyTo: msg.rfcMessageId,
+                            references: buildReplyReferences(msg),
                             replyToMessageId: msg.id,
                             replyMode: "reply_all",
-                          })
-                        }
+                          });
+                        }}
                         title="Reply All (A)"
                         className="rounded-full p-1.5 text-[var(--text-secondary)] hover:bg-[var(--fill-hover)] hover:text-[var(--text-primary)]"
                       >
@@ -1089,7 +1271,7 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                         onClick={() =>
                           openCompose({
                             accountId: msg.accountId,
-                            subject: `Fwd: ${msg.subject}`,
+                            subject: prefixSubjectOnce(msg.subject, "Fwd:"),
                             body: msg.plainText ?? msg.snippet,
                             replyMode: "forward",
                           })
@@ -1137,14 +1319,25 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                       {msg.listUnsubscribe && (
                         <button
                           type="button"
-                          onClick={() =>
-                            pushToast({
-                              label: `Sent one-click unsubscribe to ${msg.from.email}`,
-                              kind: "move",
-                              undoToken: null,
-                              expiresAt: Date.now() + 4000,
-                            })
-                          }
+                          onClick={() => {
+                            const target = extractUnsubscribeTarget(msg.listUnsubscribe!);
+                            if (target) {
+                              void transport.openExternalUrl(target);
+                              pushToast({
+                                label: `Opened unsubscribe link for ${msg.from.email}`,
+                                kind: "move",
+                                undoToken: null,
+                                expiresAt: Date.now() + 3500,
+                              });
+                            } else {
+                              pushToast({
+                                label: "No valid unsubscribe link in message headers",
+                                kind: "move",
+                                undoToken: null,
+                                expiresAt: Date.now() + 3000,
+                              });
+                            }
+                          }}
                           className="inline-flex items-center gap-1 rounded-full bg-[var(--fill-pill)] px-2.5 py-1 text-[11.5px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
                         >
                           Unsubscribe
@@ -1186,10 +1379,50 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                           <button
                             key={st}
                             type="button"
-                            onClick={() => {
+                            onClick={async () => {
                               setRsvpOverrides((p) => ({ ...p, [msg.id]: st }));
+                              const inv = msg.calendarInvite;
+                              if (inv) {
+                                try {
+                                  const calId =
+                                    useAppStore.getState().calendars[0]?.id ?? "cal_local";
+                                  const evId = `ics_${inv.icalUid || msg.id}`;
+                                  await useAppStore.getState().saveCalendarEvent({
+                                    id: evId,
+                                    calendarId: calId,
+                                    accountId: msg.accountId,
+                                    source: "local",
+                                    remoteId: null,
+                                    remoteEtag: null,
+                                    icalUid: inv.icalUid,
+                                    title: inv.title,
+                                    description: null,
+                                    location: inv.location,
+                                    meetingUrl: inv.meetingUrl,
+                                    startAt: inv.startAt,
+                                    endAt: inv.endAt,
+                                    allDay: inv.allDay,
+                                    timeZone: null,
+                                    recurrence: null,
+                                    recurrenceMasterId: null,
+                                    attendees: inv.attendees,
+                                    organizer: inv.organizer,
+                                    myRsvp: st,
+                                    look: st === "tentative" ? "awaiting" : "standard",
+                                    isCancelled: false,
+                                    reminderMinutes: 15,
+                                    linkedMessageId: msg.id,
+                                    colorOverride: null,
+                                    canEdit: true,
+                                    createdAt: Date.now(),
+                                    updatedAt: Date.now(),
+                                  });
+                                } catch {
+                                  /* best-effort calendar persistence */
+                                }
+                              }
                               pushToast({
-                                label: `RSVP updated: ${st}`,
+                                label: `RSVP saved to Calendar: ${st}`,
                                 kind: "move",
                                 undoToken: null,
                                 expiresAt: Date.now() + 3000,
@@ -1245,10 +1478,8 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                             </div>
                             <button
                               type="button"
-                              onClick={() =>
-                                setDownloadedAtts((prev) => new Set(prev).add(att.id))
-                              }
-                              title={done ? "Downloaded" : "Download"}
+                              onClick={() => void handleDownloadAttachment(att)}
+                              title={done ? "Download again" : "Download"}
                               className="inline-flex h-[28px] w-[28px] shrink-0 items-center justify-center rounded-full bg-[var(--fill-hover)] hover:bg-[var(--fill-selected)]"
                             >
                               {done ? (
@@ -1301,16 +1532,20 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                   </button>
                   <button
                     type="button"
-                    onClick={() =>
-                      lastMessage &&
+                    onClick={() => {
+                      if (!lastMessage) return;
+                      const rec = resolveReplyAllRecipients(lastMessage, account?.email);
                       openCompose({
                         accountId: activeThread.accountId,
-                        to: [lastMessage.from, ...lastMessage.cc],
-                        subject: `Re: ${activeThread.subject}`,
+                        to: rec.to,
+                        cc: rec.cc,
+                        subject: prefixSubjectOnce(activeThread.subject, "Re:"),
+                        inReplyTo: lastMessage.rfcMessageId,
+                        references: buildReplyReferences(lastMessage),
                         replyToMessageId: lastMessage.id,
                         replyMode: "reply_all",
-                      })
-                    }
+                      });
+                    }}
                     className="inline-flex h-[34px] items-center gap-1.5 rounded-full bg-[var(--fill-pill)] px-4 text-[12.5px] font-medium hover:bg-[var(--fill-pill-hover)]"
                   >
                     <ReplyAll size={14} /> Reply All
@@ -1321,7 +1556,7 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                       lastMessage &&
                       openCompose({
                         accountId: activeThread.accountId,
-                        subject: `Fwd: ${activeThread.subject}`,
+                        subject: prefixSubjectOnce(activeThread.subject, "Fwd:"),
                         body: lastMessage.plainText ?? lastMessage.snippet,
                         replyMode: "forward",
                       })
@@ -1349,7 +1584,14 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
               <div className="rounded-[14px] border border-[var(--border-strong)] bg-[var(--surface-elevated)] p-3.5">
                 <div className="mb-2 flex items-center justify-between text-[12px] text-[var(--text-secondary)]">
                   <span>
-                    Replying to <strong className="text-[var(--text-primary)]">{lastMessage?.from.name || lastMessage?.from.email}</strong>
+                    Replying to{" "}
+                    <strong className="text-[var(--text-primary)]">
+                      {lastMessage
+                        ? resolveReplyTargets(lastMessage, account?.email)
+                            .map((r) => r.name || r.email)
+                            .join(", ")
+                        : ""}
+                    </strong>
                   </span>
                   <div className="flex items-center gap-1">
                     <button
@@ -1357,9 +1599,11 @@ export const ReaderPane: React.FC<ReaderPaneProps> = ({ onBack }) => {
                       onClick={() =>
                         openCompose({
                           accountId: activeThread.accountId,
-                          to: lastMessage ? [lastMessage.from] : [],
-                          subject: `Re: ${activeThread.subject}`,
+                          to: lastMessage ? resolveReplyTargets(lastMessage, account?.email) : [],
+                          subject: prefixSubjectOnce(activeThread.subject, "Re:"),
                           body: replyBody,
+                          inReplyTo: lastMessage?.rfcMessageId ?? null,
+                          references: lastMessage ? buildReplyReferences(lastMessage) : [],
                           replyToMessageId: lastMessage?.id,
                           replyMode: "reply",
                         })

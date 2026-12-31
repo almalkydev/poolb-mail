@@ -603,6 +603,74 @@ impl ResendClient {
         Ok((all, last_pace_ms))
     }
 
+    /// Updates read status or folder (`inbox`, `archive`, `spam`, `trash`) on a Resend Inbox thread
+    /// via `PATCH /inboxes/{idOrEmail}/threads/{threadId}`.
+    pub async fn update_inbox_thread(
+        &self,
+        api_key: &SecretString,
+        inbox_id_or_email: &str,
+        thread_id: &str,
+        read: Option<bool>,
+        folder: Option<&str>,
+    ) -> PoolbResult<()> {
+        let mut payload = serde_json::Map::new();
+        if let Some(r) = read {
+            payload.insert("read".to_string(), json!(r));
+        }
+        if let Some(f) = folder
+            && matches!(f, "inbox" | "archive" | "spam" | "trash")
+        {
+            payload.insert("folder".to_string(), json!(f));
+        }
+        if payload.is_empty() {
+            return Ok(());
+        }
+        let selector = encode_inbox_selector(inbox_id_or_email)?;
+        let safe_tid = sanitize_path_id(thread_id)?;
+        let url = format!("{}/inboxes/{selector}/threads/{safe_tid}", self.base_url);
+        let (parsed, client) = self.get_pinned_client(&url).await?;
+        let resp = client
+            .patch(parsed)
+            .bearer_auth(api_key.expose_secret().trim())
+            .json(&Value::Object(payload))
+            .send()
+            .await
+            .map_err(|e| PoolbError::Network(format!("Resend thread update failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() && status != StatusCode::NOT_FOUND && status != StatusCode::FORBIDDEN
+        {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(PoolbError::Network(extract_resend_error(status, &body)));
+        }
+        Ok(())
+    }
+
+    /// Permanently deletes a Resend Inbox thread via `DELETE /inboxes/{idOrEmail}/threads/{threadId}`.
+    pub async fn delete_inbox_thread(
+        &self,
+        api_key: &SecretString,
+        inbox_id_or_email: &str,
+        thread_id: &str,
+    ) -> PoolbResult<()> {
+        let selector = encode_inbox_selector(inbox_id_or_email)?;
+        let safe_tid = sanitize_path_id(thread_id)?;
+        let url = format!("{}/inboxes/{selector}/threads/{safe_tid}", self.base_url);
+        let (parsed, client) = self.get_pinned_client(&url).await?;
+        let resp = client
+            .delete(parsed)
+            .bearer_auth(api_key.expose_secret().trim())
+            .send()
+            .await
+            .map_err(|e| PoolbError::Network(format!("Resend thread delete failed: {e}")))?;
+        let status = resp.status();
+        if !status.is_success() && status != StatusCode::NOT_FOUND && status != StatusCode::FORBIDDEN
+        {
+            let body = resp.text().await.unwrap_or_default();
+            return Err(PoolbError::Network(extract_resend_error(status, &body)));
+        }
+        Ok(())
+    }
+
     /// Converts a [`ResendInboxThread`] summary into an instant placeholder Poolb [`Message`]
     /// so all older and newer Resend Inbox threads appear immediately while full bodies hydrate.
     #[must_use]

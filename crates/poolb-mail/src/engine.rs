@@ -23,7 +23,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::calendar::CalendarSyncClient;
 use crate::contacts::{ContactsEngine, UpcomingBirthday};
-use crate::graph::{GraphMailClient, GraphSendMailPayload};
+use crate::graph::{GraphMailClient, GraphSendAttachment, GraphSendMailPayload};
 use crate::imap::{ImapAuth, ImapClient};
 use crate::jmap::JmapIdentityClient;
 use crate::lan_sync::PoolbLanSync;
@@ -76,11 +76,13 @@ impl MailStores {
 
 /// Default production [`MailDispatcher`] routing sends through Microsoft Graph
 /// `/me/sendMail` (for `use_graph` accounts), Resend SMTP (`smtp.resend.com` with automatic
-/// HTTPS `POST /emails` fallback), or pooled `SmtpSender`.
+/// HTTPS `POST /emails` fallback), or pooled `SmtpSender` (with best-effort IMAP `APPEND`
+/// to `Sent` for providers that do not auto-save SMTP sends).
 struct DefaultMailDispatcher {
     smtp: SmtpSender,
     graph: Arc<GraphMailClient>,
     resend: Arc<ResendClient>,
+    mail_store: Arc<dyn MailStore>,
     vault: Arc<dyn SecretVault>,
     oauth: OAuthTokenManager,
 }
@@ -111,6 +113,16 @@ impl MailDispatcher for DefaultMailDispatcher {
                 html_body: entry.html_body.clone(),
                 plain_body: entry.plain_body.clone(),
                 save_to_sent_items: true,
+                in_reply_to: entry.in_reply_to.clone(),
+                references: entry.references.clone(),
+                attachments: attachments
+                    .iter()
+                    .map(|a| GraphSendAttachment {
+                        filename: a.filename.clone(),
+                        content_type: a.content_type.clone(),
+                        bytes: a.bytes.clone(),
+                    })
+                    .collect(),
             };
             return match self.graph.send_mail(&token, &payload).await {
                 Ok(()) => SendOutcome::Sent {
@@ -177,9 +189,14 @@ impl MailDispatcher for DefaultMailDispatcher {
             if matches!(smtp_outcome, SendOutcome::Sent { .. } | SendOutcome::MaybeSent { .. }) {
                 return smtp_outcome;
             }
-            // If SMTP failed before DATA (e.g. corporate firewall blocking port 465/587),
-            // transparently fall back to Resend's official HTTPS REST API (`POST /emails`).
-            if matches!(smtp_outcome, SendOutcome::NotSent { retryable: true, .. }) {
+            // Fall back transparently to Resend's official HTTPS REST API (`POST /emails`)
+            // on any non-auth pre-DATA SMTP failure (e.g. port 465/587 blocked or TLS error).
+            let is_auth_rejection = matches!(
+                &smtp_outcome,
+                SendOutcome::NotSent { error, .. }
+                    if error.contains("535") || error.to_ascii_lowercase().contains("auth")
+            );
+            if !is_auth_rejection {
                 return match self
                     .resend
                     .send_email_api(&api_key, &from, entry, attachments)
@@ -195,12 +212,18 @@ impl MailDispatcher for DefaultMailDispatcher {
             return smtp_outcome;
         }
 
-        let auth = match account.auth_mode {
+        let (smtp_auth, imap_auth) = match account.auth_mode {
             AuthMode::OAuth2Pkce => match self.oauth.get_valid_access_token(&account.id).await {
-                Ok(access_token) => SmtpAuth::XOAuth2 {
-                    email: account.email.clone(),
-                    access_token,
-                },
+                Ok(access_token) => (
+                    SmtpAuth::XOAuth2 {
+                        email: account.email.clone(),
+                        access_token: access_token.clone(),
+                    },
+                    ImapAuth::XOAuth2 {
+                        email: account.email.clone(),
+                        access_token,
+                    },
+                ),
                 Err(e) => {
                     return SendOutcome::NotSent {
                         error: e.to_string(),
@@ -213,10 +236,16 @@ impl MailDispatcher for DefaultMailDispatcher {
                 .get_secret(&SecretScope::MailPassword, &account.id)
                 .await
             {
-                Ok(Some(password)) => SmtpAuth::Password {
-                    username: account.username.clone(),
-                    password,
-                },
+                Ok(Some(password)) => (
+                    SmtpAuth::Password {
+                        username: account.username.clone(),
+                        password: password.clone(),
+                    },
+                    ImapAuth::Password {
+                        username: account.username.clone(),
+                        password,
+                    },
+                ),
                 Ok(None) => {
                     return SendOutcome::NotSent {
                         error: "missing mail account password in SecretVault".to_string(),
@@ -232,17 +261,52 @@ impl MailDispatcher for DefaultMailDispatcher {
             },
         };
 
-        self.smtp
-            .send_via_smtp(
+        let (outcome, raw_mime) = self
+            .smtp
+            .send_via_smtp_with_mime(
                 &account.smtp_host,
                 account.smtp_port,
                 account.smtp_tls,
-                &auth,
+                &smtp_auth,
                 &from,
                 entry,
                 attachments,
             )
-            .await
+            .await;
+
+        // For providers that do NOT auto-save SMTP sends to the IMAP Sent folder (iCloud, Yahoo,
+        // AOL, Fastmail, Zoho, custom IMAP), best-effort IMAP APPEND the sent message to Sent!
+        if matches!(outcome, SendOutcome::Sent { .. })
+            && !account.provider.preset().auto_saves_sent
+            && !account.imap_host.trim().is_empty()
+            && let Some(mime_bytes) = raw_mime
+        {
+            if let Ok(folders) = self.mail_store.list_folders(Some(&account.id)).await
+                && let Some(sent_folder) = folders
+                    .iter()
+                    .find(|f| f.role == poolb_core::MailboxRole::Sent && f.is_selectable)
+            {
+                let sent_path = sent_folder.path.clone();
+                if let Ok(mut imap) = ImapClient::connect(
+                    &account.imap_host,
+                    account.imap_port,
+                    account.imap_tls,
+                    &imap_auth,
+                )
+                .await
+                {
+                    if let Err(e) = imap
+                        .append_message(&sent_path, Some(r"(\Seen)"), &mime_bytes)
+                        .await
+                    {
+                        tracing::debug!("post-send IMAP APPEND to '{sent_path}' skipped: {e}");
+                    }
+                    let _ = imap.logout().await;
+                }
+            }
+        }
+
+        outcome
     }
 }
 
@@ -298,6 +362,7 @@ impl MailEngine {
             smtp: smtp.clone(),
             graph: Arc::clone(&graph),
             resend: Arc::clone(&resend),
+            mail_store: Arc::clone(&stores.mail),
             vault: Arc::clone(&vault),
             oauth: oauth.clone(),
         });
@@ -473,15 +538,17 @@ impl MailEngine {
         } else {
             detected.smtp_port
         };
+        let resolved_imap_port = req.imap_port.unwrap_or(detected.imap_port);
+        let default_imap_tls = match resolved_imap_port {
+            143 => poolb_core::TlsMode::StartTls,
+            993 => poolb_core::TlsMode::ImplicitTls,
+            _ => detected.imap_tls,
+        };
         let resolved_smtp_port = req.smtp_port.unwrap_or(default_smtp_port);
-        let default_smtp_tls = if is_resend {
-            if matches!(resolved_smtp_port, 587 | 2587) {
-                poolb_core::TlsMode::StartTls
-            } else {
-                poolb_core::TlsMode::ImplicitTls
-            }
-        } else {
-            detected.smtp_tls
+        let default_smtp_tls = match resolved_smtp_port {
+            587 | 2587 => poolb_core::TlsMode::StartTls,
+            465 => poolb_core::TlsMode::ImplicitTls,
+            _ => detected.smtp_tls,
         };
 
         let account = if let Some(mut prev) = existing {
@@ -507,6 +574,9 @@ impl MailEngine {
             }
             if let Some(p) = req.imap_port {
                 prev.imap_port = p;
+                if req.imap_tls.is_none() {
+                    prev.imap_tls = default_imap_tls;
+                }
             }
             if let Some(t) = req.imap_tls {
                 prev.imap_tls = t;
@@ -518,6 +588,9 @@ impl MailEngine {
             }
             if let Some(p) = req.smtp_port {
                 prev.smtp_port = p;
+                if req.smtp_tls.is_none() {
+                    prev.smtp_tls = default_smtp_tls;
+                }
             }
             if let Some(t) = req.smtp_tls {
                 prev.smtp_tls = t;
@@ -563,8 +636,8 @@ impl MailEngine {
                 } else {
                     req.imap_host.clone().unwrap_or(detected.imap_host)
                 },
-                imap_port: req.imap_port.unwrap_or(detected.imap_port),
-                imap_tls: req.imap_tls.unwrap_or(detected.imap_tls),
+                imap_port: resolved_imap_port,
+                imap_tls: req.imap_tls.unwrap_or(default_imap_tls),
                 smtp_host: req
                     .smtp_host
                     .clone()

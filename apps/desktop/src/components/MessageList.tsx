@@ -600,6 +600,9 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
                           bcc: draft.bcc,
                           subject: draft.subject,
                           body: draft.plainBody,
+                          inReplyTo: draft.inReplyTo,
+                          references: draft.references,
+                          attachments: draft.attachments,
                           signatureId: draft.signatureId,
                           replyToMessageId: draft.replyToMessageId ?? undefined,
                           replyMode: draft.replyMode ?? undefined,
@@ -632,6 +635,9 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
                     bcc: draft.bcc,
                     subject: draft.subject,
                     body: draft.plainBody,
+                    inReplyTo: draft.inReplyTo,
+                    references: draft.references,
+                    attachments: draft.attachments,
                     signatureId: draft.signatureId,
                     replyToMessageId: draft.replyToMessageId ?? undefined,
                     replyMode: draft.replyMode ?? undefined,
@@ -648,6 +654,9 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
                       bcc: draft.bcc,
                       subject: draft.subject,
                       body: draft.plainBody,
+                      inReplyTo: draft.inReplyTo,
+                      references: draft.references,
+                      attachments: draft.attachments,
                       signatureId: draft.signatureId,
                       replyToMessageId: draft.replyToMessageId ?? undefined,
                       replyMode: draft.replyMode ?? undefined,
@@ -1172,7 +1181,15 @@ export const MessageList: React.FC<MessageListProps> = ({ width, wideMode = fals
               );
             })}
           </div>
-          {threadsNextCursor && (
+          {(threadsNextCursor ||
+            (!filters.searchQuery.trim() &&
+              !activeLabelKey &&
+              folders.some(
+                (f) =>
+                  (activeFolderId ? f.id === activeFolderId : f.role === activeMailboxRole) &&
+                  (!activeAccountId || f.accountId === activeAccountId) &&
+                  f.totalCount > threads.length
+              ))) && (
             <div className="flex justify-center py-2.5">
               <button
                 type="button"

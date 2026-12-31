@@ -362,23 +362,47 @@ impl SmtpSender {
         entry: &OutboxEntry,
         attachments: &[OutgoingAttachment],
     ) -> SendOutcome {
+        self.send_via_smtp_with_mime(host, port, tls_mode, auth, from, entry, attachments)
+            .await
+            .0
+    }
+
+    /// Sends an email via SMTP and also returns the assembled RFC 5322 bytes on success so
+    /// non-auto-saving IMAP providers can `IMAP APPEND` the exact sent message to `Sent`.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn send_via_smtp_with_mime(
+        &self,
+        host: &str,
+        port: u16,
+        tls_mode: TlsMode,
+        auth: &SmtpAuth,
+        from: &EmailAddress,
+        entry: &OutboxEntry,
+        attachments: &[OutgoingAttachment],
+    ) -> (SendOutcome, Option<Vec<u8>>) {
         let (rfc_msg_id, raw_mime) = match Self::build_rfc5322_message(from, entry, attachments) {
             Ok(pair) => pair,
             Err(e) => {
-                return SendOutcome::NotSent {
-                    error: e.to_string(),
-                    retryable: false,
-                };
+                return (
+                    SendOutcome::NotSent {
+                        error: e.to_string(),
+                        retryable: false,
+                    },
+                    None,
+                );
             }
         };
 
         let sender_addr = match from.email.parse::<lettre::Address>() {
             Ok(a) => a,
             Err(e) => {
-                return SendOutcome::NotSent {
-                    error: format!("invalid sender address '{}': {e}", from.email),
-                    retryable: false,
-                };
+                return (
+                    SendOutcome::NotSent {
+                        error: format!("invalid sender address '{}': {e}", from.email),
+                        retryable: false,
+                    },
+                    None,
+                );
             }
         };
 
@@ -387,45 +411,60 @@ impl SmtpSender {
             match r.email.parse::<lettre::Address>() {
                 Ok(a) => recipients.push(a),
                 Err(e) => {
-                    return SendOutcome::NotSent {
-                        error: format!("invalid recipient address '{}': {e}", r.email),
-                        retryable: false,
-                    };
+                    return (
+                        SendOutcome::NotSent {
+                            error: format!("invalid recipient address '{}': {e}", r.email),
+                            retryable: false,
+                        },
+                        None,
+                    );
                 }
             }
         }
         if recipients.is_empty() {
-            return SendOutcome::NotSent {
-                error: "cannot send email with zero recipients".to_string(),
-                retryable: false,
-            };
+            return (
+                SendOutcome::NotSent {
+                    error: "cannot send email with zero recipients".to_string(),
+                    retryable: false,
+                },
+                None,
+            );
         }
 
         let envelope = match Envelope::new(Some(sender_addr), recipients) {
             Ok(env) => env,
             Err(e) => {
-                return SendOutcome::NotSent {
-                    error: format!("invalid SMTP envelope: {e}"),
-                    retryable: false,
-                };
+                return (
+                    SendOutcome::NotSent {
+                        error: format!("invalid SMTP envelope: {e}"),
+                        retryable: false,
+                    },
+                    None,
+                );
             }
         };
 
         let transport = match Self::build_transport(host, port, tls_mode, auth) {
             Ok(t) => t,
             Err(e) => {
-                return SendOutcome::NotSent {
-                    error: e.to_string(),
-                    retryable: true,
-                };
+                return (
+                    SendOutcome::NotSent {
+                        error: e.to_string(),
+                        retryable: true,
+                    },
+                    None,
+                );
             }
         };
 
         match transport.send_raw(&envelope, &raw_mime).await {
-            Ok(_) => SendOutcome::Sent {
-                rfc_message_id: rfc_msg_id,
-            },
-            Err(err) => classify_smtp_error(err, rfc_msg_id),
+            Ok(_) => (
+                SendOutcome::Sent {
+                    rfc_message_id: rfc_msg_id,
+                },
+                Some(raw_mime),
+            ),
+            Err(err) => (classify_smtp_error(err, rfc_msg_id), None),
         }
     }
 }
@@ -763,9 +802,37 @@ impl OutboxWorker {
         Ok(processed)
     }
 
+    /// Recovers any stale `Sending` entries left behind by a hard crash/power loss by moving
+    /// them to `MaybeSent` (never auto-retrying ambiguously transmitted mail!).
+    pub async fn recover_crashed_sending(&self) -> PoolbResult<u32> {
+        let all = self.mail_store.list_outbox().await?;
+        let now = now_ms();
+        let mut recovered = 0u32;
+        for mut entry in all {
+            if entry.status == OutboxStatus::Sending {
+                warn!(outbox_id = %entry.id, "Recovering interrupted Outbox Sending entry as MaybeSent");
+                entry.status = OutboxStatus::MaybeSent;
+                entry.failure_reason = Some(
+                    "App closed while sending this message. Check your Sent folder before retrying."
+                        .to_string(),
+                );
+                entry.updated_at = now;
+                self.mail_store.upsert_outbox_entry(&entry).await?;
+                self.events.emit(AppEvent::OutboxUpdated {
+                    entry: Box::new(entry),
+                });
+                recovered = recovered.saturating_add(1);
+            }
+        }
+        Ok(recovered)
+    }
+
     /// Runs the 1-second outbox tick loop until `cancel` triggers, then performs a graceful
     /// shutdown flush (up to 15s) for any ready unscheduled sends.
     pub async fn run(self: Arc<Self>, cancel: CancellationToken) {
+        if let Err(e) = self.recover_crashed_sending().await {
+            warn!(error = %e, "OutboxWorker startup crash recovery failed");
+        }
         let mut interval = tokio::time::interval(Duration::from_secs(1));
         loop {
             tokio::select! {

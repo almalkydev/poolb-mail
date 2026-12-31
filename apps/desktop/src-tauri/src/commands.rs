@@ -140,11 +140,12 @@ pub async fn add_account(state: S<'_>, request: AddAccountRequest) -> CmdResult<
     state.bus.emit(AppEvent::FoldersChanged {
         account_id: account.id.clone(),
     });
-    // Immediately kick off progressive mail sync on first login so the user never has to sync manually.
+    // Immediately kick off progressive mail sync & start real-time IMAP IDLE push on first login.
     let sync_state = Arc::clone(&state);
     let sync_account_id = account.id.clone();
     tauri::async_runtime::spawn(async move {
-        crate::sync::sync_accounts(sync_state, Some(sync_account_id)).await;
+        crate::sync::sync_accounts(Arc::clone(&sync_state), Some(sync_account_id)).await;
+        crate::sync::reconcile_idle_watchers(sync_state).await;
     });
     Ok(account)
 }
@@ -152,6 +153,10 @@ pub async fn add_account(state: S<'_>, request: AddAccountRequest) -> CmdResult<
 #[tauri::command]
 pub async fn update_account(state: S<'_>, account: MailAccount) -> CmdResult<MailAccount> {
     state.db.upsert_account(&account).await?;
+    let idle_state = Arc::clone(&state);
+    tauri::async_runtime::spawn(async move {
+        crate::sync::reconcile_idle_watchers(idle_state).await;
+    });
     Ok(state
         .db
         .get_account(&account.id)
@@ -173,6 +178,10 @@ pub async fn remove_account(state: S<'_>, account_id: String) -> CmdResult<()> {
     state.bus.emit(AppEvent::FoldersChanged {
         account_id: account_id.clone(),
     });
+    let idle_state = Arc::clone(&state);
+    tauri::async_runtime::spawn(async move {
+        crate::sync::reconcile_idle_watchers(idle_state).await;
+    });
     Ok(())
 }
 
@@ -191,19 +200,21 @@ pub async fn test_account_connection(
     }
     let detected = state.mail.detect_provider(&request.email).await;
     let is_resend = request.provider == MailProvider::Resend;
+    let resolved_imap_port = request.imap_port.unwrap_or(detected.imap_port);
+    let default_imap_tls = match resolved_imap_port {
+        143 => TlsMode::StartTls,
+        993 => TlsMode::ImplicitTls,
+        _ => detected.imap_tls,
+    };
     let resolved_smtp_port = request.smtp_port.unwrap_or(if is_resend {
         poolb_mail::RESEND_SMTP_PORT
     } else {
         detected.smtp_port
     });
-    let default_smtp_tls = if is_resend {
-        if matches!(resolved_smtp_port, 587 | 2587) {
-            TlsMode::StartTls
-        } else {
-            TlsMode::ImplicitTls
-        }
-    } else {
-        detected.smtp_tls
+    let default_smtp_tls = match resolved_smtp_port {
+        587 | 2587 => TlsMode::StartTls,
+        465 => TlsMode::ImplicitTls,
+        _ => detected.smtp_tls,
     };
     let account = MailAccount {
         id: new_id(),
@@ -232,8 +243,8 @@ pub async fn test_account_connection(
         } else {
             request.imap_host.clone().unwrap_or(detected.imap_host)
         },
-        imap_port: request.imap_port.unwrap_or(detected.imap_port),
-        imap_tls: request.imap_tls.unwrap_or(detected.imap_tls),
+        imap_port: resolved_imap_port,
+        imap_tls: request.imap_tls.unwrap_or(default_imap_tls),
         smtp_host: request
             .smtp_host
             .clone()
@@ -473,7 +484,27 @@ pub async fn open_external_url(url: String) -> CmdResult<()> {
 #[tauri::command]
 pub async fn sync_account(state: S<'_>, account_id: Option<String>) -> CmdResult<()> {
     sync::sync_accounts(Arc::clone(&state), account_id).await;
+    sync::reconcile_idle_watchers(Arc::clone(&state)).await;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn fetch_older_messages(
+    state: S<'_>,
+    account_id: Option<String>,
+    folder_id: Option<String>,
+    mailbox_role: Option<MailboxRole>,
+    count: Option<u32>,
+) -> CmdResult<Value> {
+    let (fetched, has_more) = sync::fetch_older_folder_messages(
+        Arc::clone(&state),
+        account_id,
+        folder_id,
+        mailbox_role,
+        count.unwrap_or(50) as usize,
+    )
+    .await?;
+    Ok(json!({ "fetched": fetched, "hasMore": has_more }))
 }
 
 #[tauri::command]
@@ -1022,7 +1053,29 @@ pub async fn mail_batch_action(
     state: S<'_>,
     request: MailBatchActionRequest,
 ) -> CmdResult<MailBatchActionResponse> {
-    Ok(apply_batch_action(&state, &request).await?)
+    let ids = resolve_message_ids(&state, &request.thread_ids, &request.message_ids).await?;
+    let mut pre_messages = Vec::with_capacity(ids.len());
+    for id in &ids {
+        if let Ok(Some(m)) = state.db.get_message(id).await {
+            pre_messages.push(m);
+        }
+    }
+    let res = apply_batch_action(&state, &request).await?;
+    if !pre_messages.is_empty() {
+        let remote_state = Arc::clone(&state);
+        let action = request.action;
+        let target_folder = request.target_folder_id.clone();
+        tauri::async_runtime::spawn(async move {
+            crate::sync::mirror_remote_batch_action(
+                remote_state,
+                action,
+                pre_messages,
+                target_folder,
+            )
+            .await;
+        });
+    }
+    Ok(res)
 }
 
 #[tauri::command]
@@ -1031,10 +1084,53 @@ pub async fn mail_mark_all_read(
     account_id: Option<String>,
     folder_id: Option<String>,
 ) -> CmdResult<MailBatchActionResponse> {
+    // Capture unread messages before updating SQLite so we can mirror \Seen to IMAP/Graph/Resend.
+    let mut unread_to_mirror: Vec<Message> = Vec::new();
+    if let Ok(page) = state
+        .db
+        .list_threads(&ThreadListQuery {
+            account_ids: account_id.clone().map(|id| vec![id]),
+            folder_id: folder_id.clone(),
+            unread_only: true,
+            limit: 200,
+            ..ThreadListQuery::default()
+        })
+        .await
+    {
+        for thr in page.items {
+            if let Ok(msgs) = state.db.get_thread_messages(&thr.id).await {
+                for m in msgs {
+                    if !m.is_read {
+                        unread_to_mirror.push(m);
+                        if unread_to_mirror.len() >= 500 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if unread_to_mirror.len() >= 500 {
+                break;
+            }
+        }
+    }
+
     let (affected_count, affected_accounts) = state
         .db
         .mark_all_read(account_id.as_deref(), folder_id.as_deref())
         .await?;
+
+    if !unread_to_mirror.is_empty() {
+        let remote_state = Arc::clone(&state);
+        tauri::async_runtime::spawn(async move {
+            crate::sync::mirror_remote_batch_action(
+                remote_state,
+                MailBatchActionKind::MarkRead,
+                unread_to_mirror,
+                None,
+            )
+            .await;
+        });
+    }
 
     for aid in &affected_accounts {
         state.bus.emit(AppEvent::FoldersChanged {
@@ -1200,6 +1296,62 @@ pub async fn delete_draft(state: S<'_>, draft_id: String) -> CmdResult<()> {
 }
 
 #[tauri::command]
+pub async fn stage_outgoing_attachment(
+    state: S<'_>,
+    filename: String,
+    content_type: String,
+    data_base64: String,
+) -> CmdResult<Value> {
+    use base64::Engine as _;
+    let clean_name = filename
+        .trim()
+        .replace(['/', '\\', '\0', '\r', '\n'], "_");
+    if clean_name.is_empty() {
+        return Err(PoolbError::InvalidInput("Attachment filename cannot be empty".into()).into());
+    }
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.trim())
+        .map_err(|e| PoolbError::InvalidInput(format!("Invalid attachment encoding: {e}")))?;
+    if bytes.len() as u64 > poolb_mail::smtp::MAX_OUTGOING_ATTACHMENT_BYTES {
+        return Err(PoolbError::InvalidInput("Attachment exceeds 25 MiB limit".into()).into());
+    }
+    let mime = if content_type.trim().is_empty() {
+        "application/octet-stream"
+    } else {
+        content_type.trim()
+    };
+    let blob_hash = state.db.cas().put_with_mime(&bytes, mime)?;
+    Ok(json!({
+        "blobHash": blob_hash,
+        "filename": clean_name,
+        "contentType": mime,
+        "sizeBytes": bytes.len(),
+    }))
+}
+
+#[tauri::command]
+pub async fn read_attachment_blob(
+    state: S<'_>,
+    blob_hash: String,
+    filename: String,
+    content_type: Option<String>,
+) -> CmdResult<Value> {
+    use base64::Engine as _;
+    let bytes = state
+        .db
+        .cas()
+        .get(blob_hash.trim())?
+        .ok_or_else(|| PoolbError::NotFound("Attachment file is not cached locally yet".into()))?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(json!({
+        "filename": filename,
+        "contentType": content_type.unwrap_or_else(|| "application/octet-stream".to_string()),
+        "sizeBytes": bytes.len(),
+        "dataBase64": b64,
+    }))
+}
+
+#[tauri::command]
 pub async fn send_message(
     state: S<'_>,
     request: SendMessageRequest,
@@ -1214,7 +1366,12 @@ pub async fn send_message(
     }
     let entry = state.mail.send_message(&request).await?;
     let undo_available = entry.status == OutboxStatus::PendingUndo;
-    if let Some(draft_id) = &request.draft_id {
+    // Do NOT delete the draft while Undo Send or Scheduled Send is pending; OutboxWorker
+    // automatically deletes `entry.draft_id` once SMTP/Graph/Resend confirms delivery!
+    if !undo_available
+        && entry.status != OutboxStatus::Scheduled
+        && let Some(draft_id) = &request.draft_id
+    {
         let _ = state.db.delete_draft(draft_id).await;
     }
     Ok(SendMessageResponse {
@@ -1226,10 +1383,39 @@ pub async fn send_message(
 #[tauri::command]
 pub async fn cancel_outbox(state: S<'_>, outbox_id: String) -> CmdResult<Option<Draft>> {
     let entry = state.mail.cancel_send(&outbox_id).await?;
-    match entry.draft_id {
-        Some(id) => Ok(state.db.get_draft(&id).await?),
-        None => Ok(None),
+    if let Some(ref id) = entry.draft_id
+        && let Some(existing) = state.db.get_draft(id).await?
+    {
+        return Ok(Some(existing));
     }
+    // Synthesize a Draft from the cancelled OutboxEntry so Undo Send ALWAYS reopens Compose
+    // with the exact recipients, subject, body, threading headers, and attachments intact!
+    let now = now_ms();
+    let reconstructed = Draft {
+        id: entry.draft_id.unwrap_or_else(new_id),
+        account_id: entry.account_id,
+        alias_id: entry.alias_id,
+        from: None,
+        to: entry.to,
+        cc: entry.cc,
+        bcc: entry.bcc,
+        subject: entry.subject,
+        html_body: entry.html_body,
+        plain_body: entry.plain_body,
+        quote_html: None,
+        quote_text: None,
+        in_reply_to: entry.in_reply_to,
+        references: entry.references,
+        reply_to_message_id: entry.answering_message_id,
+        reply_mode: None,
+        attachments: entry.attachments,
+        signature_id: None,
+        remote_uid: None,
+        created_at: entry.created_at,
+        updated_at: now,
+    };
+    let _ = state.db.upsert_draft(&reconstructed).await;
+    Ok(Some(reconstructed))
 }
 
 #[tauri::command]

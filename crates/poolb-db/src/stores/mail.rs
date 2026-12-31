@@ -100,11 +100,43 @@ fn load_attachments_for_messages(
     Ok(map)
 }
 
+fn folder_role_priority(role: &str) -> u8 {
+    match role {
+        "inbox" => 0,
+        "important" | "other" => 1,
+        "archive" | "all" => 2,
+        "sent" => 3,
+        "drafts" => 4,
+        "snoozed" | "scheduled" => 5,
+        "junk" => 6,
+        "trash" => 7,
+        _ => 2,
+    }
+}
+
 fn upsert_single_message_row(
     tx: &Transaction<'_>,
     msg: &Message,
     phase1_headers_only: bool,
 ) -> PoolbResult<()> {
+    // Deduplicate IMAP messages (which carry deterministic `imap_*` IDs) against legacy
+    // random-UUID rows by (account_id, folder_id, uid) so re-fetching or overlapping UID
+    // sync windows never creates duplicate message rows, while leaving non-IMAP rows untouched.
+    let existing_by_uid: Option<String> = if msg.uid > 0 && msg.id.starts_with("imap_") {
+        tx.prepare_cached(
+            "SELECT id FROM messages WHERE account_id = ?1 AND folder_id = ?2 AND uid = ?3 LIMIT 1",
+        )
+        .map_err(map_sql_err)?
+        .query_row(params![msg.account_id, msg.folder_id, msg.uid as i64], |row| {
+            row.get(0)
+        })
+        .optional()
+        .map_err(map_sql_err)?
+    } else {
+        None
+    };
+    let effective_id: &str = existing_by_uid.as_deref().unwrap_or(msg.id.as_str());
+
     let references_json = to_json(&msg.references)?;
     let from_json = to_json(&msg.from)?;
     let sender_name = msg.from.name.clone().unwrap_or_default();
@@ -223,7 +255,7 @@ fn upsert_single_message_row(
         .map_err(map_sql_err)?;
 
     stmt.execute(params![
-        msg.id,
+        effective_id,
         msg.thread_id,
         msg.account_id,
         msg.folder_id,
@@ -283,7 +315,7 @@ fn upsert_single_message_row(
         let mut del_att = tx
             .prepare_cached("DELETE FROM attachments WHERE message_id = ?1")
             .map_err(map_sql_err)?;
-        del_att.execute(params![msg.id]).map_err(map_sql_err)?;
+        del_att.execute(params![effective_id]).map_err(map_sql_err)?;
 
         let mut ins_att = tx
             .prepare_cached(
@@ -297,7 +329,7 @@ fn upsert_single_message_row(
             ins_att
                 .execute(params![
                     att.id,
-                    msg.id,
+                    effective_id,
                     att.filename,
                     att.content_type,
                     att.size_bytes as i64,
@@ -315,7 +347,7 @@ fn upsert_single_message_row(
         let mut del_lbl = tx
             .prepare_cached("DELETE FROM message_labels WHERE message_id = ?1")
             .map_err(map_sql_err)?;
-        del_lbl.execute(params![msg.id]).map_err(map_sql_err)?;
+        del_lbl.execute(params![effective_id]).map_err(map_sql_err)?;
 
         let mut ins_lbl = tx
             .prepare_cached(
@@ -323,7 +355,7 @@ fn upsert_single_message_row(
             )
             .map_err(map_sql_err)?;
         for lk in &msg.label_keys {
-            ins_lbl.execute(params![msg.id, lk]).map_err(map_sql_err)?;
+            ins_lbl.execute(params![effective_id, lk]).map_err(map_sql_err)?;
         }
     }
 
@@ -528,6 +560,7 @@ pub(crate) fn recompute_thread_from_db(tx: &Transaction<'_>, thread_id: &str) ->
     struct MsgProjRow {
         account_id: String,
         folder_id: String,
+        folder_role: String,
         thread_key: String,
         from: EmailAddress,
         subject: String,
@@ -549,38 +582,41 @@ pub(crate) fn recompute_thread_from_db(tx: &Transaction<'_>, thread_id: &str) ->
     let rows: Vec<MsgProjRow> = {
         let mut stmt = tx
             .prepare_cached(
-                "SELECT account_id, folder_id, thread_key, from_json, subject, snippet, date,
-                        is_read, is_starred, is_muted, is_answered, is_draft, has_attachments,
-                        calendar_invite_json IS NOT NULL, category, triage_group, ai_summary,
-                        label_keys_json
-                 FROM messages
-                 WHERE thread_id = ?1
-                 ORDER BY date ASC, id ASC",
+                "SELECT m.account_id, m.folder_id, COALESCE(f.role, 'other'), m.thread_key,
+                        m.from_json, m.subject, m.snippet, m.date,
+                        m.is_read, m.is_starred, m.is_muted, m.is_answered, m.is_draft,
+                        m.has_attachments, m.calendar_invite_json IS NOT NULL, m.category,
+                        m.triage_group, m.ai_summary, m.label_keys_json
+                 FROM messages m
+                 LEFT JOIN folders f ON f.id = m.folder_id
+                 WHERE m.thread_id = ?1
+                 ORDER BY m.date ASC, m.id ASC",
             )
             .map_err(map_sql_err)?;
         let iter = stmt
             .query_map(params![thread_id], |row| {
-                let from_json: String = row.get(3)?;
-                let cat_str: String = row.get(14)?;
-                let labels_json: String = row.get(17)?;
+                let from_json: String = row.get(4)?;
+                let cat_str: String = row.get(15)?;
+                let labels_json: String = row.get(18)?;
                 Ok(MsgProjRow {
                     account_id: row.get(0)?,
                     folder_id: row.get(1)?,
-                    thread_key: row.get(2)?,
+                    folder_role: row.get(2)?,
+                    thread_key: row.get(3)?,
                     from: from_json_or_default(&from_json),
-                    subject: row.get(4)?,
-                    snippet: row.get(5)?,
-                    date: row.get(6)?,
-                    is_read: row.get::<_, i64>(7)? != 0,
-                    is_starred: row.get::<_, i64>(8)? != 0,
-                    is_muted: row.get::<_, i64>(9)? != 0,
-                    is_answered: row.get::<_, i64>(10)? != 0,
-                    is_draft: row.get::<_, i64>(11)? != 0,
-                    has_attachments: row.get::<_, i64>(12)? != 0,
-                    has_calendar_invite: row.get::<_, i64>(13)? != 0,
+                    subject: row.get(5)?,
+                    snippet: row.get(6)?,
+                    date: row.get(7)?,
+                    is_read: row.get::<_, i64>(8)? != 0,
+                    is_starred: row.get::<_, i64>(9)? != 0,
+                    is_muted: row.get::<_, i64>(10)? != 0,
+                    is_answered: row.get::<_, i64>(11)? != 0,
+                    is_draft: row.get::<_, i64>(12)? != 0,
+                    has_attachments: row.get::<_, i64>(13)? != 0,
+                    has_calendar_invite: row.get::<_, i64>(14)? != 0,
                     category: db_to_enum::<MailCategory>(&cat_str),
-                    triage_group: row.get(15)?,
-                    ai_summary: row.get(16)?,
+                    triage_group: row.get(16)?,
+                    ai_summary: row.get(17)?,
                     label_keys: from_json_or_default(&labels_json),
                 })
             })
@@ -600,6 +636,16 @@ pub(crate) fn recompute_thread_from_db(tx: &Transaction<'_>, thread_id: &str) ->
 
     let first = &rows[0];
     let latest = &rows[rows.len() - 1];
+    // Preserve Inbox visibility when a thread spans Inbox + Sent (e.g. after replying) or
+    // Inbox + Junk/Trash, picking the newest message within the highest-priority folder role.
+    let best_folder_row = rows
+        .iter()
+        .min_by(|a, b| {
+            folder_role_priority(&a.folder_role)
+                .cmp(&folder_role_priority(&b.folder_role))
+                .then_with(|| b.date.cmp(&a.date))
+        })
+        .unwrap_or(latest);
     let mut participants: Vec<EmailAddress> = Vec::new();
     let mut seen_emails: HashSet<String> = HashSet::new();
     let mut unread_count: u32 = 0;
@@ -643,7 +689,7 @@ pub(crate) fn recompute_thread_from_db(tx: &Transaction<'_>, thread_id: &str) ->
     let thread = Thread {
         id: thread_id.to_string(),
         account_id: latest.account_id.clone(),
-        folder_id: latest.folder_id.clone(),
+        folder_id: best_folder_row.folder_id.clone(),
         thread_key: latest.thread_key.clone(),
         subject: latest.subject.clone(),
         snippet: latest.snippet.clone(),
@@ -681,7 +727,7 @@ fn recompute_folder_and_account_counts(
         let mut stmt = tx
             .prepare_cached(
                 "UPDATE folders
-                 SET total_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1),
+                 SET total_count = MAX(total_count, (SELECT COUNT(*) FROM messages WHERE folder_id = ?1)),
                      unread_count = (SELECT COUNT(*) FROM messages WHERE folder_id = ?1 AND is_read = 0)
                  WHERE id = ?1",
             )
@@ -989,7 +1035,14 @@ impl MailStore for PoolbDb {
                     match role {
                         MailboxRole::Flagged => {
                             join_folders = true;
-                            where_parts.push("t.is_starred = 1 AND f.role <> 'trash'".to_string());
+                            where_parts.push(
+                                "(t.is_starred = 1 OR f.role = 'flagged') AND f.role <> 'trash'"
+                                    .to_string(),
+                            );
+                        }
+                        MailboxRole::Archive => {
+                            join_folders = true;
+                            where_parts.push("f.role IN ('archive', 'all')".to_string());
                         }
                         MailboxRole::Snoozed => {
                             join_folders = true;
@@ -1001,6 +1054,13 @@ impl MailStore for PoolbDb {
                         MailboxRole::All => {
                             join_folders = true;
                             where_parts.push("f.role NOT IN ('trash', 'junk')".to_string());
+                        }
+                        MailboxRole::Sent => {
+                            join_folders = true;
+                            where_parts.push(
+                                "(f.role = 'sent' OR EXISTS (SELECT 1 FROM messages ms JOIN folders mf ON mf.id = ms.folder_id WHERE ms.thread_id = t.id AND mf.role = 'sent')) AND f.role <> 'trash'"
+                                    .to_string(),
+                            );
                         }
                         MailboxRole::WaitingForReply => {
                             where_parts.push(
@@ -2760,6 +2820,141 @@ impl PoolbDb {
                 let mut acc_list: Vec<AccountId> = affected_accounts.into_iter().collect();
                 acc_list.sort();
                 Ok((u32::try_from(updated).unwrap_or(u32::MAX), acc_list))
+            })
+            .await
+    }
+
+    /// Returns `(min_uid, max_uid, local_msg_count)` for messages with `uid > 0` in a folder.
+    pub async fn folder_uid_bounds(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+    ) -> PoolbResult<(Option<u32>, Option<u32>, u32)> {
+        let aid = account_id.to_string();
+        let fid = folder_id.to_string();
+        self.engine
+            .read(move |conn| {
+                let (min_u, max_u, cnt): (Option<i64>, Option<i64>, i64) = conn
+                    .query_row(
+                        "SELECT MIN(CASE WHEN uid > 0 THEN uid END), MAX(CASE WHEN uid > 0 THEN uid END), COUNT(*)
+                         FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+                        params![aid, fid],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .map_err(map_sql_err)?;
+                Ok((
+                    min_u.and_then(|v| u32::try_from(v).ok()),
+                    max_u.and_then(|v| u32::try_from(v).ok()),
+                    u32::try_from(cnt.max(0)).unwrap_or(u32::MAX),
+                ))
+            })
+            .await
+    }
+
+    /// Applies lightweight `CONDSTORE` flag updates (`(uid, is_read, is_starred, is_answered)`)
+    /// to messages already stored locally in `(account_id, folder_id)`. Returns affected thread IDs.
+    pub async fn apply_imap_flag_updates(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+        updates: &[(u32, bool, bool, bool)],
+    ) -> PoolbResult<Vec<ThreadId>> {
+        if updates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let aid = account_id.to_string();
+        let fid = folder_id.to_string();
+        let list = updates.to_vec();
+        self.engine
+            .write_interactive(move |conn| {
+                let tx = conn.transaction().map_err(map_sql_err)?;
+                let mut affected_threads: HashSet<ThreadId> = HashSet::new();
+                {
+                    let mut sel = tx
+                        .prepare_cached(
+                            "SELECT id, thread_id FROM messages WHERE account_id = ?1 AND folder_id = ?2 AND uid = ?3",
+                        )
+                        .map_err(map_sql_err)?;
+                    let mut upd = tx
+                        .prepare_cached(
+                            "UPDATE messages SET is_read = ?2, is_starred = ?3, is_answered = ?4 WHERE id = ?1",
+                        )
+                        .map_err(map_sql_err)?;
+                    for (uid, is_read, is_starred, is_answered) in &list {
+                        let rows = sel
+                            .query_map(params![aid, fid, i64::from(*uid)], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })
+                            .map_err(map_sql_err)?;
+                        for item in rows {
+                            let (mid, tid) = item.map_err(map_sql_err)?;
+                            upd.execute(params![
+                                mid,
+                                i64::from(*is_read),
+                                i64::from(*is_starred),
+                                i64::from(*is_answered)
+                            ])
+                            .map_err(map_sql_err)?;
+                            affected_threads.insert(tid);
+                        }
+                    }
+                }
+                for tid in &affected_threads {
+                    recompute_thread_from_db(&tx, tid)?;
+                }
+                if !affected_threads.is_empty() {
+                    let mut fset = HashSet::new();
+                    fset.insert(fid.clone());
+                    let mut aset = HashSet::new();
+                    aset.insert(aid.clone());
+                    recompute_folder_and_account_counts(&tx, &fset, &aset)?;
+                }
+                tx.commit().map_err(map_sql_err)?;
+                Ok(affected_threads.into_iter().collect())
+            })
+            .await
+    }
+
+    /// Removes all locally cached messages belonging to a folder (used on IMAP `UIDVALIDITY` reset).
+    pub async fn clear_folder_messages(
+        &self,
+        account_id: &str,
+        folder_id: &str,
+    ) -> PoolbResult<()> {
+        let aid = account_id.to_string();
+        let fid = folder_id.to_string();
+        self.engine
+            .write_interactive(move |conn| {
+                let tx = conn.transaction().map_err(map_sql_err)?;
+                let mut affected_threads: HashSet<ThreadId> = HashSet::new();
+                {
+                    let mut sel = tx
+                        .prepare_cached(
+                            "SELECT DISTINCT thread_id FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+                        )
+                        .map_err(map_sql_err)?;
+                    let rows = sel
+                        .query_map(params![aid, fid], |r| r.get::<_, String>(0))
+                        .map_err(map_sql_err)?;
+                    for item in rows {
+                        affected_threads.insert(item.map_err(map_sql_err)?);
+                    }
+                }
+                tx.execute(
+                    "DELETE FROM messages WHERE account_id = ?1 AND folder_id = ?2",
+                    params![aid, fid],
+                )
+                .map_err(map_sql_err)?;
+                for tid in &affected_threads {
+                    recompute_thread_from_db(&tx, tid)?;
+                }
+                let mut fset = HashSet::new();
+                fset.insert(fid.clone());
+                let mut aset = HashSet::new();
+                aset.insert(aid.clone());
+                recompute_folder_and_account_counts(&tx, &fset, &aset)?;
+                tx.commit().map_err(map_sql_err)?;
+                Ok(())
             })
             .await
     }

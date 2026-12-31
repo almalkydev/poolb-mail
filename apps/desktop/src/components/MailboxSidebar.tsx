@@ -336,11 +336,26 @@ export const MailboxSidebar: React.FC<MailboxSidebarProps> = ({ width }) => {
                       </span>
                       <span className="truncate">{acc.email}</span>
                     </span>
-                    {acc.unreadCount > 0 && (
-                      <span className="ml-1.5 text-[11px] font-semibold tabular-nums text-[var(--text-secondary)]">
-                        {acc.unreadCount}
-                      </span>
-                    )}
+                    <span className="ml-1.5 flex items-center gap-1 shrink-0">
+                      {(acc.syncState.status === "auth_error" ||
+                        acc.syncState.status === "error" ||
+                        acc.syncState.status === "offline") && (
+                        <span
+                          title={
+                            acc.syncState.lastError ??
+                            `Sync issue (${acc.syncState.status}) — right-click to sync or reconnect`
+                          }
+                          className="text-[var(--palette-orange)]"
+                        >
+                          <AlertTriangle size={12} />
+                        </span>
+                      )}
+                      {acc.unreadCount > 0 && (
+                        <span className="text-[11px] font-semibold tabular-nums text-[var(--text-secondary)]">
+                          {acc.unreadCount}
+                        </span>
+                      )}
+                    </span>
                   </button>
                 );
               })}

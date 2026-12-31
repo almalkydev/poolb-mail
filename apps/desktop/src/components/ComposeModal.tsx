@@ -20,21 +20,76 @@ import {
   Undo2,
   X,
 } from "lucide-react";
-import type { Draft, EmailAddress, EmailTemplate, RewriteStyle, SavedSignature } from "../lib/bindings";
+import type {
+  Draft,
+  DraftAttachment,
+  EmailAddress,
+  EmailTemplate,
+  RewriteStyle,
+  SavedSignature,
+} from "../lib/bindings";
 import { useAppStore } from "../stores/useAppStore";
 import { cn } from "../lib/cn";
 import { extractErrorMessage, transport } from "../lib/transport";
 import { SparkleIcon } from "./BrandMark";
 import { PoolbSelect } from "./PoolbInputs";
 
-const EMOJIS = [
-  "😀","😃","😄","😁","😆","😅","😂","🤣","😊",
-  "😇","🙂","😉","😍","🥰","😘","😎","🤩","🥳",
-  "🤔","🤨","😐","😴","🤯","😬","😅","🙏","👍",
-  "👎","👏","🙌","🤝","🔥","✨","🚀","🎉","💡",
-  "❤️","💙","💜","💚","✅","⚡","📌","📎","📅",
-  "☕","🍵","🍕","🌍","🏠","💻","🔒","🛡️","📝",
+const EMOJIS: Array<{ ch: string; kw: string }> = [
+  { ch: "😀", kw: "grin smile happy" }, { ch: "😃", kw: "smile happy joy" }, { ch: "😄", kw: "smile laugh" },
+  { ch: "😁", kw: "grin teeth" }, { ch: "😆", kw: "laugh lol" }, { ch: "😅", kw: "sweat nervous smile" },
+  { ch: "😂", kw: "joy tears laugh lol" }, { ch: "🤣", kw: "rofl laugh" }, { ch: "😊", kw: "blush warm smile" },
+  { ch: "😇", kw: "angel halo" }, { ch: "🙂", kw: "slight smile" }, { ch: "😉", kw: "wink" },
+  { ch: "😍", kw: "heart eyes love" }, { ch: "🥰", kw: "love hearts" }, { ch: "😘", kw: "kiss" },
+  { ch: "😎", kw: "cool sunglasses" }, { ch: "🤩", kw: "star struck" }, { ch: "🥳", kw: "party celebrate" },
+  { ch: "🤔", kw: "think hmm" }, { ch: "🤨", kw: "skeptical eyebrow" }, { ch: "😐", kw: "neutral" },
+  { ch: "😴", kw: "sleep tired" }, { ch: "🤯", kw: "mind blown" }, { ch: "😬", kw: "grimace awkward" },
+  { ch: "🙏", kw: "pray thanks please" }, { ch: "👍", kw: "thumbs up ok yes approve" }, { ch: "👎", kw: "thumbs down no" },
+  { ch: "👏", kw: "clap applause" }, { ch: "🙌", kw: "hooray hands celebrate" }, { ch: "🤝", kw: "handshake deal" },
+  { ch: "🔥", kw: "fire lit hot" }, { ch: "✨", kw: "sparkles magic shine" }, { ch: "🚀", kw: "rocket launch ship" },
+  { ch: "🎉", kw: "tada party confetti" }, { ch: "💡", kw: "idea bulb" }, { ch: "❤️", kw: "red heart love" },
+  { ch: "💙", kw: "blue heart" }, { ch: "💜", kw: "purple heart" }, { ch: "💚", kw: "green heart" },
+  { ch: "✅", kw: "check done yes" }, { ch: "⚡", kw: "zap fast lightning" }, { ch: "📌", kw: "pin" },
+  { ch: "📎", kw: "paperclip attach" }, { ch: "📅", kw: "calendar date" }, { ch: "☕", kw: "coffee" },
+  { ch: "🍵", kw: "tea" }, { ch: "🍕", kw: "pizza" }, { ch: "🌍", kw: "earth globe world" },
+  { ch: "🏠", kw: "home house" }, { ch: "💻", kw: "laptop computer code" }, { ch: "🔒", kw: "lock security" },
+  { ch: "🛡️", kw: "shield protect security" }, { ch: "📝", kw: "memo note write" },
 ];
+
+function escapeHtmlText(text: string): string {
+  return text
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function parseRecipientInput(raw: string): EmailAddress[] {
+  return raw
+    .split(/[,;]+/)
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+    .map((part) => {
+      const m = part.match(/^(.*)<([^>]+)>$/);
+      if (m) {
+        const name = m[1].trim().replace(/^"|"$/g, "");
+        return { name: name || null, email: m[2].trim() };
+      }
+      return { name: null, email: part };
+    });
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = typeof reader.result === "string" ? reader.result : "";
+      const comma = result.indexOf(",");
+      resolve(comma >= 0 ? result.slice(comma + 1) : result);
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("Failed reading file"));
+    reader.readAsDataURL(file);
+  });
+}
 
 const COMPOSE_SLASH_COMMANDS = [
   { cmd: "/bullet", label: "Bulleted List", insert: "\n• " },
@@ -94,7 +149,8 @@ export const ComposeModal: React.FC = () => {
   const [templates, setTemplates] = useState<EmailTemplate[]>([]);
   const [signatures, setSignatures] = useState<SavedSignature[]>([]);
   const [selectedSigId, setSelectedSigId] = useState<string | null>(null);
-  const [attachments, setAttachments] = useState<Array<{ id: string; filename: string; sizeBytes: number }>>([]);
+  const [attachments, setAttachments] = useState<DraftAttachment[]>([]);
+  const [attaching, setAttaching] = useState(false);
   const [sending, setSending] = useState(false);
   const [savedLabel, setSavedLabel] = useState("New draft");
 
@@ -142,7 +198,7 @@ export const ComposeModal: React.FC = () => {
     setSubject(init?.subject ?? "");
     setBody(init?.body ?? "");
     setPrevBody(null);
-    setAttachments([]);
+    setAttachments(init?.attachments ?? []);
     setShowAiBar(false);
     setAiBusy(false);
     setAiStatusText(null);
@@ -165,12 +221,9 @@ export const ComposeModal: React.FC = () => {
   }, [open, init, accounts, settings.composing.defaultAccountId]);
 
   const buildDraftPayload = (): Draft | null => {
-    const finalTo = [...toList];
-    if (toInput.trim()) finalTo.push({ name: null, email: toInput.trim() });
-    const finalCc = [...ccList];
-    if (ccInput.trim()) finalCc.push({ name: null, email: ccInput.trim() });
-    const finalBcc = [...bccList];
-    if (bccInput.trim()) finalBcc.push({ name: null, email: bccInput.trim() });
+    const finalTo = [...toList, ...parseRecipientInput(toInput)];
+    const finalCc = [...ccList, ...parseRecipientInput(ccInput)];
+    const finalBcc = [...bccList, ...parseRecipientInput(bccInput)];
 
     const hasContent =
       finalTo.length > 0 ||
@@ -199,27 +252,16 @@ export const ComposeModal: React.FC = () => {
       bcc: finalBcc,
       subject,
       htmlBody: body.trim()
-        ? `<p>${body
-            .replace(/&/g, "&amp;")
-            .replace(/</g, "&lt;")
-            .replace(/>/g, "&gt;")
-            .replace(/\n/g, "<br/>")}</p>`
+        ? `<p>${escapeHtmlText(body).replace(/\n/g, "<br/>")}</p>`
         : "",
       plainBody: body,
       quoteHtml: null,
       quoteText: null,
-      inReplyTo: null,
-      references: [],
+      inReplyTo: init?.inReplyTo ?? null,
+      references: init?.references ?? [],
       replyToMessageId: init?.replyToMessageId ?? null,
       replyMode: init?.replyMode ?? null,
-      attachments: attachments.map((a) => ({
-        id: a.id,
-        filename: a.filename,
-        contentType: "application/octet-stream",
-        sizeBytes: a.sizeBytes,
-        filePath: null,
-        blobHash: null,
-      })),
+      attachments,
       signatureId: selectedSigId,
       remoteUid: null,
       createdAt: createdAtRef.current,
@@ -356,9 +398,9 @@ export const ComposeModal: React.FC = () => {
     setter: React.Dispatch<React.SetStateAction<EmailAddress[]>>,
     clearInput: () => void
   ) => {
-    const clean = raw.trim().replace(/,$/, "");
-    if (!clean) return;
-    setter((prev) => [...prev, { name: null, email: clean }]);
+    const parsed = parseRecipientInput(raw);
+    if (parsed.length === 0) return;
+    setter((prev) => [...prev, ...parsed]);
     clearInput();
   };
 
@@ -455,8 +497,18 @@ export const ComposeModal: React.FC = () => {
   };
 
   const handleSend = async (scheduledAt: number | null = null) => {
-    const finalTo = [...toList];
-    if (toInput.trim()) finalTo.push({ name: null, email: toInput.trim() });
+    if (attaching) {
+      pushToast({
+        label: "Wait a moment — attachments are still loading…",
+        kind: "send",
+        undoToken: null,
+        expiresAt: Date.now() + 2500,
+      });
+      return;
+    }
+    const finalTo = [...toList, ...parseRecipientInput(toInput)];
+    const finalCc = [...ccList, ...parseRecipientInput(ccInput)];
+    const finalBcc = [...bccList, ...parseRecipientInput(bccInput)];
     if (finalTo.length === 0) {
       pushToast({
         label: "Add at least one recipient before sending.",
@@ -491,29 +543,22 @@ export const ComposeModal: React.FC = () => {
       const sig = signatures.find((s) => s.id === selectedSigId);
       const sep = settings.composing.signatureSeparatorDashes ? "\n\n-- \n" : "\n\n";
       const fullPlain = sig ? `${body}${sep}${sig.plainText}` : body;
-      const fullHtml = `<p>${body.replace(/\n/g, "<br/>")}</p>${sig ? `<br/>${sig.html}` : ""}`;
+      const fullHtml = `<p>${escapeHtmlText(body).replace(/\n/g, "<br/>")}</p>${sig ? `<br/>${sig.html}` : ""}`;
 
       await sendMail({
         accountId: accountId || accounts[0]?.id || "acc_work",
         aliasId: null,
         draftId: draftIdRef.current ?? init?.draftId ?? null,
         to: finalTo,
-        cc: ccList,
-        bcc: bccList,
+        cc: finalCc,
+        bcc: finalBcc,
         subject: subject.trim() || "(No Subject)",
         htmlBody: fullHtml,
         plainBody: fullPlain,
-        inReplyTo: null,
-        references: [],
+        inReplyTo: init?.inReplyTo ?? null,
+        references: init?.references ?? [],
         answeringMessageId: init?.replyToMessageId ?? null,
-        attachments: attachments.map((a) => ({
-          id: a.id,
-          filename: a.filename,
-          contentType: "application/octet-stream",
-          sizeBytes: a.sizeBytes,
-          filePath: null,
-          blobHash: null,
-        })),
+        attachments,
         scheduledAt,
         undoDelaySecs: null,
       });
@@ -681,7 +726,7 @@ export const ComposeModal: React.FC = () => {
                   value={ccInput}
                   onChange={(e) => setCcInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && ccInput.trim()) {
+                    if ((e.key === "Enter" || e.key === "," || e.key === "Tab") && ccInput.trim()) {
                       e.preventDefault();
                       commitRecipient(ccInput, setCcList, () => setCcInput(""));
                     }
@@ -704,7 +749,7 @@ export const ComposeModal: React.FC = () => {
                   value={bccInput}
                   onChange={(e) => setBccInput(e.target.value)}
                   onKeyDown={(e) => {
-                    if (e.key === "Enter" && bccInput.trim()) {
+                    if ((e.key === "Enter" || e.key === "," || e.key === "Tab") && bccInput.trim()) {
                       e.preventDefault();
                       commitRecipient(bccInput, setBccList, () => setBccInput(""));
                     }
@@ -807,17 +852,23 @@ export const ComposeModal: React.FC = () => {
                   className="mb-2 h-[28px] w-full rounded-[7px] bg-[var(--surface-input)] px-2.5 text-[12px] focus:outline-none"
                 />
                 <div className="grid max-h-[180px] grid-cols-9 gap-1 overflow-y-auto">
-                  {EMOJIS.map((em, i) => (
+                  {EMOJIS.filter(
+                    (em) =>
+                      !emojiSearch.trim() ||
+                      em.kw.includes(emojiSearch.trim().toLowerCase()) ||
+                      em.ch.includes(emojiSearch.trim())
+                  ).map((em, i) => (
                     <button
                       key={i}
                       type="button"
                       onClick={() => {
-                        setBody((b) => b + em);
+                        setBody((b) => b + em.ch);
                         setShowEmojiPicker(false);
+                        setEmojiSearch("");
                       }}
                       className="flex h-[30px] w-[30px] items-center justify-center rounded-[6px] text-[17px] hover:bg-[var(--fill-hover)]"
                     >
-                      {em}
+                      {em.ch}
                     </button>
                   ))}
                 </div>
@@ -991,16 +1042,51 @@ export const ComposeModal: React.FC = () => {
                 type="file"
                 multiple
                 className="hidden"
-                onChange={(e) => {
+                onChange={async (e) => {
                   const files = Array.from(e.target.files ?? []);
-                  setAttachments((prev) => [
-                    ...prev,
-                    ...files.map((f) => ({
-                      id: `att_${Date.now()}_${f.name}`,
-                      filename: f.name,
-                      sizeBytes: f.size,
-                    })),
-                  ]);
+                  e.target.value = "";
+                  if (files.length === 0) return;
+                  setAttaching(true);
+                  try {
+                    const staged: DraftAttachment[] = [];
+                    for (const f of files) {
+                      if (f.size > 25 * 1024 * 1024) {
+                        pushToast({
+                          label: `"${f.name}" exceeds the 25 MB attachment limit.`,
+                          kind: "send",
+                          undoToken: null,
+                          expiresAt: Date.now() + 4500,
+                        });
+                        continue;
+                      }
+                      const b64 = await fileToBase64(f);
+                      const res = await transport.stageOutgoingAttachment({
+                        filename: f.name,
+                        contentType: f.type || "application/octet-stream",
+                        dataBase64: b64,
+                      });
+                      staged.push({
+                        id: `att_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+                        filename: res.filename,
+                        contentType: res.contentType,
+                        sizeBytes: res.sizeBytes,
+                        filePath: null,
+                        blobHash: res.blobHash,
+                      });
+                    }
+                    if (staged.length > 0) {
+                      setAttachments((prev) => [...prev, ...staged]);
+                    }
+                  } catch (err) {
+                    pushToast({
+                      label: `Attachment error: ${extractErrorMessage(err)}`,
+                      kind: "send",
+                      undoToken: null,
+                      expiresAt: Date.now() + 5000,
+                    });
+                  } finally {
+                    setAttaching(false);
+                  }
                 }}
               />
             </label>

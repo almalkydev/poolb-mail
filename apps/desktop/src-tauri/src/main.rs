@@ -200,6 +200,7 @@ fn run_app(start_in_background: bool) {
             commands::test_account_connection,
             commands::start_oauth,
             commands::sync_account,
+            commands::fetch_older_messages,
             commands::save_workspace,
             commands::delete_workspace,
             commands::list_folders,
@@ -221,6 +222,8 @@ fn run_app(start_in_background: bool) {
             commands::list_drafts,
             commands::save_draft,
             commands::delete_draft,
+            commands::stage_outgoing_attachment,
+            commands::read_attachment_blob,
             commands::send_message,
             commands::cancel_outbox,
             commands::list_signatures,
@@ -324,6 +327,7 @@ fn run_app(start_in_background: bool) {
             }
 
             let emit_handle = handle.clone();
+            let post_send_state = Arc::clone(&state);
             spawn_event_forwarder(Arc::clone(&state.bus), move |events| {
                 for event in events {
                     if let poolb_core::AppEvent::OpenEmailRequested { ref thread_id, .. } = event {
@@ -332,6 +336,16 @@ fn run_app(start_in_background: bool) {
                             "poolb://notch-handoff",
                             serde_json::json!({ "threadId": thread_id }),
                         );
+                    }
+                    if let poolb_core::AppEvent::OutboxUpdated { ref entry } = event
+                        && entry.status == poolb_core::OutboxStatus::Sent
+                    {
+                        let st = Arc::clone(&post_send_state);
+                        let aid = entry.account_id.clone();
+                        tauri::async_runtime::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(1200)).await;
+                            sync::sync_accounts(st, Some(aid)).await;
+                        });
                     }
                     let _ = emit_handle.emit(UI_EVENT_NAME, event);
                 }
@@ -352,11 +366,14 @@ fn run_app(start_in_background: bool) {
                 // saturating network/SQLite/IPC with background IMAP/Graph sync.
                 tokio::time::sleep(std::time::Duration::from_millis(1800)).await;
                 sync::sync_accounts(Arc::clone(&boot_state), None).await;
-                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(90));
+                // Start persistent real-time RFC 2177 IMAP IDLE watchers for Gmail & all IMAP accounts.
+                sync::reconcile_idle_watchers(Arc::clone(&boot_state)).await;
+                let mut ticker = tokio::time::interval(std::time::Duration::from_secs(45));
                 ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
                 ticker.tick().await; // consume initial tick
                 loop {
                     ticker.tick().await;
+                    sync::reconcile_idle_watchers(Arc::clone(&boot_state)).await;
                     sync::sync_accounts(Arc::clone(&boot_state), None).await;
                 }
             });
@@ -411,6 +428,7 @@ fn run_app(start_in_background: bool) {
             }
         }
         RunEvent::Exit => {
+            sync::shutdown_idle_watchers();
             if let Some(state) = handle.try_state::<Arc<AppState>>()
                 && !state.updater.is_applying()
             {

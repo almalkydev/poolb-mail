@@ -84,7 +84,17 @@ impl MimeParser {
             PoolbError::Protocol("failed to parse RFC 5322 MIME message".to_string())
         })?;
 
-        let msg_id: MessageId = new_id();
+        let msg_id: MessageId = if ctx.uid > 0 {
+            format!(
+                "imap_{}",
+                &blake3::hash(
+                    format!("{}:{}:{}", ctx.account_id, ctx.folder_id, ctx.uid).as_bytes()
+                )
+                .to_hex()[..24]
+            )
+        } else {
+            new_id()
+        };
         let headers = extract_headers(&parsed);
 
         let from = parsed

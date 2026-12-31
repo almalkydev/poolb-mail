@@ -1751,6 +1751,9 @@ async fn graph_delta_sync_pagination_ssrf_guard_and_jmap_aliases() {
                 html_body: "<p>Hi</p>".into(),
                 plain_body: "Hi".into(),
                 save_to_sent_items: true,
+                in_reply_to: None,
+                references: vec![],
+                attachments: vec![],
             },
         )
         .await
@@ -2309,6 +2312,195 @@ async fn resend_inboxes_threads_and_messages_api_flow() {
     assert!(!converted.is_read);
     assert!(converted.sanitized_html.as_deref().unwrap_or("").contains("Need help"));
     assert!(!converted.sanitized_html.as_deref().unwrap_or("").contains("<script"));
+
+    srv.abort();
+}
+
+#[tokio::test]
+async fn graph_send_attachments_headers_resend_mutations_and_outbox_crash_recovery() {
+    use axum::routing::{patch, post};
+    use poolb_mail::{GraphMailClient, GraphSendAttachment, GraphSendMailPayload, ResendClient};
+    use std::sync::atomic::AtomicUsize;
+
+    let captured_graph = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let cg_send = Arc::clone(&captured_graph);
+    let cg_patch = Arc::clone(&captured_graph);
+    let resend_patched = Arc::new(AtomicUsize::new(0));
+    let rp_clone = Arc::clone(&resend_patched);
+    let resend_deleted = Arc::new(AtomicUsize::new(0));
+    let rd_clone = Arc::clone(&resend_deleted);
+
+    let app = Router::new()
+        .route(
+            "/me/sendMail",
+            post(move |Json(body): Json<serde_json::Value>| {
+                let cap = Arc::clone(&cg_send);
+                async move {
+                    cap.lock().unwrap().push(body);
+                    StatusCode::ACCEPTED
+                }
+            }),
+        )
+        .route(
+            "/me/messages/msg_graph_1",
+            patch(move |Json(body): Json<serde_json::Value>| {
+                let cap = Arc::clone(&cg_patch);
+                async move {
+                    cap.lock().unwrap().push(body);
+                    StatusCode::OK
+                }
+            }),
+        )
+        .route(
+            "/inboxes/support%40sparkshots.app/threads/thr_99",
+            patch(move || {
+                let cnt = Arc::clone(&rp_clone);
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    Json(serde_json::json!({ "object": "inbox_thread", "id": "thr_99", "read": true, "folder": "archive" }))
+                }
+            })
+            .delete(move || {
+                let cnt = Arc::clone(&rd_clone);
+                async move {
+                    cnt.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::OK
+                }
+            }),
+        );
+
+    let listener = tokio::net::TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let srv = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // 1. Microsoft Graph send_mail includes file attachments + In-Reply-To / References
+    let graph = GraphMailClient::with_base_url(
+        format!("http://127.0.0.1:{}", addr.port()),
+        SsrfPolicy::AllowLoopbackForTesting,
+    );
+    let token = SecretString::from("test_graph_token".to_string());
+    graph
+        .send_mail(
+            &token,
+            &GraphSendMailPayload {
+                to: vec![EmailAddress::new("bob@example.com", Some("Bob".into()))],
+                cc: vec![],
+                bcc: vec![],
+                subject: "Re: Specs".to_string(),
+                html_body: "<p>Attached!</p>".to_string(),
+                plain_body: "Attached!".to_string(),
+                save_to_sent_items: true,
+                in_reply_to: Some("<orig-1@example.com>".to_string()),
+                references: vec!["<orig-1@example.com>".to_string()],
+                attachments: vec![GraphSendAttachment {
+                    filename: "spec.txt".to_string(),
+                    content_type: "text/plain".to_string(),
+                    bytes: b"hello attachment".to_vec(),
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    graph
+        .update_message_flags(&token, "msg_graph_1", Some(true), Some(true))
+        .await
+        .unwrap();
+
+    {
+        let sent_reqs = captured_graph.lock().unwrap();
+        assert_eq!(sent_reqs.len(), 2);
+        let msg_obj = &sent_reqs[0]["message"];
+        assert_eq!(msg_obj["attachments"][0]["name"], "spec.txt");
+        assert_eq!(
+            msg_obj["internetMessageHeaders"][0]["name"],
+            "In-Reply-To"
+        );
+        assert_eq!(sent_reqs[1]["isRead"], true);
+        assert_eq!(sent_reqs[1]["flag"]["flagStatus"], "flagged");
+    }
+
+    // 2. Resend Inbox thread PATCH & DELETE
+    let resend = ResendClient::with_base_url_and_policy(
+        format!("http://127.0.0.1:{}", addr.port()),
+        SsrfPolicy::AllowLoopbackForTesting,
+    );
+    let rkey = SecretString::from("re_mut_test".to_string());
+    resend
+        .update_inbox_thread(&rkey, "support@sparkshots.app", "thr_99", Some(true), Some("archive"))
+        .await
+        .unwrap();
+    resend
+        .delete_inbox_thread(&rkey, "support@sparkshots.app", "thr_99")
+        .await
+        .unwrap();
+    assert_eq!(resend_patched.load(Ordering::SeqCst), 1);
+    assert_eq!(resend_deleted.load(Ordering::SeqCst), 1);
+
+    // 3. Deterministic IMAP message IDs from MimeParser when uid > 0
+    let parser = MimeParser::new();
+    let raw = b"From: alice@example.com\r\nTo: bob@example.com\r\nSubject: Re: Login link\r\nIn-Reply-To: <r1@example.com>\r\n\r\nHere is your magic link.";
+    let ctx = ParseContext {
+        account_id: "acc_1".to_string(),
+        folder_id: "fld_inb".to_string(),
+        uid: 4242,
+        ..ParseContext::default()
+    };
+    let p1 = parser.parse_message(raw, &ctx).unwrap();
+    let p2 = parser.parse_message(raw, &ctx).unwrap();
+    assert_eq!(p1.message.id, p2.message.id);
+    assert!(p1.message.id.starts_with("imap_"));
+    assert_eq!(p1.message.category, MailCategory::Security);
+
+    // 4. Outbox crash recovery transitions interrupted `Sending` -> `MaybeSent`
+    let store = Arc::new(MockStore::default());
+    let mut stuck = OutboxEntry {
+        id: "ob_crashed_1".to_string(),
+        account_id: "acc_1".to_string(),
+        alias_id: None,
+        draft_id: None,
+        status: OutboxStatus::Sending,
+        undo_until: None,
+        scheduled_at: None,
+        send_at: now_ms() - 5000,
+        attempts: 1,
+        last_attempt_at: Some(now_ms() - 5000),
+        failure_reason: None,
+        reopens_compose: false,
+        to: vec![EmailAddress::new("bob@example.com", None)],
+        cc: vec![],
+        bcc: vec![],
+        subject: "Mid-flight".to_string(),
+        html_body: "<p>Hi</p>".to_string(),
+        plain_body: "Hi".to_string(),
+        in_reply_to: None,
+        references: vec![],
+        answering_message_id: None,
+        attachments: vec![],
+        created_at: now_ms() - 5000,
+        updated_at: now_ms() - 5000,
+    };
+    store.upsert_outbox_entry(&stuck).await.unwrap();
+    struct NoopDisp;
+    #[async_trait]
+    impl MailDispatcher for NoopDisp {
+        async fn dispatch(&self, _: &MailAccount, _: &OutboxEntry, _: &[OutgoingAttachment]) -> SendOutcome {
+            SendOutcome::Sent { rfc_message_id: "<x@y>".into() }
+        }
+    }
+    let worker = OutboxWorker::new(
+        store.clone(),
+        store.clone(),
+        Arc::new(InMemoryEventBus::new()),
+        Arc::new(NoopDisp),
+    );
+    let recovered = worker.recover_crashed_sending().await.unwrap();
+    assert_eq!(recovered, 1);
+    stuck = store.get_outbox_entry(&"ob_crashed_1".to_string()).await.unwrap().unwrap();
+    assert_eq!(stuck.status, OutboxStatus::MaybeSent);
 
     srv.abort();
 }

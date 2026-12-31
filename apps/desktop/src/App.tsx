@@ -464,12 +464,78 @@ export const App: React.FC = () => {
         } else if (matches(bindings.reply) && state.activeThread && state.messages.length > 0) {
           e.preventDefault();
           const last = state.messages[state.messages.length - 1];
+          const accEmail = state.accounts
+            .find((a) => a.id === state.activeThread?.accountId)
+            ?.email?.toLowerCase();
+          const to =
+            last.replyTo && last.replyTo.length > 0
+              ? last.replyTo
+              : accEmail && last.from.email.toLowerCase() === accEmail && last.to.length > 0
+                ? last.to
+                : [last.from];
+          const refs = [...last.references, ...(last.rfcMessageId ? [last.rfcMessageId] : [])];
+          const subj = state.activeThread.subject.toLowerCase().startsWith("re:")
+            ? state.activeThread.subject
+            : `Re: ${state.activeThread.subject}`;
           state.openCompose({
             accountId: state.activeThread.accountId,
-            to: [last.from],
-            subject: `Re: ${state.activeThread.subject}`,
+            to,
+            subject: subj,
+            inReplyTo: last.rfcMessageId,
+            references: refs,
             replyToMessageId: last.id,
             replyMode: "reply",
+          });
+        } else if (matches(bindings.reply_all) && state.activeThread && state.messages.length > 0) {
+          e.preventDefault();
+          const last = state.messages[state.messages.length - 1];
+          const accEmail = (
+            state.accounts.find((a) => a.id === state.activeThread?.accountId)?.email ?? ""
+          ).toLowerCase();
+          const seen = new Set<string>();
+          const primary =
+            last.replyTo && last.replyTo.length > 0
+              ? last.replyTo
+              : accEmail && last.from.email.toLowerCase() === accEmail && last.to.length > 0
+                ? last.to
+                : [last.from];
+          const to = primary.filter((r) => {
+            const k = r.email.toLowerCase();
+            if (!k || seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+          const cc = [...last.to, ...last.cc].filter((r) => {
+            const k = r.email.toLowerCase();
+            if (!k || k === accEmail || seen.has(k)) return false;
+            seen.add(k);
+            return true;
+          });
+          const refs = [...last.references, ...(last.rfcMessageId ? [last.rfcMessageId] : [])];
+          const subj = state.activeThread.subject.toLowerCase().startsWith("re:")
+            ? state.activeThread.subject
+            : `Re: ${state.activeThread.subject}`;
+          state.openCompose({
+            accountId: state.activeThread.accountId,
+            to,
+            cc,
+            subject: subj,
+            inReplyTo: last.rfcMessageId,
+            references: refs,
+            replyToMessageId: last.id,
+            replyMode: "reply_all",
+          });
+        } else if (matches(bindings.forward) && state.activeThread && state.messages.length > 0) {
+          e.preventDefault();
+          const last = state.messages[state.messages.length - 1];
+          const subj = state.activeThread.subject.toLowerCase().startsWith("fwd:")
+            ? state.activeThread.subject
+            : `Fwd: ${state.activeThread.subject}`;
+          state.openCompose({
+            accountId: state.activeThread.accountId,
+            subject: subj,
+            body: last.plainText ?? last.snippet,
+            replyMode: "forward",
           });
         }
       }

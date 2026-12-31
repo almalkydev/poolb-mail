@@ -1550,3 +1550,109 @@ async fn bench_50k_mailbox() {
         "FTS5 structured search exceeded 15ms gate: {fts_ms:.3}ms"
     );
 }
+
+#[tokio::test]
+async fn imap_uid_dedup_inbox_sent_thread_priority_and_flag_sync() {
+    let db = PoolbDb::open_in_memory().unwrap();
+    db.upsert_account(&make_account("gm_acc", "user@gmail.com"))
+        .await
+        .unwrap();
+
+    let mut inbox = make_folder("gm_inbox", "gm_acc", "INBOX", MailboxRole::Inbox);
+    inbox.total_count = 5000;
+    db.upsert_folder(&inbox).await.unwrap();
+    let sent = make_folder("gm_sent", "gm_acc", "[Gmail]/Sent Mail", MailboxRole::Sent);
+    db.upsert_folder(&sent).await.unwrap();
+
+    // 1. Insert message with legacy random ID and UID 100
+    let mut m1 = make_message(
+        "legacy_uuid_100",
+        "thr_conv_1",
+        "gm_acc",
+        "gm_inbox",
+        "Project Kickoff",
+        "alice@example.com",
+        1_700_000_100_000,
+    );
+    m1.uid = 100;
+    m1.is_read = false;
+    db.upsert_messages(&[m1]).await.unwrap();
+
+    // Re-upsert same (account_id, folder_id, uid=100) with deterministic ID -> must dedup!
+    let mut m1_dup = make_message(
+        "imap_deterministic_100",
+        "thr_conv_1",
+        "gm_acc",
+        "gm_inbox",
+        "Project Kickoff",
+        "alice@example.com",
+        1_700_000_100_000,
+    );
+    m1_dup.uid = 100;
+    m1_dup.is_read = false;
+    db.upsert_messages(&[m1_dup]).await.unwrap();
+
+    let (min_uid, max_uid, count) = db.folder_uid_bounds("gm_acc", "gm_inbox").await.unwrap();
+    assert_eq!((min_uid, max_uid, count), (Some(100), Some(100), 1));
+
+    // Server total_count (5000) must NOT be clobbered down to 1!
+    let folders = db.list_folders(Some(&"gm_acc".to_string())).await.unwrap();
+    let f_inb = folders.iter().find(|f| f.id == "gm_inbox").unwrap();
+    assert_eq!(f_inb.total_count, 5000);
+
+    // 2. Reply lands in Sent with a NEWER timestamp -> thread MUST stay in Inbox AND show in Sent!
+    let mut reply = make_message(
+        "imap_sent_50",
+        "thr_conv_1",
+        "gm_acc",
+        "gm_sent",
+        "Re: Project Kickoff",
+        "user@gmail.com",
+        1_700_000_200_000,
+    );
+    reply.uid = 50;
+    reply.is_read = true;
+    db.upsert_messages(&[reply]).await.unwrap();
+
+    let thr = db.get_thread(&"thr_conv_1".to_string()).await.unwrap().unwrap();
+    assert_eq!(thr.folder_id, "gm_inbox", "Sent reply must never hijack thread out of Inbox");
+    assert_eq!(thr.message_count, 2);
+
+    let inb_threads = db
+        .list_threads(&ThreadListQuery {
+            account_ids: Some(vec!["gm_acc".to_string()]),
+            mailbox_role: Some(MailboxRole::Inbox),
+            limit: 20,
+            ..ThreadListQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(inb_threads.items.len(), 1);
+
+    let sent_threads = db
+        .list_threads(&ThreadListQuery {
+            account_ids: Some(vec!["gm_acc".to_string()]),
+            mailbox_role: Some(MailboxRole::Sent),
+            limit: 20,
+            ..ThreadListQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(sent_threads.items.len(), 1, "Replied thread must also appear in Sent");
+
+    // 3. CONDSTORE flag update syncs read & star status by UID
+    let touched = db
+        .apply_imap_flag_updates("gm_acc", "gm_inbox", &[(100, true, true, true)])
+        .await
+        .unwrap();
+    assert_eq!(touched, vec!["thr_conv_1".to_string()]);
+    let updated_thr = db.get_thread(&"thr_conv_1".to_string()).await.unwrap().unwrap();
+    assert!(updated_thr.is_read);
+    assert!(updated_thr.is_starred);
+    assert!(updated_thr.is_answered);
+
+    // 4. UIDVALIDITY reset clears folder messages cleanly
+    db.clear_folder_messages("gm_acc", "gm_inbox").await.unwrap();
+    let (_, _, after_clear) = db.folder_uid_bounds("gm_acc", "gm_inbox").await.unwrap();
+    assert_eq!(after_clear, 0);
+}

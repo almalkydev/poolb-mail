@@ -9,16 +9,20 @@
 //! - **Automatic folder & unread count updates:** Syncs Sent, Drafts, Archive, Junk, and Trash
 //!   after Inbox and keeps `account.unread_count` in sync with the server.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use poolb_core::ipc::MailBatchActionKind;
 use poolb_core::{
     AccountStore, AccountSyncState, AppEvent, AuthMode, EventBus, Folder, MailAccount,
-    MailProvider, MailStore, MailboxRole, PoolbError, PoolbResult, SecretScope, SyncStatus,
-    new_id, now_ms,
+    MailProvider, MailStore, MailboxRole, Message, PoolbError, PoolbResult, SecretScope,
+    SyncStatus, new_id, now_ms,
 };
-use poolb_mail::{ImapAuth, ImapClient, ImapFetchedMessage, ParseContext, SanitizeOptions};
+use poolb_mail::{
+    ImapAuth, ImapClient, ImapFetchedMessage, ImapIdleWatcher, ParseContext, SanitizeOptions,
+};
+use tokio_util::sync::CancellationToken;
 
 use crate::state::AppState;
 
@@ -35,6 +39,110 @@ const SECONDARY_FOLDER_BATCH: usize = 30;
 fn active_sync_registry() -> &'static Mutex<HashSet<String>> {
     static REGISTRY: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
     REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn idle_watcher_registry() -> &'static Mutex<HashMap<String, CancellationToken>> {
+    static WATCHERS: OnceLock<Mutex<HashMap<String, CancellationToken>>> = OnceLock::new();
+    WATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Ensures every enabled IMAP account (Gmail, iCloud, Fastmail, Yahoo, AOL, Zoho, Outlook IMAP,
+/// custom IMAP) has a persistent RFC 2177 `IMAP IDLE` watcher that wakes `sync_accounts` within
+/// ~400 ms whenever new mail arrives in `INBOX`. Stops watchers for disabled/removed accounts.
+pub async fn reconcile_idle_watchers(state: Arc<AppState>) {
+    let Ok(accounts) = state.db.list_accounts().await else {
+        return;
+    };
+
+    let desired_imap: Vec<MailAccount> = accounts
+        .into_iter()
+        .filter(|a| {
+            a.enabled
+                && a.provider != MailProvider::Resend
+                && !a.use_graph
+                && !a.imap_host.trim().is_empty()
+        })
+        .collect();
+    let desired_ids: HashSet<String> = desired_imap.iter().map(|a| a.id.clone()).collect();
+
+    let to_spawn: Vec<(MailAccount, CancellationToken)> = {
+        let Ok(mut reg) = idle_watcher_registry().lock() else {
+            return;
+        };
+        // Stop watchers for removed or disabled accounts.
+        let stale: Vec<String> = reg
+            .keys()
+            .filter(|id| !desired_ids.contains(*id))
+            .cloned()
+            .collect();
+        for id in stale {
+            if let Some(tok) = reg.remove(&id) {
+                tok.cancel();
+            }
+        }
+
+        let mut list = Vec::new();
+        for acc in desired_imap {
+            if !reg.contains_key(&acc.id) {
+                let tok = CancellationToken::new();
+                reg.insert(acc.id.clone(), tok.clone());
+                list.push((acc, tok));
+            }
+        }
+        list
+    };
+
+    for (acc, cancel) in to_spawn {
+        let wake_state = Arc::clone(&state);
+        let auth_state = Arc::clone(&state);
+        let account_id = acc.id.clone();
+        let (wake_tx, mut wake_rx) = tokio::sync::mpsc::channel(8);
+
+        let auth_provider: Arc<
+            dyn Fn() -> futures_util::future::BoxFuture<'static, PoolbResult<ImapAuth>>
+                + Send
+                + Sync,
+        > = Arc::new(move || {
+            let st = Arc::clone(&auth_state);
+            let aid = account_id.clone();
+            Box::pin(async move {
+                let Some(fresh) = st.db.get_account(&aid).await? else {
+                    return Err(PoolbError::NotFound(format!("account {aid} removed")));
+                };
+                auth_for(&st, &fresh).await
+            })
+        });
+
+        let watcher = ImapIdleWatcher::new(acc.clone(), auth_provider, wake_tx);
+        let watcher_cancel = cancel.clone();
+        tokio::spawn(async move {
+            watcher.run(watcher_cancel).await;
+        });
+
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = cancel.cancelled() => break,
+                    maybe_sig = wake_rx.recv() => {
+                        let Some(sig) = maybe_sig else { break; };
+                        // Drain any stacked wake signals to avoid back-to-back redundant syncs.
+                        while wake_rx.try_recv().is_ok() {}
+                        tracing::info!("IMAP IDLE wake for account {} ({})", sig.account_id, sig.folder_path);
+                        sync_accounts(Arc::clone(&wake_state), Some(sig.account_id)).await;
+                    }
+                }
+            }
+        });
+    }
+}
+
+/// Cancels all active `IMAP IDLE` watchers cleanly during app shutdown.
+pub fn shutdown_idle_watchers() {
+    if let Ok(mut reg) = idle_watcher_registry().lock() {
+        for (_, tok) in reg.drain() {
+            tok.cancel();
+        }
+    }
 }
 
 struct SyncSlotGuard {
@@ -1078,44 +1186,100 @@ async fn sync_imap_account(
             inbox_unread = Some(running_unread);
             let _ = state.db.upsert_folder(&inbox).await;
         } else {
-            // Incremental sync: fetch strictly new arrivals in < 0.5s
-            let delta = client
-                .fetch_delta(
-                    &inbox.path,
-                    inbox.uid_validity,
-                    inbox.uid_next,
-                    inbox.highest_modseq,
-                    true,
-                    INCREMENTAL_BATCH,
+            // Self-healing incremental sync: if local folder is empty despite non-zero uid_next,
+            // force initial fetch; otherwise loop up to 4 passes whenever >INCREMENTAL_BATCH
+            // messages arrived so not a single new Gmail/IMAP email is ever dropped!
+            let (_min_uid, _max_uid, local_cnt) = state
+                .db
+                .folder_uid_bounds(&account.id, &inbox.id)
+                .await
+                .unwrap_or((None, None, 0));
+            if local_cnt == 0 && inbox.uid_next > 1 {
+                inbox.uid_next = 0;
+            }
+
+            let mut last_exists = inbox.total_count;
+            for _pass in 0..4 {
+                let delta = client
+                    .fetch_delta(
+                        &inbox.path,
+                        inbox.uid_validity,
+                        inbox.uid_next,
+                        inbox.highest_modseq,
+                        true,
+                        INCREMENTAL_BATCH,
+                    )
+                    .await?;
+                if delta.full_resync_required {
+                    let _ = state.db.clear_folder_messages(&account.id, &inbox.id).await;
+                }
+                let (c, _new_unread) = ingest_fetched_batch(
+                    state,
+                    account,
+                    &inbox,
+                    &delta.messages,
+                    delta.unseen,
+                    delta.full_resync_required,
                 )
                 .await?;
-            let (c, new_unread) =
-                ingest_fetched_batch(state, account, &inbox, &delta.messages, delta.unseen, false)
-                    .await?;
-            total_synced += c;
+                total_synced += c;
 
-            inbox.uid_validity = delta.uid_validity;
-            inbox.uid_next = delta.uid_next;
-            inbox.highest_modseq = delta.highest_modseq;
-            inbox.total_count = delta.exists;
+                if !delta.flag_updates.is_empty() {
+                    let updates: Vec<(u32, bool, bool, bool)> = delta
+                        .flag_updates
+                        .iter()
+                        .map(|u| (u.uid, u.is_read, u.is_starred, u.is_answered))
+                        .collect();
+                    if let Ok(changed_threads) = state
+                        .db
+                        .apply_imap_flag_updates(&account.id, &inbox.id, &updates)
+                        .await
+                        && !changed_threads.is_empty()
+                    {
+                        let local_u = state
+                            .db
+                            .count_local_unread(&account.id, Some(&inbox.id))
+                            .await
+                            .unwrap_or(0);
+                        state.bus.emit(AppEvent::ThreadsDelta {
+                            account_id: account.id.clone(),
+                            folder_id: inbox.id.clone(),
+                            upserted_ids: changed_threads,
+                            removed_ids: Vec::new(),
+                            unread_count: local_u,
+                        });
+                    }
+                }
+
+                inbox.uid_validity = delta.uid_validity;
+                inbox.uid_next = delta.uid_next;
+                inbox.highest_modseq = delta.highest_modseq;
+                last_exists = delta.exists;
+                inbox.total_count = delta.exists;
+                if !delta.has_more_new {
+                    break;
+                }
+            }
             let exact_unread = state
                 .db
                 .count_local_unread(&account.id, Some(&inbox.id))
                 .await
-                .unwrap_or_else(|_| inbox.unread_count.saturating_add(new_unread));
+                .unwrap_or(inbox.unread_count);
             inbox.unread_count = exact_unread;
+            inbox.total_count = last_exists;
             inbox_unread = Some(exact_unread);
             state.db.upsert_folder(&inbox).await?;
         }
     }
 
-    // Stage 3: sync key secondary folders (Sent, Drafts, Archive, Junk, Trash)
+    // Stage 3: sync key secondary folders (Sent, Drafts, Archive, Junk, Trash, Starred)
     let secondary_roles = [
         MailboxRole::Sent,
         MailboxRole::Drafts,
         MailboxRole::Archive,
         MailboxRole::Junk,
         MailboxRole::Trash,
+        MailboxRole::Flagged,
     ];
     for role in secondary_roles {
         let Some(mut folder) = folders
@@ -1143,27 +1307,41 @@ async fn sync_imap_account(
             .await
         {
             Ok(delta) => {
-                if let Ok((c, u)) = ingest_fetched_batch(
+                if delta.full_resync_required {
+                    let _ = state.db.clear_folder_messages(&account.id, &folder.id).await;
+                }
+                if let Ok((c, _u)) = ingest_fetched_batch(
                     state,
                     account,
                     &folder,
                     &delta.messages,
                     delta.unseen,
-                    sec_initial,
+                    sec_initial || delta.full_resync_required,
                 )
                 .await
                 {
                     total_synced += c;
-                    if sec_initial {
-                        folder.unread_count = u;
-                    } else if u > 0 {
-                        folder.unread_count = folder.unread_count.saturating_add(u);
-                    }
+                }
+                if !delta.flag_updates.is_empty() {
+                    let updates: Vec<(u32, bool, bool, bool)> = delta
+                        .flag_updates
+                        .iter()
+                        .map(|u| (u.uid, u.is_read, u.is_starred, u.is_answered))
+                        .collect();
+                    let _ = state
+                        .db
+                        .apply_imap_flag_updates(&account.id, &folder.id, &updates)
+                        .await;
                 }
                 folder.uid_validity = delta.uid_validity;
                 folder.uid_next = delta.uid_next;
                 folder.highest_modseq = delta.highest_modseq;
                 folder.total_count = delta.exists;
+                folder.unread_count = state
+                    .db
+                    .count_local_unread(&account.id, Some(&folder.id))
+                    .await
+                    .unwrap_or(0);
                 let _ = state.db.upsert_folder(&folder).await;
             }
             Err(e) => {
@@ -1180,12 +1358,385 @@ async fn sync_imap_account(
     Ok((total_synced, inbox_unread))
 }
 
+/// Fetches older historical messages directly from the remote server (IMAP/Gmail, Resend, or
+/// Microsoft Graph) when the user clicks "Load older messages" past what's cached locally.
+/// Returns `(fetched_count, has_more_on_server)`.
+pub async fn fetch_older_folder_messages(
+    state: Arc<AppState>,
+    account_id: Option<String>,
+    folder_id: Option<String>,
+    mailbox_role: Option<MailboxRole>,
+    count: usize,
+) -> PoolbResult<(u64, bool)> {
+    let target_count = count.clamp(10, 100);
+    let accounts = state.db.list_accounts().await?;
+    let targets: Vec<MailAccount> = accounts
+        .into_iter()
+        .filter(|a| a.enabled && account_id.as_ref().is_none_or(|id| *id == a.id))
+        .collect();
+
+    let mut total_fetched = 0u64;
+    let mut any_more = false;
+
+    for account in targets {
+        let folders = state.db.list_folders(Some(&account.id)).await?;
+        let folder = if let Some(ref fid) = folder_id {
+            folders.into_iter().find(|f| f.id == *fid)
+        } else {
+            let role = mailbox_role.unwrap_or(MailboxRole::Inbox);
+            folders
+                .iter()
+                .find(|f| f.role == role && f.is_selectable)
+                .or_else(|| {
+                    if role == MailboxRole::Archive {
+                        folders
+                            .iter()
+                            .find(|f| f.role == MailboxRole::All && f.is_selectable)
+                    } else {
+                        None
+                    }
+                })
+                .cloned()
+        };
+        let Some(folder) = folder else {
+            continue;
+        };
+
+        if account.provider == MailProvider::Resend {
+            // Re-run Resend sync if backfill hadn't completed yet.
+            if folder.delta_link.is_none() {
+                sync_single_account(Arc::clone(&state), account).await;
+            }
+            continue;
+        }
+        if account.use_graph {
+            sync_single_account(Arc::clone(&state), account).await;
+            continue;
+        }
+        if account.imap_host.trim().is_empty() {
+            continue;
+        }
+
+        let (min_uid, _max_uid, local_cnt) = state
+            .db
+            .folder_uid_bounds(&account.id, &folder.id)
+            .await
+            .unwrap_or((None, None, 0));
+
+        let auth = match auth_for(&state, &account).await {
+            Ok(a) => a,
+            Err(e) => {
+                tracing::warn!("fetch_older auth failed for {}: {e}", account.email);
+                continue;
+            }
+        };
+        let mut client = match ImapClient::connect(
+            &account.imap_host,
+            account.imap_port,
+            account.imap_tls,
+            &auth,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!("fetch_older IMAP connect failed for {}: {e}", account.email);
+                continue;
+            }
+        };
+
+        let fetched = if let Some(oldest_uid) = min_uid {
+            client
+                .fetch_older_before_uid(&folder.path, oldest_uid, target_count, true)
+                .await
+                .unwrap_or_default()
+        } else {
+            client
+                .fetch_recent_window(&folder.path, local_cnt, target_count, true)
+                .await
+                .map(|r| r.messages)
+                .unwrap_or_default()
+        };
+
+        let batch_len = fetched.len();
+        if batch_len > 0 {
+            let (ingested, _) =
+                ingest_fetched_batch(&state, &account, &folder, &fetched, None, true).await?;
+            total_fetched += ingested;
+        }
+        if batch_len >= target_count {
+            any_more = true;
+        } else if let Some(new_min) = fetched.iter().map(|m| m.uid).min()
+            && new_min > 1
+            && u64::from(local_cnt) + total_fetched < u64::from(folder.total_count)
+        {
+            any_more = true;
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), client.logout()).await;
+    }
+
+    Ok((total_fetched, any_more))
+}
+
+/// Best-effort remote synchronization of local user actions (`MarkRead`, `MarkUnread`, `Star`,
+/// `Unstar`, `Archive`, `Trash`, `MarkJunk`, `NotJunk`, `Move`, `DeletePermanently`) back to
+/// IMAP, Microsoft Graph, or Resend Inboxes so changes persist across all devices.
+pub async fn mirror_remote_batch_action(
+    state: Arc<AppState>,
+    action: MailBatchActionKind,
+    messages: Vec<Message>,
+    target_folder_id: Option<String>,
+) {
+    use MailBatchActionKind as K;
+    if messages.is_empty() {
+        return;
+    }
+
+    let mut by_account: HashMap<String, Vec<Message>> = HashMap::new();
+    for m in messages {
+        by_account.entry(m.account_id.clone()).or_default().push(m);
+    }
+
+    for (account_id, acc_msgs) in by_account {
+        let Ok(Some(account)) = state.db.get_account(&account_id).await else {
+            continue;
+        };
+        let folders = state.db.list_folders(Some(&account_id)).await.unwrap_or_default();
+
+        if account.provider == MailProvider::Resend {
+            let Ok(Some(api_key)) = state
+                .vault
+                .get_secret(&SecretScope::MailPassword, &account.id)
+                .await
+            else {
+                continue;
+            };
+            let mut seen_threads: HashSet<String> = HashSet::new();
+            for m in &acc_msgs {
+                let Some(tid) = m.thread_id.strip_prefix("resend_inb_thr_") else {
+                    continue;
+                };
+                if !seen_threads.insert(tid.to_string()) {
+                    continue;
+                }
+                let selector = account.email.trim();
+                match action {
+                    K::MarkRead => {
+                        let _ = state
+                            .mail
+                            .resend
+                            .update_inbox_thread(&api_key, selector, tid, Some(true), None)
+                            .await;
+                    }
+                    K::MarkUnread => {
+                        let _ = state
+                            .mail
+                            .resend
+                            .update_inbox_thread(&api_key, selector, tid, Some(false), None)
+                            .await;
+                    }
+                    K::Archive => {
+                        let _ = state
+                            .mail
+                            .resend
+                            .update_inbox_thread(&api_key, selector, tid, None, Some("archive"))
+                            .await;
+                    }
+                    K::Trash => {
+                        let _ = state
+                            .mail
+                            .resend
+                            .update_inbox_thread(&api_key, selector, tid, None, Some("trash"))
+                            .await;
+                    }
+                    K::MarkJunk => {
+                        let _ = state
+                            .mail
+                            .resend
+                            .update_inbox_thread(&api_key, selector, tid, None, Some("spam"))
+                            .await;
+                    }
+                    K::NotJunk => {
+                        let _ = state
+                            .mail
+                            .resend
+                            .update_inbox_thread(&api_key, selector, tid, None, Some("inbox"))
+                            .await;
+                    }
+                    K::DeletePermanently => {
+                        let _ = state
+                            .mail
+                            .resend
+                            .delete_inbox_thread(&api_key, selector, tid)
+                            .await;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if account.use_graph {
+            let Ok(token) = state.mail.oauth.get_valid_access_token(&account.id).await else {
+                continue;
+            };
+            let dest_path = resolve_remote_target_path(&folders, action, target_folder_id.as_deref());
+            for m in &acc_msgs {
+                let Some(ref remote_id) = m.remote_id else {
+                    continue;
+                };
+                match action {
+                    K::MarkRead => {
+                        let _ = state
+                            .mail
+                            .graph
+                            .update_message_flags(&token, remote_id, Some(true), None)
+                            .await;
+                    }
+                    K::MarkUnread => {
+                        let _ = state
+                            .mail
+                            .graph
+                            .update_message_flags(&token, remote_id, Some(false), None)
+                            .await;
+                    }
+                    K::Star => {
+                        let _ = state
+                            .mail
+                            .graph
+                            .update_message_flags(&token, remote_id, None, Some(true))
+                            .await;
+                    }
+                    K::Unstar => {
+                        let _ = state
+                            .mail
+                            .graph
+                            .update_message_flags(&token, remote_id, None, Some(false))
+                            .await;
+                    }
+                    K::Archive | K::Trash | K::MarkJunk | K::NotJunk | K::Move => {
+                        if let Some(ref dest) = dest_path {
+                            let _ = state.mail.graph.move_message(&token, remote_id, dest).await;
+                        }
+                    }
+                    K::DeletePermanently => {
+                        let _ = state.mail.graph.delete_message(&token, remote_id).await;
+                    }
+                    _ => {}
+                }
+            }
+            continue;
+        }
+
+        if account.imap_host.trim().is_empty() {
+            continue;
+        }
+        let Ok(auth) = auth_for(&state, &account).await else {
+            continue;
+        };
+        let Ok(mut client) = ImapClient::connect(
+            &account.imap_host,
+            account.imap_port,
+            account.imap_tls,
+            &auth,
+        )
+        .await
+        else {
+            continue;
+        };
+
+        // Group UIDs by their source folder path before moving/flagging.
+        let mut by_folder: HashMap<String, Vec<u32>> = HashMap::new();
+        for m in &acc_msgs {
+            if m.uid == 0 {
+                continue;
+            }
+            let Ok(uid) = u32::try_from(m.uid) else {
+                continue;
+            };
+            if let Some(src_folder) = folders.iter().find(|f| f.id == m.folder_id) {
+                by_folder.entry(src_folder.path.clone()).or_default().push(uid);
+            }
+        }
+
+        let dest_path = resolve_remote_target_path(&folders, action, target_folder_id.as_deref());
+        for (src_path, uids) in by_folder {
+            match action {
+                K::MarkRead => {
+                    let _ = client.update_flags(&src_path, &uids, &["\\Seen"], &[]).await;
+                }
+                K::MarkUnread => {
+                    let _ = client.update_flags(&src_path, &uids, &[], &["\\Seen"]).await;
+                }
+                K::Star => {
+                    let _ = client.update_flags(&src_path, &uids, &["\\Flagged"], &[]).await;
+                }
+                K::Unstar => {
+                    let _ = client.update_flags(&src_path, &uids, &[], &["\\Flagged"]).await;
+                }
+                K::Archive | K::Trash | K::MarkJunk | K::NotJunk | K::Move => {
+                    if let Some(ref dest) = dest_path
+                        && *dest != src_path
+                    {
+                        if client.move_uids(&src_path, &uids, dest).await.is_err()
+                            && account.provider == MailProvider::Gmail
+                            && action == K::Archive
+                        {
+                            // On Gmail IMAP, removing a UID from INBOX removes the Inbox label
+                            // while keeping the message safely archived in [Gmail]/All Mail.
+                            let _ = client.delete_uids(&src_path, &uids).await;
+                        }
+                    }
+                }
+                K::DeletePermanently => {
+                    let _ = client.delete_uids(&src_path, &uids).await;
+                }
+                _ => {}
+            }
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(3), client.logout()).await;
+    }
+}
+
+fn resolve_remote_target_path(
+    folders: &[Folder],
+    action: MailBatchActionKind,
+    explicit_folder_id: Option<&str>,
+) -> Option<String> {
+    use MailBatchActionKind as K;
+    if action == K::Move {
+        return explicit_folder_id
+            .and_then(|fid| folders.iter().find(|f| f.id == fid))
+            .map(|f| f.path.clone());
+    }
+    let role = match action {
+        K::Archive => MailboxRole::Archive,
+        K::Trash => MailboxRole::Trash,
+        K::MarkJunk => MailboxRole::Junk,
+        K::NotJunk => MailboxRole::Inbox,
+        _ => return None,
+    };
+    folders
+        .iter()
+        .find(|f| f.role == role && f.is_selectable)
+        .or_else(|| {
+            if action == K::Archive {
+                folders
+                    .iter()
+                    .find(|f| f.role == MailboxRole::All && f.is_selectable)
+            } else {
+                None
+            }
+        })
+        .map(|f| f.path.clone())
+}
+
 async fn ingest_fetched_batch(
     state: &AppState,
     account: &MailAccount,
     folder: &Folder,
     fetched_list: &[ImapFetchedMessage],
-    unseen: Option<u32>,
+    _unseen: Option<u32>,
     is_initial: bool,
 ) -> PoolbResult<(u64, u32)> {
     if fetched_list.is_empty() {
@@ -1244,16 +1795,17 @@ async fn ingest_fetched_batch(
     let count = u64::try_from(parsed.len()).unwrap_or(0);
     if !parsed.is_empty() {
         let thread_ids = state.db.upsert_messages(&parsed).await?;
+        let local_unread = state
+            .db
+            .count_local_unread(&account.id, Some(&folder.id))
+            .await
+            .unwrap_or(batch_unread);
         state.bus.emit(AppEvent::ThreadsDelta {
             account_id: account.id.clone(),
             folder_id: folder.id.clone(),
             upserted_ids: thread_ids,
             removed_ids: Vec::new(),
-            unread_count: if is_initial {
-                batch_unread
-            } else {
-                unseen.unwrap_or(folder.unread_count)
-            },
+            unread_count: local_unread,
         });
     }
     Ok((count, batch_unread))

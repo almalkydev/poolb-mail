@@ -613,17 +613,31 @@ pub fn classify_category(msg: &Message) -> MailCategory {
     let snip = msg.snippet.to_ascii_lowercase();
     let combined = format!("{subj} {snip}");
 
-    // 1. Security / 2FA / OTP / login alerts (always surfaced in Primary tab)
+    // 1. Security / 2FA / OTP / login & verification alerts (always surfaced in Primary tab)
     if combined.contains("verification code")
         || combined.contains("security alert")
         || combined.contains("one-time passcode")
+        || combined.contains("one-time code")
         || combined.contains("sign-in attempt")
+        || combined.contains("sign-in code")
+        || combined.contains("login code")
+        || combined.contains("log in code")
+        || combined.contains("magic link")
+        || combined.contains("login link")
         || combined.contains("password reset")
+        || combined.contains("reset your password")
+        || combined.contains("confirm your email")
+        || combined.contains("verify your email")
         || combined.contains("two-factor")
         || combined.contains("2fa code")
     {
         return MailCategory::Security;
     }
+
+    // Direct replies in an active conversation belong in Primary (unless marked as receipts/social).
+    let is_direct_reply = msg.in_reply_to.is_some()
+        || !msg.references.is_empty()
+        || subj.starts_with("re:");
 
     // 2. Receipts / invoices / orders
     if subj.contains("receipt")
@@ -649,6 +663,10 @@ pub fn classify_category(msg: &Message) -> MailCategory {
             | "discord.com"
     ) {
         return MailCategory::Social;
+    }
+
+    if is_direct_reply && !is_noreply_or_bounce(&from) {
+        return MailCategory::Primary;
     }
 
     // 4. Promotions vs Newsletters when mailing list headers are present

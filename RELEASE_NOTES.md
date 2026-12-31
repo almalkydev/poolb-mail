@@ -1,22 +1,29 @@
-## Poolb Mail v1.0.8 — Full Resend Inboxes API Support, Sub-Second Updates & MCP/CLI Overhaul
+## Poolb Mail v1.0.9 — Real-Time Gmail/IMAP Push, Full Mail Delivery Reliability & App-Wide Bug Fixes
 
-Poolb Mail v1.0.8 adds full support for **Resend Inboxes** (`GET /inboxes`, threads, and full thread emails across Inbox, Sent, Archive, Spam, and Trash), resolving empty Resend inboxes on Resend Forge domains (`*.forge.rmta.net`), alongside pooled HTTP/2 sync, sub-second atomic updates, and the MCP/CLI overhaul.
+Poolb Mail v1.0.9 resolves Gmail & IMAP mail fetching gaps, adds real-time IMAP IDLE push delivery, fixes sending & attachments across all 9 mail providers (Gmail, Outlook, iCloud, Yahoo, AOL, Fastmail, Zoho, Resend, and custom IMAP/SMTP), and fixes several Compose, Reader, and UI bugs.
 
 ### What's Fixed & Improved
 
-- **Fixed Empty Resend Inboxes (Resend Inboxes API + Receiving + Transactional Sync)**
-  - Added full **Resend Inboxes API** integration (`GET /inboxes`, `GET /inboxes/{idOrEmail}/threads`, and `GET /inboxes/{idOrEmail}/threads/{threadId}/emails`), syncing all older and newer threads across **Inbox**, **Sent**, **Archive**, **Spam**, and **Trash** while preserving Resend's native conversation threading and read status.
-  - Kept compatibility with Resend's legacy Receiving (`GET /emails/receiving`) and Transactional Sent (`GET /emails`) endpoints with RFC `Message-ID` deduplication and automatic backfill migration (`resend_backfill_v3`) for existing Resend accounts.
-  - Added SSRF-pinned HTTP/2 connection pooling (60s TTL), null-safe JSON deserialization for all Resend fields, rate-limit-header pacing (`ratelimit-remaining` / `ratelimit-reset`), on-demand thread hydration when clicking older threads, and clear diagnostics if an API key is sending-only (`HTTP 403`).
-- **Sub-Second Native Atomic Restart-to-Update**
-  - Ships a pre-extracted fast-update ZIP payload (`Poolb-Mail-1.0.8-x64-update.zip`) verified by SHA-256 (and optional Ed25519 signature) + per-file CRC-32 with a strict flat filename allowlist.
-  - Pre-stages updates into `<install_dir>\.update-staging` before showing **Restart to Update**, then swaps binaries atomically via a native `--apply-update` helper (`WaitForSingleObject` + O(1) NTFS rename) with automatic rollback and silent NSIS fallback for read-only install locations.
-- **Bundled `poolb.exe` CLI & MCP Reliability Fixes**
-  - Bundles `poolb.exe` alongside `poolb-desktop.exe` in both the NSIS installer and fast-update ZIP with direct Win32 Registry PATH installation and automatic post-update CLI syncing.
-  - Dynamic MCP port auto-discovery, lazy Bearer token loading, native Win32 confirmation dialogs (`MessageBoxW`) for high-risk `send_email`/`reply_to_email` actions, fixed immediate outbox delivery (`undo_send_secs = 0`), Trash exclusion in `list_emails`, live MCP audit streaming, and full MCP/CLI settings controls.
+- **Real-Time Gmail & IMAP Receiving + Older Message Fetching**
+  - Enabled persistent RFC 2177 **IMAP IDLE** watchers for every connected IMAP account (`Gmail`, `iCloud`, `Fastmail`, `Yahoo`, `AOL`, `Zoho`, `Outlook IMAP`, and custom IMAP) so new emails arrive in under a second instead of waiting for periodic polling, alongside a faster 45-second fallback sync interval.
+  - Rebuilt incremental IMAP delta sync (`fetch_delta`) to handle servers that omit `UIDNEXT`, merge interleaved untagged `FETCH` responses without dropping bodies, paginate large bursts in 25-message chunks without ever advancing `uid_next` past unfetched mail, sync `CONDSTORE` flag updates (`\Seen`, `\Flagged`, `\Answered`) from other devices, handle `UIDVALIDITY` resets cleanly, and sync `[Gmail]/Starred`.
+  - Added server-side **Load older messages** (`fetch_older_messages`) for Gmail and all IMAP accounts so you can load historical messages beyond the initial sync window in Inbox, Sent, Archive, Spam, and Trash.
+  - Made IMAP message IDs deterministic with `(account_id, folder_id, uid)` deduplication so re-syncing never creates duplicate rows, and fixed thread folder priority so replying to an Inbox thread no longer moves the conversation out of Inbox (while still appearing in Sent).
+  - Improved offline classification so direct replies, login/magic links, and `Waiting for Reply` threads stay visible in Primary.
+- **Reliable Sending, Attachments & Remote Sync Across All 9 Mail Providers**
+  - Wired real CAS-backed file attachments in **Compose** (`stage_outgoing_attachment`), added file attachments + `In-Reply-To`/`References` headers to **Microsoft Graph** (`/me/sendMail`), widened **Resend**'s automatic HTTPS `POST /emails` fallback for any non-auth pre-DATA SMTP failure, and added automatic post-send `IMAP APPEND` to `Sent` for providers that do not auto-save SMTP sends (`iCloud`, `Yahoo`, `AOL`, `Fastmail`, `Zoho`, custom IMAP) plus instant post-send `Sent` refresh.
+  - Added live `outbox_updated` event handling so delivery confirmations, `Sent` updates, and SMTP/API send failures always surface immediately instead of failing silently, plus crash-safe startup recovery (`Sending` → `MaybeSent`).
+  - Preserved drafts throughout the Undo Send window and automatically reopened Compose with the restored draft (recipients, body, threading headers, and attachments) when clicking **Undo**.
+  - Mirrored local Read/Unread, Star, Archive, Trash, Junk, Move, and Delete actions back to IMAP, Microsoft Graph, and Resend Inboxes asynchronously.
+  - Auto-paired custom IMAP/SMTP ports with matching TLS modes (`587`/`2587` → `STARTTLS`, `465` → `Implicit TLS`, `143` → `STARTTLS`, `993` → `Implicit TLS`).
+- **App-Wide Compose, Reader & UI Bug Fixes**
+  - Fixed Compose dropping typed `Cc`/`Bcc` recipients on send, missing HTML escaping in outgoing bodies, missing `In-Reply-To`/`References` threading headers, and non-functional Emoji picker search.
+  - Fixed Reader inline Reply & Reply All (respects `Reply-To`, never replies to yourself on threads where you sent the last message, deduplicates `Reply All` recipients, prevents `Re: Re:` / `Fwd: Fwd:` prefixes, and wires `R`/`A`/`F` shortcuts properly).
+  - Replaced stub handlers in Reader with real attachment downloads (`read_attachment_blob`), real `List-Unsubscribe` link opening, real `More Actions` context menu, and real `.ics` Calendar RSVP persistence.
+  - Added out-of-order response protection to `refreshThreads` and surfaced per-account sync status warnings in the sidebar.
 
 ### Downloads
-- **`Poolb-Mail-1.0.8-x64-setup.exe`** — Windows 10/11 (x64) installer (includes `poolb.exe`)
-- **`Poolb-Mail-1.0.8-x64-update.zip`** — Fast-update payload for sub-second automatic updates
+- **`Poolb-Mail-1.0.9-x64-setup.exe`** — Windows 10/11 (x64) installer (includes `poolb.exe`)
+- **`Poolb-Mail-1.0.9-x64-update.zip`** — Fast-update payload for sub-second automatic updates
 - **`poolb.exe`** — Standalone command-line & MCP stdio bridge binary
 - **`SHA256SUMS.txt`** & **`latest.json`** — Verification checksums and auto-updater manifest

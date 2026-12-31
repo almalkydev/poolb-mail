@@ -322,8 +322,19 @@ export const AccountSheet: React.FC = () => {
     }
 
     const isResend = selected === "resend";
-    const resendSmtpTls =
-      smtpPort === 587 || smtpPort === 2587 ? ("start_tls" as const) : ("implicit_tls" as const);
+    const resolvedImapTls =
+      imapPort === 143
+        ? ("start_tls" as const)
+        : imapPort === 993
+          ? ("implicit_tls" as const)
+          : (activePreset?.imapTls ?? ("implicit_tls" as const));
+    const resolvedSmtpPort = smtpPort || (isResend ? 465 : (activePreset?.smtpPort ?? 465));
+    const resolvedSmtpTls =
+      resolvedSmtpPort === 587 || resolvedSmtpPort === 2587
+        ? ("start_tls" as const)
+        : resolvedSmtpPort === 465
+          ? ("implicit_tls" as const)
+          : (activePreset?.smtpTls ?? ("start_tls" as const));
 
     setBusy(true);
     setStatusMsg({
@@ -343,10 +354,10 @@ export const AccountSheet: React.FC = () => {
         password: password.replace(/[\r\n]/g, "").trim(),
         imapHost: isResend ? "" : imapHost.trim() || null,
         imapPort,
-        imapTls: activePreset?.imapTls ?? ("implicit_tls" as const),
+        imapTls: resolvedImapTls,
         smtpHost: smtpHost.trim() || (isResend ? "smtp.resend.com" : null),
-        smtpPort: smtpPort || (isResend ? 465 : 465),
-        smtpTls: isResend ? resendSmtpTls : (activePreset?.smtpTls ?? ("start_tls" as const)),
+        smtpPort: resolvedSmtpPort,
+        smtpTls: resolvedSmtpTls,
         oauthClientIdOverride: null,
         oauthTenantIdOverride: null,
       };

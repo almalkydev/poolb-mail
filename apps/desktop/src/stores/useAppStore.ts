@@ -15,6 +15,7 @@ import type {
   CalendarEvent,
   Contact,
   Draft,
+  DraftAttachment,
   EmailAddress,
   Folder,
   InboxTabKind,
@@ -92,6 +93,9 @@ export interface ComposeDraftInit {
   bcc?: EmailAddress[];
   subject?: string;
   body?: string;
+  inReplyTo?: string | null;
+  references?: string[];
+  attachments?: DraftAttachment[];
   replyToMessageId?: string;
   replyMode?: ReplyMode;
   draftId?: string;
@@ -324,7 +328,7 @@ function computeTabUnreadCounts(
 
 const TAB_TO_CATEGORIES: Record<InboxTabKind, MailCategory[] | null> = {
   all: null,
-  primary: ["primary", "security"],
+  primary: ["primary", "security", "waiting_for_reply"],
   updates: ["updates", "receipts"],
   promotions: ["promotions", "newsletters"],
   social: ["social"],
@@ -371,6 +375,7 @@ function applySettingsToDom(settings: AppSettings) {
 
 let eventsSubscribed = false;
 let aiChatRequestCounter = 0;
+let refreshThreadsSeq = 0;
 
 export const useAppStore = create<AppState>((set, get) => ({
   initialized: false,
@@ -709,6 +714,7 @@ export const useAppStore = create<AppState>((set, get) => ({
   },
 
   refreshThreads: async () => {
+    const reqSeq = ++refreshThreadsSeq;
     const s = get();
     set({ loadingThreads: true });
     try {
@@ -779,6 +785,8 @@ export const useAppStore = create<AppState>((set, get) => ({
       }
 
       const unreadRes = await unreadPromise.catch(() => null);
+      // Discard stale out-of-order responses so rapid account/tab switching never flickers old mail.
+      if (reqSeq !== refreshThreadsSeq) return;
       const unreadInboxThreads = unreadRes ? unreadRes.items : get().unreadInboxThreads;
       const byId: Record<string, Thread> = {};
       for (const t of res.items) byId[t.id] = t;
@@ -791,15 +799,39 @@ export const useAppStore = create<AppState>((set, get) => ({
         loadingThreads: false,
       });
     } catch {
-      set({ loadingThreads: false });
+      if (reqSeq === refreshThreadsSeq) {
+        set({ loadingThreads: false });
+      }
     }
   },
 
   loadMoreThreads: async () => {
     const s = get();
-    if (s.loadingMoreThreads || !s.threadsNextCursor) return;
+    if (s.loadingMoreThreads) return;
     set({ loadingMoreThreads: true });
     try {
+      // If local SQLite reached the end, pull the next 50 older messages straight from the server!
+      if (!s.threadsNextCursor) {
+        const fetchedRes = await transport.fetchOlderMessages({
+          accountId: s.activeAccountId,
+          folderId: s.activeFolderId,
+          mailboxRole: s.activeFolderId ? null : s.activeMailboxRole,
+          count: 50,
+        });
+        set({ loadingMoreThreads: false });
+        if (fetchedRes.fetched > 0) {
+          await get().refreshThreads();
+        } else {
+          get().pushToast({
+            label: "You've reached the oldest messages in this folder.",
+            kind: "move",
+            undoToken: null,
+            expiresAt: Date.now() + 2800,
+          });
+        }
+        return;
+      }
+
       let accountIds: string[] | null = null;
       if (s.activeAccountId) {
         accountIds = [s.activeAccountId];
@@ -1095,13 +1127,46 @@ export const useAppStore = create<AppState>((set, get) => ({
     const s = get();
     const target = toastId ? s.undoToasts.find((t) => t.id === toastId) : s.undoToasts[s.undoToasts.length - 1];
     if (!target) return;
-    if (target.undoToken?.startsWith("outbox:")) {
-      await transport.cancelOutbox(target.undoToken.slice(7));
-    } else if (target.undoToken) {
-      await transport.undoAction(target.undoToken);
-    }
     set((st) => ({ undoToasts: st.undoToasts.filter((t) => t.id !== target.id) }));
-    await get().refreshThreads();
+    try {
+      if (target.undoToken?.startsWith("outbox:")) {
+        const restoredDraft = await transport.cancelOutbox(target.undoToken.slice(7));
+        await get().refreshDrafts();
+        if (restoredDraft) {
+          get().openCompose({
+            draftId: restoredDraft.id,
+            accountId: restoredDraft.accountId,
+            to: restoredDraft.to,
+            cc: restoredDraft.cc,
+            bcc: restoredDraft.bcc,
+            subject: restoredDraft.subject,
+            body: restoredDraft.plainBody,
+            inReplyTo: restoredDraft.inReplyTo,
+            references: restoredDraft.references,
+            attachments: restoredDraft.attachments,
+            replyToMessageId: restoredDraft.replyToMessageId ?? undefined,
+            replyMode: restoredDraft.replyMode ?? undefined,
+            signatureId: restoredDraft.signatureId,
+          });
+        }
+        get().pushToast({
+          label: "Send cancelled — draft restored",
+          kind: "send",
+          undoToken: null,
+          expiresAt: Date.now() + 3000,
+        });
+      } else if (target.undoToken) {
+        await transport.undoAction(target.undoToken);
+      }
+      await get().refreshThreads();
+    } catch (err) {
+      get().pushToast({
+        label: `Could not undo: ${extractErrorMessage(err)}`,
+        kind: "move",
+        undoToken: null,
+        expiresAt: Date.now() + 4000,
+      });
+    }
   },
 
   refreshAccounts: async () => {
@@ -1483,13 +1548,23 @@ export const useAppStore = create<AppState>((set, get) => ({
         applySettingsToDom(ev.payload.settings);
         break;
       case "account_sync_status": {
-        set((s) => ({
-          accounts: s.accounts.map((a) =>
+        set((s) => {
+          const nextAccounts = s.accounts.map((a) =>
             a.id === ev.payload.accountId ? { ...a, syncState: ev.payload.state } : a
-          ),
-          syncStatus: ev.payload.state.status,
-          lastSyncAt: ev.payload.state.lastSyncAt ?? s.lastSyncAt,
-        }));
+          );
+          const anySyncing = nextAccounts.some((a) => a.syncState.status === "syncing");
+          const anyAuthErr = nextAccounts.some((a) => a.syncState.status === "auth_error");
+          const nextOverall: SyncStatus = anySyncing
+            ? "syncing"
+            : anyAuthErr
+              ? "auth_error"
+              : ev.payload.state.status;
+          return {
+            accounts: nextAccounts,
+            syncStatus: nextOverall,
+            lastSyncAt: ev.payload.state.lastSyncAt ?? s.lastSyncAt,
+          };
+        });
         if (ev.payload.state.status === "idle") {
           void transport.listFolders().then((folders) => {
             set((s) => ({
@@ -1503,6 +1578,54 @@ export const useAppStore = create<AppState>((set, get) => ({
             }));
           });
           void get().refreshThreads();
+        }
+        break;
+      }
+      case "outbox_updated": {
+        const entry = ev.payload.entry;
+        const outboxToken = `outbox:${entry.id}`;
+        if (entry.status === "sent") {
+          set((s) => ({
+            undoToasts: s.undoToasts.filter((t) => t.undoToken !== outboxToken),
+          }));
+          get().pushToast({
+            label: `Sent "${entry.subject || "(No Subject)"}"`,
+            kind: "send",
+            undoToken: null,
+            expiresAt: Date.now() + 3500,
+          });
+          void get().refreshDrafts();
+          void get().refreshThreads();
+        } else if (entry.status === "failed" || entry.status === "maybe_sent") {
+          set((s) => ({
+            undoToasts: s.undoToasts.filter((t) => t.undoToken !== outboxToken),
+            alerts: [
+              {
+                id: `outbox_err_${entry.id}_${Date.now()}`,
+                accountId: entry.accountId,
+                messageId: entry.id,
+                title:
+                  entry.status === "maybe_sent"
+                    ? `Delivery uncertain: ${entry.subject || "(No Subject)"}`
+                    : `Failed to send: ${entry.subject || "(No Subject)"}`,
+                body: entry.failureReason ?? "Check your account SMTP/API settings and try again.",
+                senderEmail: entry.to[0]?.email ?? "",
+                createdAt: Date.now(),
+                read: false,
+              },
+              ...s.alerts,
+            ].slice(0, 50),
+          }));
+          get().pushToast({
+            label:
+              entry.status === "maybe_sent"
+                ? `Delivery uncertain: ${entry.failureReason ?? "Check Sent before retrying"}`
+                : `Send failed: ${entry.failureReason ?? "Check your account settings"}`,
+            kind: "send",
+            undoToken: null,
+            expiresAt: Date.now() + 7500,
+          });
+          void get().refreshDrafts();
         }
         break;
       }

@@ -30,6 +30,7 @@ import type {
   Folder,
   LanguagePack,
   MailAccount,
+  MailboxRole,
   MailBatchActionRequest,
   MailBatchActionResponse,
   MailLabel,
@@ -301,6 +302,12 @@ export interface PoolbTransport {
   testAccountConnection(req: AddAccountRequest): Promise<TestAccountConnectionResponse>;
   startOAuth(req: OAuthStartRequest): Promise<OAuthStartResponse>;
   syncAccount(accountId?: string): Promise<void>;
+  fetchOlderMessages(opts: {
+    accountId?: string | null;
+    folderId?: string | null;
+    mailboxRole?: MailboxRole | null;
+    count?: number;
+  }): Promise<{ fetched: number; hasMore: boolean }>;
   saveWorkspace(workspace: Workspace): Promise<Workspace>;
   deleteWorkspace(workspaceId: string): Promise<void>;
 
@@ -326,6 +333,16 @@ export interface PoolbTransport {
   listDrafts(accountId?: string): Promise<Draft[]>;
   saveDraft(draft: Draft): Promise<Draft>;
   deleteDraft(draftId: string): Promise<void>;
+  stageOutgoingAttachment(opts: {
+    filename: string;
+    contentType: string;
+    dataBase64: string;
+  }): Promise<{ blobHash: string; filename: string; contentType: string; sizeBytes: number }>;
+  readAttachmentBlob(opts: {
+    blobHash: string;
+    filename: string;
+    contentType?: string | null;
+  }): Promise<{ filename: string; contentType: string; sizeBytes: number; dataBase64: string }>;
   sendMessage(req: SendMessageRequest): Promise<SendMessageResponse>;
   cancelOutbox(outboxId: string): Promise<Draft | null>;
   listSignatures(): Promise<SavedSignature[]>;
@@ -1907,7 +1924,7 @@ class MockTransport implements PoolbTransport {
     await delay(420);
     const channel: UpdateChannel = opts?.channel ?? this.settings.updates.channel ?? "stable";
     const isBeta = channel === "beta" || Boolean(opts?.includePrerelease);
-    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.8";
+    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.9";
     const assetName = `Poolb-Mail-${latestVersion}-x64-setup.exe`;
     const result: UpdateCheckResult = {
       status: "update_available",
@@ -1954,7 +1971,7 @@ class MockTransport implements PoolbTransport {
     version?: string | null;
   }): Promise<StagedUpdateInfo> {
     const totalBytes = this.lastUpdateCheck?.assetSize ?? 23_400_000;
-    const version = opts.version ?? this.lastUpdateCheck?.latestVersion ?? "1.0.8";
+    const version = opts.version ?? this.lastUpdateCheck?.latestVersion ?? "1.0.9";
     const steps = [12, 29, 48, 67, 86, 100];
     for (const percent of steps) {
       await delay(140);
@@ -2089,6 +2106,38 @@ class MockTransport implements PoolbTransport {
       window.open(url, "_blank", "noopener,noreferrer");
     }
   }
+
+  async fetchOlderMessages(): Promise<{ fetched: number; hasMore: boolean }> {
+    await delay(120);
+    return { fetched: 0, hasMore: false };
+  }
+
+  async stageOutgoingAttachment(opts: {
+    filename: string;
+    contentType: string;
+    dataBase64: string;
+  }): Promise<{ blobHash: string; filename: string; contentType: string; sizeBytes: number }> {
+    return {
+      blobHash: `mock_blob_${Date.now()}`,
+      filename: opts.filename,
+      contentType: opts.contentType || "application/octet-stream",
+      sizeBytes: Math.floor((opts.dataBase64.length * 3) / 4),
+    };
+  }
+
+  async readAttachmentBlob(opts: {
+    blobHash: string;
+    filename: string;
+    contentType?: string | null;
+  }): Promise<{ filename: string; contentType: string; sizeBytes: number; dataBase64: string }> {
+    const sample = btoa(`Poolb Mail preview attachment: ${opts.filename}\n`);
+    return {
+      filename: opts.filename,
+      contentType: opts.contentType || "application/octet-stream",
+      sizeBytes: sample.length,
+      dataBase64: sample,
+    };
+  }
 }
 
 /**
@@ -2177,6 +2226,22 @@ class TauriTransport implements PoolbTransport {
     this.invokeOrFallback("detect_provider_config", { email }, () => this.fallback.detectProviderConfig(email));
   syncAccount = (accountId?: string) =>
     this.invokeOrFallback("sync_account", { accountId: accountId ?? null }, () => this.fallback.syncAccount(accountId));
+  fetchOlderMessages = (opts: {
+    accountId?: string | null;
+    folderId?: string | null;
+    mailboxRole?: MailboxRole | null;
+    count?: number;
+  }) =>
+    this.invokeOrFallback(
+      "fetch_older_messages",
+      {
+        accountId: opts.accountId ?? null,
+        folderId: opts.folderId ?? null,
+        mailboxRole: opts.mailboxRole ?? null,
+        count: opts.count ?? 50,
+      },
+      () => this.fallback.fetchOlderMessages()
+    );
   saveWorkspace = (workspace: Workspace) =>
     this.invokeOrFallback("save_workspace", { workspace }, () => this.fallback.saveWorkspace(workspace));
   deleteWorkspace = (workspaceId: string) =>
@@ -2223,6 +2288,28 @@ class TauriTransport implements PoolbTransport {
   saveDraft = (draft: Draft) => this.invokeOrFallback("save_draft", { draft }, () => this.fallback.saveDraft(draft));
   deleteDraft = (draftId: string) =>
     this.invokeOrFallback("delete_draft", { draftId }, () => this.fallback.deleteDraft(draftId));
+  stageOutgoingAttachment = (opts: {
+    filename: string;
+    contentType: string;
+    dataBase64: string;
+  }) =>
+    this.invokeOrFallback("stage_outgoing_attachment", opts, () =>
+      this.fallback.stageOutgoingAttachment(opts)
+    );
+  readAttachmentBlob = (opts: {
+    blobHash: string;
+    filename: string;
+    contentType?: string | null;
+  }) =>
+    this.invokeOrFallback(
+      "read_attachment_blob",
+      {
+        blobHash: opts.blobHash,
+        filename: opts.filename,
+        contentType: opts.contentType ?? null,
+      },
+      () => this.fallback.readAttachmentBlob(opts)
+    );
   sendMessage = (request: SendMessageRequest) =>
     this.invokeOrFallback("send_message", { request }, () => this.fallback.sendMessage(request));
   cancelOutbox = (outboxId: string) =>
