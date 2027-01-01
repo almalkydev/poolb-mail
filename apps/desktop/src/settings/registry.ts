@@ -571,7 +571,7 @@ export const SETTINGS_SECTIONS: SettingsSectionMeta[] = [
     id: "software_update",
     group: "system",
     title: "Software Update",
-    subtitle: "Stay current with signed GitHub Releases on Stable or Beta channels.",
+    subtitle: "Manage automatic updates and release channels.",
     tint: "gray",
     iconName: "refresh-cw",
     keywords: ["updates", "version", "channel", "stable", "beta", "pre-release", "github", "releases", "sha256", "manifest", "check now", "auto-update", "download", "install"],

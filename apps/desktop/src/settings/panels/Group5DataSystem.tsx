@@ -1183,10 +1183,10 @@ export const SoftwareUpdatePanel: React.FC = () => {
     });
     if (res.status === "update_available" && res.latestVersion) {
       if (upd.downloadAndInstallAutomatically && res.downloadUrl && res.assetName) {
-        showToast(`Downloading Poolb Mail v${res.latestVersion} in the background…`, "info");
+        showToast(`Downloading Poolb Mail v${res.latestVersion}…`, "info");
         void prepareUpdate({ background: false });
       } else {
-        showToast(`Poolb Mail v${res.latestVersion} is available!`, "success");
+        showToast(`Poolb Mail v${res.latestVersion} is available`, "success");
       }
     } else if (res.status === "up_to_date") {
       showToast(`Poolb Mail v${res.currentVersion || currentVersion} is up to date`, "success");
@@ -1198,7 +1198,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
   const handleDownload = async () => {
     const res = await prepareUpdate({ background: false });
     if (res) {
-      showToast(`Update v${res.version} ready — restart whenever you're ready`, "success");
+      showToast(`Poolb Mail v${res.version} is ready to install`, "success");
     } else if (!lastCheck?.downloadUrl) {
       showToast("No downloadable update package is currently available", "warning");
     }
@@ -1207,7 +1207,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
   const handleRestartToUpdate = async () => {
     const res = await applyUpdateAndRestart();
     if (res?.started) {
-      showToast("Applying update silently & restarting…", "info");
+      showToast("Installing update and restarting…", "info");
     }
   };
 
@@ -1326,10 +1326,10 @@ export const SoftwareUpdatePanel: React.FC = () => {
                   </div>
                   <div style={{ fontSize: 12, color: "var(--text-secondary)" }}>
                     {isRestarting
-                      ? "Applying seamlessly in the background — Poolb Mail will reopen automatically."
+                      ? "Installing update and restarting Poolb Mail…"
                       : isReady
-                        ? "Verified and prepared behind the app. Restart whenever you're ready — no setup wizard."
-                        : `${(staged?.totalBytes ?? lastCheck?.assetSize) ? formatBytes((staged?.totalBytes ?? lastCheck?.assetSize)!) : "Seamless background update"}${
+                        ? "Ready to install. Restart Poolb Mail to apply this update."
+                        : `${(staged?.totalBytes ?? lastCheck?.assetSize) ? formatBytes((staged?.totalBytes ?? lastCheck?.assetSize)!) : "Update available"}${
                             lastCheck?.publishedAt
                               ? ` · Released ${new Date(lastCheck.publishedAt).toLocaleDateString()}`
                               : ""
@@ -1397,9 +1397,9 @@ export const SoftwareUpdatePanel: React.FC = () => {
                     <span style={{ fontWeight: 500 }}>
                       {progress?.message ||
                         (isRestarting
-                          ? "Applying update & restarting…"
+                          ? "Installing update and restarting…"
                           : isReady
-                            ? `Update v${targetVersion} ready — restart whenever you're ready.`
+                            ? `Update v${targetVersion} is ready to install.`
                             : "Preparing update…")}
                     </span>
                     <span
@@ -1503,7 +1503,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
       <SettingsGroup title="Automatic Updates">
         <SettingsRow
           title="Check automatically"
-          description="Quietly checks for new updates after launch and while Poolb Mail stays open."
+          description="Automatically check for new updates in the background."
           right={
             <SettingsToggle
               ariaLabel="Check automatically"
@@ -1516,7 +1516,7 @@ export const SoftwareUpdatePanel: React.FC = () => {
         />
         <SettingsRow
           title="Download updates automatically"
-          description="Downloads and verifies updates quietly behind the app, then lets you restart when ready — no setup wizard."
+          description="Download updates automatically so they are ready when you restart."
           right={
             <SettingsToggle
               ariaLabel="Download updates automatically"

@@ -98,9 +98,9 @@ export const UpdateBanner: React.FC = () => {
           : "Update available";
 
   const subtitle = isRestarting
-    ? progress?.message || `Applying v${targetVersion ?? "latest"} — Poolb Mail will reopen automatically`
+    ? progress?.message || `Installing v${targetVersion ?? "latest"}…`
     : isWorking
-      ? "Working in background — keep using Poolb Mail"
+      ? "Downloading in the background"
       : isReady
         ? `v${currentVersion} → v${targetVersion ?? "latest"} · Restart when ready`
         : isError
@@ -214,11 +214,11 @@ export const UpdateBanner: React.FC = () => {
               <div className="mt-1 flex items-center justify-between text-[10.5px] tabular-nums text-[var(--text-tertiary)]">
                 <span>
                   {isRestarting
-                    ? "Applying silently — no setup wizard…"
+                    ? "Installing update…"
                     : progress?.stage === "verifying"
-                      ? "Checking SHA-256 signature…"
+                      ? "Verifying update…"
                       : progress?.stage === "preparing"
-                        ? "Staging update package…"
+                        ? "Preparing update…"
                         : progress?.downloadedBytes
                           ? `${formatBytes(progress.downloadedBytes)}${
                               progress.totalBytes ? ` / ${formatBytes(progress.totalBytes)}` : ""
@@ -304,7 +304,7 @@ export const UpdateBanner: React.FC = () => {
               </button>
             ) : (
               <div className="flex-1 text-[11px] font-medium text-[var(--text-secondary)]">
-                You'll be prompted to restart when ready.
+                Ready to restart once complete.
               </div>
             )}
 

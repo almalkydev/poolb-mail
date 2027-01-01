@@ -1844,7 +1844,7 @@ export const useAppStore = create<AppState>((set, get) => ({
             downloadedBytes: staged.totalBytes,
             totalBytes: staged.totalBytes,
             percent: 100,
-            message: `Update v${staged.version} ready — restart whenever you're ready.`,
+            message: `Update v${staged.version} is ready to install.`,
           },
         },
       }));
@@ -1883,7 +1883,7 @@ export const useAppStore = create<AppState>((set, get) => ({
           downloadedBytes: s.updateState.stagedUpdate?.totalBytes ?? 0,
           totalBytes: s.updateState.stagedUpdate?.totalBytes ?? null,
           percent: 100,
-          message: `Applying v${targetVersion} in the background — Poolb Mail will reopen automatically.`,
+          message: `Installing v${targetVersion} and restarting…`,
         },
       },
     }));
@@ -1920,7 +1920,7 @@ export const useAppStore = create<AppState>((set, get) => ({
       started: true,
       installerPath: staged.installerPath,
       verifiedSha256: staged.sha256,
-      message: `Update v${staged.version} ready — restart whenever you're ready.`,
+      message: `Update v${staged.version} is ready to install.`,
       readyToRestart: true,
       version: staged.version,
     };

@@ -1924,7 +1924,7 @@ class MockTransport implements PoolbTransport {
     await delay(420);
     const channel: UpdateChannel = opts?.channel ?? this.settings.updates.channel ?? "stable";
     const isBeta = channel === "beta" || Boolean(opts?.includePrerelease);
-    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.9";
+    const latestVersion = isBeta ? "1.1.0-beta.1" : "1.0.10";
     const assetName = `Poolb-Mail-${latestVersion}-x64-setup.exe`;
     const result: UpdateCheckResult = {
       status: "update_available",
@@ -1971,7 +1971,7 @@ class MockTransport implements PoolbTransport {
     version?: string | null;
   }): Promise<StagedUpdateInfo> {
     const totalBytes = this.lastUpdateCheck?.assetSize ?? 23_400_000;
-    const version = opts.version ?? this.lastUpdateCheck?.latestVersion ?? "1.0.9";
+    const version = opts.version ?? this.lastUpdateCheck?.latestVersion ?? "1.0.10";
     const steps = [12, 29, 48, 67, 86, 100];
     for (const percent of steps) {
       await delay(140);
@@ -1997,7 +1997,7 @@ class MockTransport implements PoolbTransport {
       downloadedBytes: totalBytes,
       totalBytes,
       percent: 100,
-      message: "Preparing seamless update…",
+      message: "Preparing update…",
     });
     await delay(160);
     const staged: StagedUpdateInfo = {
@@ -2016,7 +2016,7 @@ class MockTransport implements PoolbTransport {
       downloadedBytes: totalBytes,
       totalBytes,
       percent: 100,
-      message: `Update v${version} ready — restart whenever you're ready.`,
+      message: `Update v${version} is ready to install.`,
     });
     return clone(staged);
   }
@@ -2029,14 +2029,14 @@ class MockTransport implements PoolbTransport {
       downloadedBytes: staged?.totalBytes ?? 0,
       totalBytes: staged?.totalBytes ?? null,
       percent: 100,
-      message: `Applying v${version} in the background — Poolb Mail will reopen automatically.`,
+      message: `Installing v${version} and restarting…`,
     });
     await delay(400);
     return {
       started: true,
       installerPath: staged?.installerPath ?? "%TEMP%\\poolb-mail-update\\setup.exe",
       verifiedSha256: staged?.sha256 ?? null,
-      message: "Preview mode: silent background apply & restart simulated.",
+      message: "Preview mode: update and restart simulated.",
       readyToRestart: false,
       version,
     };
@@ -2060,7 +2060,7 @@ class MockTransport implements PoolbTransport {
       started: true,
       installerPath: staged.installerPath,
       verifiedSha256: staged.sha256,
-      message: `Update v${staged.version} ready — restart whenever you're ready.`,
+      message: `Update v${staged.version} is ready to install.`,
       readyToRestart: true,
       version: staged.version,
     };

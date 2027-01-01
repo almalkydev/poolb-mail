@@ -1,29 +1,21 @@
-## Poolb Mail v1.0.9 — Real-Time Gmail/IMAP Push, Full Mail Delivery Reliability & App-Wide Bug Fixes
+## Poolb Mail v1.0.10 — Fast Auto-Update Restart Fix & Polished Update UI
 
-Poolb Mail v1.0.9 resolves Gmail & IMAP mail fetching gaps, adds real-time IMAP IDLE push delivery, fixes sending & attachments across all 9 mail providers (Gmail, Outlook, iCloud, Yahoo, AOL, Fastmail, Zoho, Resend, and custom IMAP/SMTP), and fixes several Compose, Reader, and UI bugs.
+Poolb Mail v1.0.10 fixes a critical crash during **Restart to Update** that prevented Poolb Mail from applying staged updates and relaunching automatically, and cleans up the Software Update UI copy.
 
 ### What's Fixed & Improved
 
-- **Real-Time Gmail & IMAP Receiving + Older Message Fetching**
-  - Enabled persistent RFC 2177 **IMAP IDLE** watchers for every connected IMAP account (`Gmail`, `iCloud`, `Fastmail`, `Yahoo`, `AOL`, `Zoho`, `Outlook IMAP`, and custom IMAP) so new emails arrive in under a second instead of waiting for periodic polling, alongside a faster 45-second fallback sync interval.
-  - Rebuilt incremental IMAP delta sync (`fetch_delta`) to handle servers that omit `UIDNEXT`, merge interleaved untagged `FETCH` responses without dropping bodies, paginate large bursts in 25-message chunks without ever advancing `uid_next` past unfetched mail, sync `CONDSTORE` flag updates (`\Seen`, `\Flagged`, `\Answered`) from other devices, handle `UIDVALIDITY` resets cleanly, and sync `[Gmail]/Starred`.
-  - Added server-side **Load older messages** (`fetch_older_messages`) for Gmail and all IMAP accounts so you can load historical messages beyond the initial sync window in Inbox, Sent, Archive, Spam, and Trash.
-  - Made IMAP message IDs deterministic with `(account_id, folder_id, uid)` deduplication so re-syncing never creates duplicate rows, and fixed thread folder priority so replying to an Inbox thread no longer moves the conversation out of Inbox (while still appearing in Sent).
-  - Improved offline classification so direct replies, login/magic links, and `Waiting for Reply` threads stay visible in Primary.
-- **Reliable Sending, Attachments & Remote Sync Across All 9 Mail Providers**
-  - Wired real CAS-backed file attachments in **Compose** (`stage_outgoing_attachment`), added file attachments + `In-Reply-To`/`References` headers to **Microsoft Graph** (`/me/sendMail`), widened **Resend**'s automatic HTTPS `POST /emails` fallback for any non-auth pre-DATA SMTP failure, and added automatic post-send `IMAP APPEND` to `Sent` for providers that do not auto-save SMTP sends (`iCloud`, `Yahoo`, `AOL`, `Fastmail`, `Zoho`, custom IMAP) plus instant post-send `Sent` refresh.
-  - Added live `outbox_updated` event handling so delivery confirmations, `Sent` updates, and SMTP/API send failures always surface immediately instead of failing silently, plus crash-safe startup recovery (`Sending` → `MaybeSent`).
-  - Preserved drafts throughout the Undo Send window and automatically reopened Compose with the restored draft (recipients, body, threading headers, and attachments) when clicking **Undo**.
-  - Mirrored local Read/Unread, Star, Archive, Trash, Junk, Move, and Delete actions back to IMAP, Microsoft Graph, and Resend Inboxes asynchronously.
-  - Auto-paired custom IMAP/SMTP ports with matching TLS modes (`587`/`2587` → `STARTTLS`, `465` → `Implicit TLS`, `143` → `STARTTLS`, `993` → `Implicit TLS`).
-- **App-Wide Compose, Reader & UI Bug Fixes**
-  - Fixed Compose dropping typed `Cc`/`Bcc` recipients on send, missing HTML escaping in outgoing bodies, missing `In-Reply-To`/`References` threading headers, and non-functional Emoji picker search.
-  - Fixed Reader inline Reply & Reply All (respects `Reply-To`, never replies to yourself on threads where you sent the last message, deduplicates `Reply All` recipients, prevents `Re: Re:` / `Fwd: Fwd:` prefixes, and wires `R`/`A`/`F` shortcuts properly).
-  - Replaced stub handlers in Reader with real attachment downloads (`read_attachment_blob`), real `List-Unsubscribe` link opening, real `More Actions` context menu, and real `.ics` Calendar RSVP persistence.
-  - Added out-of-order response protection to `refreshThreads` and surfaced per-account sync status warnings in the sidebar.
+- **Fixed Critical Crash on Restart to Update (`0xc0000409`)**
+  - Fixed the updater handoff thread constructing `tokio::time::timeout` outside an active Tokio runtime context, which caused Poolb Mail to abort before launching the update helper and prevented automatic relaunch.
+  - Moved SQLite WAL flush onto a timeout-bounded blocking task (`block_on_bounded`) and ensured IMAP IDLE watchers shut down cleanly before exiting.
+  - Hardened the native fast-update helper (`--apply-update`) with safe fallback backup filenames, swap retries, foreground window activation (`AllowSetForegroundWindow` + `show_main` on post-update launch), automatic post-update artifact cleanup, and a lightweight timing log (`%TEMP%\poolb-mail-update\last-apply.log`).
+  - Verified live end-to-end on Windows: clicking **Restart to update** cleanly exits (`exitCode=0`), swaps binaries in ~10 ms, and relaunches the updated Poolb Mail window visibly in ~1.4 seconds.
+- **Cleaner, Professional Software Update UI**
+  - Removed verbose and unnecessary status text across the update banner, titlebar pill, and **Settings -> Software Update** for a cleaner update experience.
+
+> **Note for users upgrading from v1.0.8 or v1.0.9:** Because the restart crash lived inside the older app's shutdown path, run `Poolb-Mail-1.0.10-x64-setup.exe` once to install v1.0.10. All future updates from v1.0.10 onward will install and restart automatically in ~1–2 seconds.
 
 ### Downloads
-- **`Poolb-Mail-1.0.9-x64-setup.exe`** — Windows 10/11 (x64) installer (includes `poolb.exe`)
-- **`Poolb-Mail-1.0.9-x64-update.zip`** — Fast-update payload for sub-second automatic updates
+- **`Poolb-Mail-1.0.10-x64-setup.exe`** — Windows 10/11 (x64) installer (includes `poolb.exe`)
+- **`Poolb-Mail-1.0.10-x64-update.zip`** — Fast-update payload for automatic updates
 - **`poolb.exe`** — Standalone command-line & MCP stdio bridge binary
-- **`SHA256SUMS.txt`** & **`latest.json`** — Verification checksums and auto-updater manifest
+- **`SHA256SUMS.txt`** & **`latest.json`** — Verification checksums and update manifest

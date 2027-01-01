@@ -387,7 +387,7 @@ export function createDefaultSettings(): AppSettings {
 
 export const DEMO_ABOUT: AboutInfo = {
   appName: "Poolb Mail",
-  version: "1.0.9",
+  version: "1.0.10",
   targetOs: "windows",
   license: "MIT",
   websiteUrl: "https://poolb.email",

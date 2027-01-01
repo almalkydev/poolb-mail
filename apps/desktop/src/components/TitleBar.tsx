@@ -339,7 +339,7 @@ export const TitleBar: React.FC = () => {
                 },
               ])
             }
-            title={`Poolb Mail v${updateState.stagedUpdate.version} is verified and ready — click to restart & update silently`}
+            title={`Poolb Mail v${updateState.stagedUpdate.version} is ready — click to restart and update`}
             className="press-scale mr-1 inline-flex h-[24px] items-center gap-1.5 rounded-full px-2.5 text-[11px] font-semibold transition-opacity hover:opacity-90"
             style={{
               backgroundColor: "rgba(48,209,88,0.16)",
@@ -356,7 +356,7 @@ export const TitleBar: React.FC = () => {
           <button
             type="button"
             onClick={showUpdateBanner}
-            title="Update downloading in background — click to view progress"
+            title="Downloading update — click to view progress"
             className="press-scale mr-1 inline-flex h-[24px] items-center gap-1.5 rounded-full px-2.5 text-[11px] font-medium tabular-nums transition-colors hover:bg-[var(--fill-hover)]"
             style={{
               backgroundColor: "rgba(var(--accent-rgb),0.14)",

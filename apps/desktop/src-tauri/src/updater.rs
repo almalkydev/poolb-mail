@@ -1509,7 +1509,7 @@ async fn download_and_prepare_inner(
                     Some(existing.total_bytes),
                     100.0,
                     format!(
-                        "Update v{} ready — restart whenever you're ready.",
+                        "Update v{} is ready to install.",
                         existing.version
                     ),
                 );
@@ -1550,7 +1550,7 @@ async fn download_and_prepare_inner(
                     total_bytes,
                     Some(total_bytes),
                     100.0,
-                    format!("Update v{} ready — restart whenever you're ready.", staged.version),
+                    format!("Update v{} is ready to install.", staged.version),
                 );
                 return Ok(staged);
             }
@@ -1674,11 +1674,7 @@ async fn download_and_prepare_inner(
         downloaded,
         total_bytes.or(Some(downloaded)),
         100.0,
-        if is_fast_zip {
-            "Extracting update in background for instant restart..."
-        } else {
-            "Preparing seamless update..."
-        },
+        "Preparing update...",
     );
 
     if final_path.exists() {
@@ -1743,7 +1739,7 @@ async fn download_and_prepare_inner(
         downloaded,
         total_bytes.or(Some(downloaded)),
         100.0,
-        format!("Update v{} ready — restart whenever you're ready.", staged.version),
+        format!("Update v{} is ready to install.", staged.version),
     );
 
     Ok(staged)
@@ -1900,7 +1896,7 @@ async fn apply_staged_and_restart_inner(
     }
 
     let message = format!(
-        "Restarting into v{}...",
+        "Installing v{} and restarting...",
         staged.version
     );
     emit_progress(
@@ -1925,8 +1921,13 @@ async fn apply_staged_and_restart_inner(
     std::thread::Builder::new()
         .name("poolb-updater-handoff".to_string())
         .spawn(move || {
-            // Brief 10ms yield so the IPC response settles cleanly to WebView2.
-            std::thread::sleep(Duration::from_millis(10));
+            // Brief 15ms yield so the IPC response settles cleanly to WebView2.
+            std::thread::sleep(Duration::from_millis(15));
+
+            // Allow the upcoming updater helper / relaunched Poolb Mail process to take
+            // foreground focus while this process still owns foreground rights.
+            #[cfg(windows)]
+            allow_set_foreground_window();
 
             // 1. Hide tray icon and all windows instantly (<3ms visual disappearance).
             if let Some(tray) = app_handle.tray_by_id("poolb-tray") {
@@ -1936,20 +1937,24 @@ async fn apply_staged_and_restart_inner(
                 let _ = win.hide();
             }
 
-            // 2. Flush SQLite WAL and stop background workers cleanly (bounded to 150ms for fast
-            //    atomic swaps, 350ms for legacy NSIS).
+            // 2. Stop IMAP IDLE watchers and flush SQLite WAL cleanly inside an async block
+            //    so `tokio::time::timeout` ALWAYS runs inside a live Tokio runtime context
+            //    (constructing `tokio::time::timeout` directly on a plain OS thread panics!).
+            crate::sync::shutdown_idle_watchers();
             let flush_budget = if fast_swap_dirs.is_some() {
                 Duration::from_millis(150)
             } else {
                 Duration::from_millis(350)
             };
-            let _ = tauri::async_runtime::block_on(tokio::time::timeout(
-                flush_budget,
-                shutdown_state.shutdown(),
-            ));
+            block_on_bounded(flush_budget, async move {
+                shutdown_state.mail.shutdown();
+                let _ = shutdown_state.mcp.stop_http().await;
+                let db = Arc::clone(&shutdown_state.db);
+                let _ = tokio::task::spawn_blocking(move || db.shutdown()).await;
+            });
 
-            // 3. Launch either the sub-second native atomic swapper (~200ms total restart!) or
-            //    fallback silent NSIS installer BEFORE exiting.
+            // 3. Launch either the fast native atomic swapper or fallback silent NSIS installer
+            //    BEFORE exiting.
             let spawn_res = if let Some((target_dir, stage_dir)) = fast_swap_dirs {
                 launch_fast_apply_helper(
                     &helper_path,
@@ -1963,11 +1968,10 @@ async fn apply_staged_and_restart_inner(
             };
 
             if let Err(e) = spawn_res {
-                tracing::error!("silent updater launch failed: {e}");
-                shutdown_state
-                    .updater
-                    .applying
-                    .store(false, AtomicOrdering::SeqCst);
+                tracing::error!("updater launch failed: {e}");
+                if let Some(st) = app_handle.try_state::<Arc<AppState>>() {
+                    st.updater.applying.store(false, AtomicOrdering::SeqCst);
+                }
                 if let Some(tray) = app_handle.tray_by_id("poolb-tray") {
                     let _ = tray.set_visible(true);
                 }
@@ -1981,12 +1985,12 @@ async fn apply_staged_and_restart_inner(
                     0,
                     None,
                     0.0,
-                    format!("Failed to start silent update: {e}"),
+                    format!("Failed to start update: {e}"),
                 );
                 return;
             }
 
-            // 4. Exit immediately so WaitForSingleObject wakes the helper within microseconds!
+            // 4. Exit immediately so WaitForSingleObject wakes the helper within microseconds.
             std::process::exit(0);
         })
         .map_err(|e| format!("failed to spawn updater handoff thread: {e}"))?;
@@ -2027,10 +2031,22 @@ pub async fn download_and_install(
         started: true,
         installer_path: staged.installer_path,
         verified_sha256: Some(staged.sha256),
-        message: format!("Update v{} ready — restart whenever you're ready.", staged.version),
+        message: format!("Update v{} is ready to install.", staged.version),
         ready_to_restart: true,
         version: Some(staged.version),
     })
+}
+
+/// Safely executes an async future with a timeout from ANY thread (including plain OS threads
+/// that are not attached to a Tokio runtime). Constructs `tokio::time::timeout` *inside* the
+/// `async` block so Tokio's timer reactor is always entered before `timeout` is built.
+fn block_on_bounded<F>(budget: Duration, fut: F)
+where
+    F: std::future::Future<Output = ()> + Send,
+{
+    let _ = tauri::async_runtime::block_on(async move {
+        let _ = tokio::time::timeout(budget, fut).await;
+    });
 }
 
 fn constant_time_eq_hex(a: &str, b: &str) -> bool {
@@ -2361,18 +2377,70 @@ fn launch_fast_apply_helper(
     }
 }
 
+struct ApplyLog {
+    started: Instant,
+    lines: Vec<String>,
+}
+
+impl ApplyLog {
+    fn new(old_pid: u32, target_dir: &Path, stage_dir: &Path, version: &str) -> Self {
+        let mut s = Self {
+            started: Instant::now(),
+            lines: Vec::with_capacity(12),
+        };
+        s.record(format!(
+            "start version={version} helper_pid={} old_pid={old_pid} target={} stage={}",
+            std::process::id(),
+            target_dir.display(),
+            stage_dir.display()
+        ));
+        s
+    }
+
+    fn record(&mut self, msg: impl Into<String>) {
+        self.lines.push(format!(
+            "[+{:>5}ms] {}",
+            self.started.elapsed().as_millis(),
+            msg.into()
+        ));
+    }
+
+    fn flush(&self) {
+        let dir = update_temp_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(dir.join("last-apply.log"), self.lines.join("\n") + "\n");
+    }
+}
+
 /// Runs inside the newly pre-extracted binary (`--apply-update`) before Tokio/Tauri/WebView2.
 ///
 /// 1. Waits via Win32 `WaitForSingleObject` for `old_pid` to exit (microsecond wakeup).
 /// 2. Atomically swaps `poolb-desktop.exe` (+ `poolb.exe` + changed `WebView2Loader.dll`) with
 ///    automatic rollback on any I/O failure.
 /// 3. Updates Windows Uninstall `DisplayVersion` registry key (if present) and PATH CLI binary.
-/// 4. Directly launches the newly installed `poolb-desktop.exe` (~200ms total wall clock!).
+/// 4. Directly launches the newly installed `poolb-desktop.exe` (~200ms total wall clock).
 pub fn run_apply_update_helper(
     old_pid: u32,
     target_dir: &Path,
     stage_dir: &Path,
     version: &str,
+) -> Result<(), String> {
+    let mut log = ApplyLog::new(old_pid, target_dir, stage_dir, version);
+    let res = run_apply_update_helper_inner(old_pid, target_dir, stage_dir, version, &mut log);
+    match &res {
+        Ok(()) => log.record("done status=ok"),
+        Err(e) => log.record(format!("done status=err error={e}")),
+    }
+    log.flush();
+    res
+}
+
+fn run_apply_update_helper_inner(
+    old_pid: u32,
+    target_dir: &Path,
+    stage_dir: &Path,
+    version: &str,
+    log: &mut ApplyLog,
 ) -> Result<(), String> {
     let _ = sanitize_nsis_install_dir(target_dir)?;
     let _ = sanitize_nsis_install_dir(stage_dir)?;
@@ -2381,54 +2449,83 @@ pub fn run_apply_update_helper(
         return Err("staged poolb-desktop.exe not found".to_string());
     }
 
-    // 1. Wait for old Poolb Mail process to terminate cleanly (zero polling delay!).
+    // 1. Wait for old Poolb Mail process to terminate cleanly (zero polling delay).
     #[cfg(windows)]
     if old_pid > 0 {
         wait_for_process_exit(old_pid, 8_000);
+        log.record("old_pid_exited");
     }
 
     let live_desktop = target_dir.join("poolb-desktop.exe");
-    let old_desktop = target_dir.join("poolb-desktop.exe.old");
+    let default_old = target_dir.join("poolb-desktop.exe.old");
+    let old_desktop = if default_old.exists() && std::fs::remove_file(&default_old).is_err() {
+        target_dir.join(format!("poolb-desktop.exe.old.{}", std::process::id()))
+    } else {
+        default_old
+    };
     let new_desktop = target_dir.join("poolb-desktop.exe.new");
-
-    let _ = std::fs::remove_file(&old_desktop);
     let _ = std::fs::remove_file(&new_desktop);
 
     // 2. Rename live poolb-desktop.exe -> .old (retried at 15ms intervals up to 3s for transient locks).
     let had_existing = live_desktop.exists();
     if had_existing {
         let mut renamed = false;
+        let mut last_err = None;
         for _ in 0..200 {
             match std::fs::rename(&live_desktop, &old_desktop) {
                 Ok(()) => {
                     renamed = true;
                     break;
                 }
-                Err(_) => std::thread::sleep(Duration::from_millis(15)),
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(Duration::from_millis(15));
+                }
             }
         }
         if !renamed {
-            // Could not move live exe (still locked): relaunch live exe so user isn't stranded.
+            log.record(format!("rename_live_failed err={last_err:?}"));
             let _ = spawn_relaunch_desktop(&live_desktop, target_dir);
             return Err("timed out waiting for poolb-desktop.exe to unlock".to_string());
         }
+        log.record("renamed_live_to_old");
     }
 
     // 3. Move staged poolb-desktop.exe into place via O(1) same-volume NTFS rename (~0.3ms, zero
-    //    bytes copied, zero Defender re-scan on a new file!). Windows permits renaming a running
-    //    image on the same NTFS volume; fall back to copy+rename if cross-volume or filtered.
-    let swap_result = std::fs::rename(&staged_desktop, &live_desktop).or_else(|_| {
-        std::fs::copy(&staged_desktop, &new_desktop)
-            .and_then(|_| std::fs::rename(&new_desktop, &live_desktop))
-    });
-    if let Err(e) = swap_result {
+    //    bytes copied). Retries briefly and falls back to copy+rename if cross-volume or filtered.
+    let mut swapped = false;
+    let mut swap_err = None;
+    for attempt in 0..30 {
+        let res = if attempt == 0 {
+            std::fs::rename(&staged_desktop, &live_desktop).or_else(|_| {
+                std::fs::copy(&staged_desktop, &new_desktop)
+                    .and_then(|_| std::fs::rename(&new_desktop, &live_desktop))
+            })
+        } else {
+            let _ = std::fs::remove_file(&new_desktop);
+            std::fs::copy(&staged_desktop, &new_desktop)
+                .and_then(|_| std::fs::rename(&new_desktop, &live_desktop))
+        };
+        match res {
+            Ok(()) => {
+                swapped = true;
+                break;
+            }
+            Err(e) => {
+                swap_err = Some(e);
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+    if !swapped {
         let _ = std::fs::remove_file(&new_desktop);
         if had_existing {
             let _ = std::fs::rename(&old_desktop, &live_desktop);
             let _ = spawn_relaunch_desktop(&live_desktop, target_dir);
         }
-        return Err(format!("failed swapping poolb-desktop.exe: {e}"));
+        return Err(format!("failed swapping poolb-desktop.exe: {swap_err:?}"));
     }
+    log.record("swapped_desktop_exe");
 
     // 4. Swap poolb.exe (atomic same-volume rename, ~0.3ms) + refresh PATH copy if installed.
     let staged_cli = stage_dir.join("poolb.exe");
@@ -2452,9 +2549,10 @@ pub fn run_apply_update_helper(
                 }
             }
         }
+        log.record("swapped_cli_exe");
     }
 
-    // 5. Swap WebView2Loader.dll ONLY if its size differs (skips in 0ms on 99.9% of updates!).
+    // 5. Swap WebView2Loader.dll ONLY if its size differs (skips in 0ms on 99.9% of updates).
     let staged_dll = stage_dir.join("WebView2Loader.dll");
     if staged_dll.is_file() {
         let live_dll = target_dir.join("WebView2Loader.dll");
@@ -2472,6 +2570,7 @@ pub fn run_apply_update_helper(
             if std::fs::rename(&staged_dll, &live_dll).is_err() {
                 let _ = std::fs::copy(&staged_dll, &live_dll);
             }
+            log.record("swapped_webview2_dll");
         }
     }
 
@@ -2479,18 +2578,22 @@ pub fn run_apply_update_helper(
     #[cfg(windows)]
     update_uninstall_display_version(version);
 
-    // 7. Launch freshly updated Poolb Mail immediately!
-    spawn_relaunch_desktop(&live_desktop, target_dir)
+    // 7. Launch freshly updated Poolb Mail immediately and bring it to the foreground.
+    #[cfg(windows)]
+    allow_set_foreground_window();
+    let relaunched_pid = spawn_relaunch_desktop(&live_desktop, target_dir)?;
+    log.record(format!("relaunched pid={relaunched_pid}"));
+    Ok(())
 }
 
-fn spawn_relaunch_desktop(exe: &Path, work_dir: &Path) -> Result<(), String> {
+fn spawn_relaunch_desktop(exe: &Path, work_dir: &Path) -> Result<u32, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt as _;
         use std::process::Stdio;
         const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
 
-        std::process::Command::new(exe)
+        let child = std::process::Command::new(exe)
             .current_dir(work_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -2498,12 +2601,21 @@ fn spawn_relaunch_desktop(exe: &Path, work_dir: &Path) -> Result<(), String> {
             .creation_flags(CREATE_NEW_PROCESS_GROUP)
             .spawn()
             .map_err(|e| format!("failed to relaunch updated Poolb Mail: {e}"))?;
-        Ok(())
+        Ok(child.id())
     }
     #[cfg(not(windows))]
     {
         let _ = (exe, work_dir);
-        Ok(())
+        Ok(0)
+    }
+}
+
+#[cfg(windows)]
+fn allow_set_foreground_window() {
+    use ::windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow};
+    // SAFETY: plain Win32 call granting foreground activation rights to the spawned relaunch.
+    unsafe {
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
     }
 }
 
@@ -2515,15 +2627,17 @@ pub fn cleanup_post_update_artifacts() {
     let Some(dir) = exe.parent() else {
         return;
     };
-    for name in [
-        "poolb-desktop.exe.old",
-        "poolb-desktop.exe.new",
-        "poolb.exe.old",
-        "WebView2Loader.dll.old",
-    ] {
-        let p = dir.join(name);
-        if p.is_file() {
-            let _ = std::fs::remove_file(p);
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let lower = name.to_string_lossy().to_ascii_lowercase();
+            if lower == "poolb-desktop.exe.new"
+                || lower.starts_with("poolb-desktop.exe.old")
+                || lower.starts_with("poolb.exe.old")
+                || lower.starts_with("webview2loader.dll.old")
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
         }
     }
 
@@ -2534,8 +2648,9 @@ pub fn cleanup_post_update_artifacts() {
             .ok()
             .and_then(|b| serde_json::from_slice::<StagedUpdate>(&b).ok())
             .is_some_and(|s| s.fast_update);
-        if !has_pending_fast {
-            let _ = std::fs::remove_dir_all(stage_dir);
+        if !has_pending_fast && std::fs::remove_dir_all(&stage_dir).is_err() {
+            std::thread::sleep(Duration::from_millis(250));
+            let _ = std::fs::remove_dir_all(&stage_dir);
         }
     }
 }
@@ -3056,5 +3171,43 @@ mod tests {
         assert_eq!(picked_fast.sha256.as_deref(), Some("b".repeat(64).as_str()));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bounded_shutdown_from_plain_os_thread_never_panics() {
+        // Regression test for the fatal 0xc0000409 crash when `tokio::time::timeout` was
+        // constructed on a bare OS thread before entering `tauri::async_runtime::block_on`.
+        // Exercises a REAL `AppState` (SQLite WAL + MailEngine + McpServer) on a non-Tokio thread.
+        let tmp = std::env::temp_dir().join(format!("poolb-shutdown-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let state = tauri::async_runtime::block_on(async {
+            let st = AppState::build(tmp.clone(), crate::state::VaultMode::InMemory).unwrap();
+            st.start_services().await.unwrap();
+            st
+        });
+
+        let completed = Arc::new(AtomicBool::new(false));
+        let done_clone = Arc::clone(&completed);
+        std::thread::spawn(move || {
+            crate::sync::shutdown_idle_watchers();
+            block_on_bounded(Duration::from_millis(250), async move {
+                state.mail.shutdown();
+                let _ = state.mcp.stop_http().await;
+                let db = Arc::clone(&state.db);
+                let _ = tokio::task::spawn_blocking(move || db.shutdown()).await;
+                done_clone.store(true, AtomicOrdering::SeqCst);
+            });
+            // Also verify timeout expiration completes cleanly without panicking.
+            block_on_bounded(Duration::from_millis(20), async {
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+        })
+        .join()
+        .expect("bounded shutdown on bare OS thread must never panic");
+
+        assert!(completed.load(AtomicOrdering::SeqCst));
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -324,6 +324,8 @@ fn run_app(start_in_background: bool) {
             windows::apply_app_icon(&handle);
             if start_in_background {
                 windows::hide_main(&handle);
+            } else if state.updater.recently_updated().is_some() {
+                windows::show_main(&handle);
             }
 
             let emit_handle = handle.clone();
